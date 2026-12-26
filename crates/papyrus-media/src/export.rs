@@ -1,0 +1,1493 @@
+// Copyright (c) 2026 LeuJasYoh and Papyrus contributors
+// SPDX-License-Identifier: MIT
+
+//! Single-file HTML export and optional Pandoc export.
+//!
+//! Independent MIT implementation for Papyrus (M4). The HTML exporter renders
+//! GFM Markdown with Chinese-friendly CSS into one self-contained file: raw
+//! HTML from the document is escaped, dangerous link schemes are neutralized,
+//! remote images are never fetched, and bounded local raster images are
+//! embedded as data URLs (or kept as resolvable relative paths). The Pandoc
+//! exporter shells out to the optional `pandoc` program, never overwrites an
+//! existing target, and reports a missing program as [`io::ErrorKind::NotFound`]
+//! so callers can fall back to the native HTML export.
+//!
+//! Callers must pass a frozen document snapshot as `source`; this module does
+//! not read the document itself. PDF export is handled elsewhere.
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Cursor, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use image::ImageFormat;
+use pulldown_cmark::{CowStr, Event, Options, Tag, TagEnd, html};
+use resvg::usvg::roxmltree;
+
+use crate::vector;
+
+/// Maximum size of a single embedded image (4 MiB).
+const MAX_EMBED_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum total embedded image bytes per export (16 MiB).
+const MAX_EMBED_TOTAL: u64 = 16 * 1024 * 1024;
+/// Maximum number of embedded images per export.
+const MAX_EMBED_COUNT: usize = 64;
+/// Maximum side of an SVG rasterized for embedding.
+pub(crate) const MAX_SVG_EXPORT_SIDE: u32 = 1024;
+/// Maximum pixel count of an SVG rasterized for embedding.
+pub(crate) const MAX_SVG_EXPORT_PIXELS: u64 = 1024 * 1024;
+/// Maximum Pandoc stderr characters kept in failure messages.
+const MAX_PANDOC_STDERR: usize = 4096;
+/// Upper bound on attempts to find a free temporary file name.
+const MAX_NAME_ATTEMPTS: u32 = 1024;
+
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// Export `source` as a single-file HTML document with Chinese CSS.
+///
+/// `path` is the document's own path, used to resolve relative image links;
+/// `None` means an unsaved document, in which case relative image references
+/// are kept as-is. GFM tables, strikethrough, task lists and alerts plus
+/// footnotes are enabled. Raw HTML in the source is escaped as text, link
+/// destinations with dangerous schemes are replaced, remote images become
+/// placeholders, and local PNG/JPEG/BMP/SVG images within the embedding
+/// budget are inlined as base64 data URLs (SVG is safely rasterized to PNG
+/// first). The result never references external styles, scripts, fonts or
+/// images.
+pub fn html(source: &str, path: Option<&Path>) -> io::Result<String> {
+    html_with_options(source, path, &papyrus_config::DialectOptions::default())
+}
+
+/// Export `source` as a single-file HTML document consuming the unified
+/// [`papyrus_config::DialectOptions`].
+pub fn html_with_options(
+    source: &str,
+    path: Option<&Path>,
+    dialect: &papyrus_config::DialectOptions,
+) -> io::Result<String> {
+    let body = render_html_body(source, path, dialect);
+    let title = path
+        .and_then(|p| p.file_stem())
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Papyrus 导出".to_owned());
+    Ok(document(&title, &body))
+}
+
+/// Export `source` as HTML without embedded theme styles (`HTML (without styles)`).
+pub fn html_without_styles(
+    source: &str,
+    path: Option<&Path>,
+    dialect: &papyrus_config::DialectOptions,
+) -> io::Result<String> {
+    let body = render_html_body(source, path, dialect);
+    let title = path
+        .and_then(|p| p.file_stem())
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Papyrus 导出".to_owned());
+    Ok(format!(
+        "<!doctype html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset=\"utf-8\">\n<title>{}</title>\n</head>\n<body>\n{}\n</body>\n</html>\n",
+        escape_html(&title),
+        body
+    ))
+}
+
+fn options_from_dialect(dialect: &papyrus_config::DialectOptions) -> Options {
+    let mut options = Options::ENABLE_TABLES
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_MATH;
+    if dialect.enable_alert {
+        options.insert(Options::ENABLE_GFM);
+    }
+    if dialect.enable_superscript {
+        options.insert(Options::ENABLE_SUPERSCRIPT);
+    }
+    if !dialect.enable_subscript {
+        options.insert(Options::ENABLE_STRIKETHROUGH);
+    }
+    // Never enable ENABLE_DEFINITION_LIST or ENABLE_WIKILINKS.
+    options
+}
+
+fn render_html_body(
+    source: &str,
+    path: Option<&Path>,
+    dialect: &papyrus_config::DialectOptions,
+) -> String {
+    let options = options_from_dialect(dialect);
+    let mut budget = EmbedBudget::default();
+    let norm = papyrus_markdown::math_input::input(source, options, dialect);
+    let parser = papyrus_markdown::math_input::events(source, &norm, options, dialect);
+    let events = sanitize(parser, path, &mut budget, dialect);
+    let mut body = String::new();
+    html::push_html(&mut body, events.into_iter());
+    body
+}
+
+/// Export `source` through the external `pandoc` program to `target`.
+///
+/// `dir` optionally sets the working directory so relative resources resolve
+/// against the document. The output format is chosen from the target's
+/// extension. An existing target is never overwritten: the check happens
+/// before Pandoc runs and publication uses an exclusive create. A missing
+/// Pandoc program yields [`io::ErrorKind::NotFound`]; callers should then keep
+/// the native HTML export. Temporary files are created next to the target and
+/// removed on every exit path.
+pub fn pandoc(source: &str, target: &Path, dir: Option<&Path>) -> io::Result<()> {
+    let extension = target
+        .extension()
+        .and_then(|e| e.to_str())
+        .ok_or_else(|| invalid_input("export target needs a file extension"))?;
+    if extension.is_empty() || !extension.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(invalid_input("unsupported export target extension"));
+    }
+    let extension_lower = extension.to_ascii_lowercase();
+    let format = match extension_lower.as_str() {
+        "html" | "htm" | "xhtml" => "html",
+        "md" | "markdown" => "markdown",
+        "tex" | "latex" => "latex",
+        "txt" => "plain",
+        other => other,
+    };
+    if dir.is_some_and(|d| !d.is_dir()) {
+        return Err(invalid_input("export resource directory does not exist"));
+    }
+    // Refuse to overwrite before spawning anything.
+    match fs::symlink_metadata(target) {
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "export target already exists",
+            ));
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    // Absolute paths keep temporary file arguments from looking like options.
+    let parent = fs::canonicalize(parent)?;
+
+    let input_tmp = TempFile::create(&parent, "papyrus-pandoc-in", "md")?;
+    let output_tmp = TempFile::create(&parent, "papyrus-pandoc-out", extension)?;
+    fs::write(input_tmp.path(), source)?;
+
+    let mut command = Command::new("pandoc");
+    command
+        .arg("--from=markdown")
+        .arg(format!("--to={format}"))
+        .arg(format!("--output={}", output_tmp.path().display()))
+        .arg(input_tmp.path());
+    if format == "html" {
+        command.arg("--standalone");
+    }
+    if let Some(dir) = dir {
+        command.current_dir(dir);
+    }
+    let output = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(map_spawn_error)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let tail: String = stderr
+            .chars()
+            .rev()
+            .take(MAX_PANDOC_STDERR)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        return Err(io::Error::other(format!(
+            "pandoc failed ({}): {tail}",
+            output.status
+        )));
+    }
+    if !output_tmp.path().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "pandoc produced no output file",
+        ));
+    }
+
+    // Publish without overwriting: exclusive create, then copy and sync.
+    let mut destination = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)?;
+    let result = (|| -> io::Result<()> {
+        let mut produced = fs::File::open(output_tmp.path())?;
+        io::copy(&mut produced, &mut destination)?;
+        destination.sync_all()?;
+        Ok(())
+    })();
+    drop(destination);
+    if let Err(err) = result {
+        let _ = fs::remove_file(target);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Running total of embedded image bytes and count.
+#[derive(Default)]
+struct EmbedBudget {
+    total: u64,
+    count: usize,
+}
+
+/// What to do with an image reference found in the source.
+enum ImageAction {
+    /// Inline as a bounded base64 data URL.
+    Embed(String),
+    /// Keep the original resolvable path reference.
+    Keep,
+    /// Replace with a text placeholder (remote or unsafe reference).
+    Placeholder,
+}
+
+/// URL classification for export safety decisions.
+enum UrlKind {
+    /// Relative path, fragment or absolute local path (incl. `file:`).
+    Local,
+    /// `http:`/`https:` (or protocol-relative) reference.
+    Http,
+    /// `mailto:` reference.
+    Mailto,
+    /// Any other scheme (`data:`, `javascript:`, unknown, ...).
+    Blocked,
+}
+
+/// Strict whitelist for safe inline HTML formatting tags with zero attributes.
+/// Rejects any tag with attributes (`on*`, `javascript:`, etc.) and any active tag
+/// (`<script>`, `<iframe>`, `<style>`, etc.).
+fn is_whitelisted_inline_html(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "<u>"
+            | "</u>"
+            | "<mark>"
+            | "</mark>"
+            | "<sub>"
+            | "</sub>"
+            | "<sup>"
+            | "</sup>"
+            | "<br>"
+            | "<br/>"
+            | "<br />"
+    )
+}
+
+fn embedded_rich(
+    kind: crate::rich::Kind,
+    source: &str,
+    budget: &mut EmbedBudget,
+) -> Option<Event<'static>> {
+    if budget.count >= MAX_EMBED_COUNT || budget.total >= MAX_EMBED_TOTAL {
+        return None;
+    }
+    let pixels = crate::rich::render(kind, source, [25; 3])?;
+    let png = encode_png(&pixels).ok()?;
+    let bytes = png.len() as u64;
+    if bytes > MAX_EMBED_BYTES || budget.total + bytes > MAX_EMBED_TOTAL {
+        return None;
+    }
+    budget.count += 1;
+    budget.total += bytes;
+    let factor = if kind == crate::rich::Kind::Mermaid {
+        0.5
+    } else {
+        0.375
+    };
+    let width = (pixels.width() as f32 * factor).ceil() as u32;
+    let style = if kind == crate::rich::Kind::Inline {
+        "vertical-align:middle"
+    } else {
+        "display:block;margin:auto"
+    };
+    let alt = source
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    Some(Event::InlineHtml(CowStr::from(format!(
+        r#"<img alt="{alt}" width="{width}" style="max-width:100%;{style}" src="data:image/png;base64,{}">"#,
+        base64_encode(&png)
+    ))))
+}
+
+/// Rewrite the event stream so untrusted content cannot become active HTML,
+/// while permitting whitelisted inline formatting tags (`<u>`, `<mark>`, `<sub>`,
+/// `<sup>`, `<br>`) and dialect extensions (`==highlight==`, `~sub~`, `~~del~~`).
+fn sanitize<'a>(
+    mut parser: impl Iterator<Item = Event<'a>>,
+    document: Option<&Path>,
+    budget: &mut EmbedBudget,
+    dialect: &papyrus_config::DialectOptions,
+) -> Vec<Event<'static>> {
+    let mut out = Vec::new();
+    let mut code_depth = 0usize;
+    while let Some(event) = parser.next() {
+        match event {
+            Event::InlineMath(src) => {
+                out.push(
+                    dialect
+                        .enable_inline_math
+                        .then(|| embedded_rich(crate::rich::Kind::Inline, &src, budget))
+                        .flatten()
+                        .unwrap_or_else(|| Event::Text(format!("${src}$").into())),
+                );
+            }
+            Event::DisplayMath(src) => {
+                out.push(
+                    embedded_rich(crate::rich::Kind::Display, &src, budget)
+                        .unwrap_or_else(|| Event::Text(format!("$${src}$$").into())),
+                );
+            }
+            Event::Start(Tag::CodeBlock(pulldown_cmark::CodeBlockKind::Fenced(info)))
+                if crate::rich::fenced(&info, dialect).is_some() =>
+            {
+                let kind = crate::rich::fenced(&info, dialect).unwrap();
+                let mut source = String::new();
+                for part in parser.by_ref() {
+                    match part {
+                        Event::Text(text) => source.push_str(&text),
+                        Event::End(TagEnd::CodeBlock) => break,
+                        _ => {}
+                    }
+                }
+                if let Some(image) = embedded_rich(kind, &source, budget) {
+                    out.push(image)
+                } else {
+                    out.push(Event::Start(Tag::CodeBlock(
+                        pulldown_cmark::CodeBlockKind::Fenced(info.into_static()),
+                    )));
+                    out.push(Event::Text(source.into()));
+                    out.push(Event::End(TagEnd::CodeBlock));
+                }
+            }
+            // Block HTML is untrusted: escape as text.
+            Event::Html(raw) => {
+                out.push(Event::Text(raw.into_static()));
+            }
+            // Inline HTML: allow strict attribute-free formatting whitelist; escape everything else.
+            Event::InlineHtml(raw) => {
+                if is_whitelisted_inline_html(&raw) {
+                    out.push(Event::InlineHtml(raw.into_static()));
+                } else {
+                    out.push(Event::Text(raw.into_static()));
+                }
+            }
+            Event::Start(Tag::CodeBlock(kind)) => {
+                code_depth += 1;
+                out.push(Event::Start(Tag::CodeBlock(kind.into_static())));
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                code_depth = code_depth.saturating_sub(1);
+                out.push(Event::End(TagEnd::CodeBlock));
+            }
+            Event::Text(text)
+                if code_depth == 0 && (dialect.enable_highlight || dialect.enable_subscript) =>
+            {
+                expand_inline_text_ext(&text, dialect, &mut out);
+            }
+            Event::Start(Tag::Link {
+                link_type,
+                dest_url,
+                title,
+                id,
+            }) => {
+                let dest = sanitize_link_dest(&dest_url);
+                out.push(Event::Start(Tag::Link {
+                    link_type,
+                    dest_url: CowStr::from(dest),
+                    title: title.into_static(),
+                    id: id.into_static(),
+                }));
+            }
+            Event::Start(Tag::Image {
+                link_type,
+                dest_url,
+                title,
+                id,
+            }) => {
+                let alt = collect_alt(&mut parser);
+                let (dest, keep_tag) = match resolve_image(&dest_url, document, budget) {
+                    ImageAction::Embed(data_url) => (CowStr::from(data_url), true),
+                    ImageAction::Keep => (dest_url.into_static(), true),
+                    ImageAction::Placeholder => (CowStr::from(String::new()), false),
+                };
+                if keep_tag {
+                    out.push(Event::Start(Tag::Image {
+                        link_type,
+                        dest_url: dest,
+                        title: title.into_static(),
+                        id: id.into_static(),
+                    }));
+                    out.push(Event::Text(CowStr::from(alt)));
+                    out.push(Event::End(TagEnd::Image));
+                } else {
+                    out.push(Event::Text(CowStr::from(format!("[图片: {alt}]"))));
+                }
+            }
+            other => out.push(other.into_static()),
+        }
+    }
+    out
+}
+
+/// Flatten the inline content of an image into its alt text, consuming events
+/// up to and including the matching `End(Image)`.
+fn collect_alt<'a>(iter: &mut impl Iterator<Item = Event<'a>>) -> String {
+    let mut alt = String::new();
+    for event in iter.by_ref() {
+        match event {
+            Event::End(TagEnd::Image) => break,
+            Event::Text(text) | Event::Code(text) => alt.push_str(&text),
+            Event::Html(raw) | Event::InlineHtml(raw) => alt.push_str(&raw),
+            Event::SoftBreak | Event::HardBreak => alt.push(' '),
+            _ => {}
+        }
+    }
+    alt
+}
+
+/// Strip ASCII control characters (browsers ignore them in URLs) and trim.
+fn clean_url(url: &str) -> String {
+    url.chars()
+        .filter(|c| !c.is_ascii_control())
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// Classify a URL without fetching anything.
+fn classify(url: &str) -> UrlKind {
+    let cleaned = clean_url(url);
+    if cleaned.starts_with("//") {
+        return UrlKind::Http;
+    }
+    // Explicit network shares are external resources, not local files.
+    if cleaned.starts_with("\\\\") && !cleaned.starts_with("\\\\?\\") {
+        return UrlKind::Blocked;
+    }
+    if cleaned.starts_with("\\\\?\\UNC\\") {
+        return UrlKind::Blocked;
+    }
+    if let Some(colon) = cleaned.find(':') {
+        let scheme = &cleaned[..colon];
+        let scheme_like = !scheme.is_empty()
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        if scheme_like {
+            // A single letter before ':' is a Windows drive, not a scheme.
+            let drive_letter = scheme.len() == 1 && scheme.as_bytes()[0].is_ascii_alphabetic();
+            if drive_letter {
+                return UrlKind::Local;
+            }
+            return match scheme.to_ascii_lowercase().as_str() {
+                "http" | "https" => UrlKind::Http,
+                "mailto" => UrlKind::Mailto,
+                "file" => {
+                    // file:///path and file:C:/path are local; file://host/…
+                    // addresses a network share.
+                    let rest = &cleaned[colon + 1..];
+                    let rest = rest.strip_prefix("//").unwrap_or(rest);
+                    let local = rest.starts_with('/')
+                        || (rest.len() >= 2
+                            && rest.as_bytes()[1] == b':'
+                            && rest.as_bytes()[0].is_ascii_alphabetic());
+                    if local {
+                        UrlKind::Local
+                    } else {
+                        UrlKind::Blocked
+                    }
+                }
+                _ => UrlKind::Blocked,
+            };
+        }
+    }
+    UrlKind::Local
+}
+
+/// Links may navigate to http/https/mailto and local paths, but never run code.
+fn sanitize_link_dest(dest: &str) -> String {
+    let cleaned = clean_url(dest);
+    match classify(&cleaned) {
+        UrlKind::Local | UrlKind::Http | UrlKind::Mailto => cleaned,
+        UrlKind::Blocked => "#".to_owned(),
+    }
+}
+
+/// Decide how an image reference is exported. Only local, bounded raster
+/// images are embedded; everything else keeps a resolvable path or becomes a
+/// placeholder. Nothing here fetches remote resources.
+fn resolve_image(dest: &str, document: Option<&Path>, budget: &mut EmbedBudget) -> ImageAction {
+    if !matches!(classify(dest), UrlKind::Local) {
+        return ImageAction::Placeholder;
+    }
+    let Some(document) = document else {
+        return ImageAction::Keep;
+    };
+    if budget.count >= MAX_EMBED_COUNT {
+        return ImageAction::Keep;
+    }
+    let base = document
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let cleaned = clean_url(dest);
+    let decoded = percent_decode(&cleaned);
+    for candidate in [cleaned.as_str(), decoded.as_str()] {
+        if candidate.is_empty() {
+            continue;
+        }
+        let full = base.join(candidate);
+        let Ok(metadata) = fs::metadata(&full) else {
+            continue;
+        };
+        if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_EMBED_BYTES {
+            return ImageAction::Keep;
+        }
+        if budget.total + metadata.len() > MAX_EMBED_TOTAL {
+            return ImageAction::Keep;
+        }
+        let Ok(file) = fs::File::open(&full) else {
+            return ImageAction::Keep;
+        };
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        if file
+            .take(MAX_EMBED_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            return ImageAction::Keep;
+        }
+        if bytes.is_empty() || bytes.len() as u64 > MAX_EMBED_BYTES {
+            return ImageAction::Keep;
+        }
+        let mime = match image::guess_format(&bytes) {
+            Ok(ImageFormat::Png) => Some("image/png"),
+            Ok(ImageFormat::Jpeg) => Some("image/jpeg"),
+            Ok(ImageFormat::Bmp) => Some("image/bmp"),
+            _ => None,
+        };
+        if let Some(mime) = mime {
+            budget.total += bytes.len() as u64;
+            budget.count += 1;
+            return ImageAction::Embed(format!("data:{mime};base64,{}", base64_encode(&bytes)));
+        }
+        if !looks_like_svg(candidate, &bytes) {
+            return ImageAction::Keep;
+        }
+        let Ok(rgba) = rasterize_svg(&bytes, MAX_SVG_EXPORT_SIDE, MAX_SVG_EXPORT_PIXELS) else {
+            return ImageAction::Keep;
+        };
+        let Ok(png) = encode_png(&rgba) else {
+            return ImageAction::Keep;
+        };
+        let png_len = png.len() as u64;
+        if png.is_empty() || png_len > MAX_EMBED_BYTES || budget.total + png_len > MAX_EMBED_TOTAL {
+            return ImageAction::Keep;
+        }
+        budget.total += png_len;
+        budget.count += 1;
+        return ImageAction::Embed(format!("data:image/png;base64,{}", base64_encode(&png)));
+    }
+    ImageAction::Keep
+}
+
+/// Check whether a local image reference/content should be treated as SVG.
+pub(crate) fn looks_like_svg(dest: &str, bytes: &[u8]) -> bool {
+    if Path::new(dest)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+    {
+        return true;
+    }
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let mut start = 0;
+    while start < bytes.len() && bytes[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    let head = &bytes[start..];
+    head.starts_with(b"<svg")
+        || head.starts_with(b"<?xml")
+        || head.starts_with(b"<!DOCTYPE")
+        || head.starts_with(b"<!--")
+}
+
+/// Rasterize SVG bytes through the bounded `vector` safety envelope and
+/// return straight-alpha RGBA pixels ready for PNG encoding.
+pub(crate) fn rasterize_svg(
+    bytes: &[u8],
+    max_side: u32,
+    max_pixels: u64,
+) -> io::Result<image::RgbaImage> {
+    if max_side == 0 || max_pixels == 0 {
+        return Err(invalid_input("SVG export limits must be positive"));
+    }
+    let (natural_w, natural_h) = svg_intrinsic_size(bytes).unwrap_or((300.0, 150.0));
+    let natural_w = f64::from(natural_w);
+    let natural_h = f64::from(natural_h);
+    let side_cap = f64::from(max_side);
+    let mut scale = 1.0_f64;
+    if natural_w > side_cap {
+        scale = scale.min(side_cap / natural_w);
+    }
+    if natural_h > side_cap {
+        scale = scale.min(side_cap / natural_h);
+    }
+    let pixel_cap = max_pixels as f64;
+    let area = natural_w * natural_h;
+    if area * scale * scale > pixel_cap {
+        scale = scale.min((pixel_cap / area).sqrt());
+    }
+    let mut target_w = (natural_w * scale).round().clamp(1.0, side_cap) as u32;
+    let mut target_h = (natural_h * scale).round().clamp(1.0, side_cap) as u32;
+    let product = u64::from(target_w).saturating_mul(u64::from(target_h));
+    if product > max_pixels {
+        let factor = (max_pixels as f64 / product as f64).sqrt().min(0.999_999);
+        target_w = ((f64::from(target_w) * factor).floor() as u32).max(1);
+        target_h = ((f64::from(target_h) * factor).floor() as u32).max(1);
+    }
+
+    let raster = vector::rasterize(bytes, target_w, target_h)?;
+    let (width, height) = raster.dimensions();
+    if width == 0 || height == 0 || u64::from(width).saturating_mul(u64::from(height)) > max_pixels
+    {
+        return Err(invalid_input("rendered SVG exceeds the resource limit"));
+    }
+    // `vector::rasterize` returns straight-alpha BGRA for GPUI; restore RGBA.
+    let mut data = raster.into_raw();
+    for pixel in data.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    image::RgbaImage::from_raw(width, height, data)
+        .ok_or_else(|| io::Error::other("SVG raster buffer size mismatch"))
+}
+
+/// Encode straight-alpha RGBA pixels as PNG bytes.
+fn encode_png(image: &image::RgbaImage) -> io::Result<Vec<u8>> {
+    let mut cursor = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(image.clone())
+        .write_to(&mut cursor, ImageFormat::Png)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    Ok(cursor.into_inner())
+}
+
+/// Read intrinsic SVG dimensions without trusting or expanding entities.
+fn svg_intrinsic_size(bytes: &[u8]) -> Option<(f32, f32)> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let doc = roxmltree::Document::parse_with_options(
+        text,
+        roxmltree::ParsingOptions {
+            allow_dtd: false,
+            nodes_limit: 4096,
+            ..Default::default()
+        },
+    )
+    .ok()?;
+    let root = doc.root_element();
+    if root.tag_name().name() != "svg" {
+        return None;
+    }
+    let width = root.attribute("width").and_then(parse_svg_length);
+    let height = root.attribute("height").and_then(parse_svg_length);
+    let view_box = root.attribute("viewBox").and_then(parse_view_box);
+    let size = match (width, height, view_box) {
+        (Some(w), Some(h), _) => Some((w, h)),
+        (Some(w), None, Some((vw, vh))) if vw > 0.0 => Some((w, w * vh / vw)),
+        (None, Some(h), Some((vw, vh))) if vh > 0.0 => Some((h * vw / vh, h)),
+        (None, None, Some((vw, vh))) => Some((vw, vh)),
+        _ => None,
+    };
+    size.filter(|(w, h)| w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0)
+}
+
+/// Parse an SVG length attribute in CSS pixels; percentages and unknown
+/// units fall back to the viewBox or default size.
+fn parse_svg_length(value: &str) -> Option<f32> {
+    let value = value.trim().to_ascii_lowercase();
+    if value.is_empty() || value.ends_with('%') {
+        return None;
+    }
+    let units = [
+        ("px", 1.0_f32),
+        ("pt", 96.0 / 72.0),
+        ("pc", 16.0),
+        ("in", 96.0),
+        ("cm", 96.0 / 2.54),
+        ("mm", 96.0 / 25.4),
+        ("em", 16.0),
+        ("ex", 8.0),
+    ];
+    let mut parsed = None;
+    for &(suffix, factor) in &units {
+        if let Some(number) = value.strip_suffix(suffix) {
+            parsed = Some((number, factor));
+            break;
+        }
+    }
+    let (number, factor) = parsed.unwrap_or((value.as_str(), 1.0));
+    let number: f32 = number.trim().parse().ok()?;
+    let length = number * factor;
+    (length.is_finite() && length > 0.0).then_some(length)
+}
+
+/// Parse the `viewBox` width/height (exact four-number form only).
+fn parse_view_box(value: &str) -> Option<(f32, f32)> {
+    let mut parts = value
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|part| !part.is_empty());
+    let _x = parts.next()?.parse::<f32>().ok()?;
+    let _y = parts.next()?.parse::<f32>().ok()?;
+    let width = parts.next()?.parse::<f32>().ok()?;
+    let height = parts.next()?.parse::<f32>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    (width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0)
+        .then_some((width, height))
+}
+
+/// Minimal percent decoding for local file lookups (`%20` etc.).
+fn percent_decode(text: &str) -> String {
+    fn hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    fn escaped_byte(bytes: &[u8], i: usize) -> Option<u8> {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let high = hex(bytes[i + 1])?;
+            let low = hex(bytes[i + 2])?;
+            return Some(high * 16 + low);
+        }
+        None
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(byte) = escaped_byte(bytes, i) {
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+const BASE64_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Standard base64 encoding with padding (RFC 4648).
+fn base64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(BASE64_ALPHABET[(triple >> 18) as usize & 63] as char);
+        out.push(BASE64_ALPHABET[(triple >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            BASE64_ALPHABET[(triple >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            BASE64_ALPHABET[triple as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Escape text for HTML bodies and attributes.
+fn escape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Chinese-friendly stylesheet; no external fonts, styles or scripts.
+const CSS: &str = "\
+:root { color-scheme: light; }
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: #ffffff;
+  color: #1f2328;
+  font-family: \"Microsoft YaHei\", \"微软雅黑\", \"PingFang SC\", \"Noto Sans CJK SC\",
+    \"Source Han Sans SC\", \"Segoe UI\", sans-serif;
+  font-size: 16px;
+  line-height: 1.8;
+}
+main.markdown-body { max-width: 860px; margin: 0 auto; padding: 32px 24px 64px; }
+h1, h2, h3, h4, h5, h6 { line-height: 1.4; margin: 1.6em 0 0.8em; font-weight: 600; }
+h1 { font-size: 1.9em; border-bottom: 1px solid #d0d7de; padding-bottom: 0.3em; }
+h2 { font-size: 1.5em; border-bottom: 1px solid #d0d7de; padding-bottom: 0.3em; }
+h3 { font-size: 1.25em; }
+p { margin: 0.8em 0; }
+a { color: #0969da; text-decoration: none; }
+a:hover { text-decoration: underline; }
+img { max-width: 100%; height: auto; }
+ul, ol { padding-left: 2em; margin: 0.8em 0; }
+li { margin: 0.25em 0; }
+li > input[type=\"checkbox\"] { margin-right: 0.4em; vertical-align: middle; }
+blockquote {
+  margin: 1em 0; padding: 0.2em 1em;
+  border-left: 4px solid #d0d7de; color: #57606a;
+}
+blockquote.markdown-alert-note { border-left-color: #0969da; }
+blockquote.markdown-alert-tip { border-left-color: #1a7f37; }
+blockquote.markdown-alert-important { border-left-color: #8250df; }
+blockquote.markdown-alert-warning { border-left-color: #9a6700; }
+blockquote.markdown-alert-caution { border-left-color: #cf222e; }
+code {
+  font-family: Consolas, \"Courier New\", monospace;
+  font-size: 0.9em; background: #f6f8fa;
+  padding: 0.15em 0.35em; border-radius: 4px;
+}
+pre {
+  background: #f6f8fa; padding: 12px 16px;
+  border-radius: 6px; overflow-x: auto; line-height: 1.6;
+}
+pre code { background: none; padding: 0; font-size: 0.85em; }
+table { border-collapse: collapse; margin: 1em 0; max-width: 100%; display: block; overflow-x: auto; }
+th, td { border: 1px solid #d0d7de; padding: 6px 12px; }
+th { background: #f6f8fa; font-weight: 600; }
+tr:nth-child(2n) td { background: #fafbfc; }
+hr { border: none; border-top: 1px solid #d0d7de; margin: 2em 0; }
+del { color: #57606a; }
+.footnote-definition { font-size: 0.9em; color: #57606a; }
+sup.footnote-reference a { text-decoration: none; }
+@media print {
+  body { color: #000; }
+  main.markdown-body { max-width: none; padding: 0; }
+  a { color: #000; text-decoration: underline; }
+  pre, blockquote { break-inside: avoid; }
+}
+";
+
+/// Assemble the final single-file document.
+fn document(title: &str, body: &str) -> String {
+    format!(
+        "<!DOCTYPE html>\n\
+         <html lang=\"zh-CN\">\n\
+         <head>\n\
+         <meta charset=\"utf-8\">\n\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+         <meta name=\"generator\" content=\"Papyrus\">\n\
+         <title>{}</title>\n\
+         <style>\n{CSS}</style>\n\
+         </head>\n\
+         <body>\n\
+         <main class=\"markdown-body\">\n\
+         {body}\n\
+         </main>\n\
+         </body>\n\
+         </html>\n",
+        escape_html(title)
+    )
+}
+
+fn map_spawn_error(err: io::Error) -> io::Error {
+    if err.kind() == io::ErrorKind::NotFound {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "pandoc executable not found; install Pandoc or use the native HTML export",
+        )
+    } else {
+        err
+    }
+}
+
+fn invalid_input(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+/// Temporary file removed on drop; created exclusively so it never clobbers.
+struct TempFile(PathBuf);
+
+impl TempFile {
+    fn create(dir: &Path, prefix: &str, extension: &str) -> io::Result<Self> {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        for attempt in 0..MAX_NAME_ATTEMPTS {
+            let name = format!(
+                "{prefix}-{}-{stamp}-{sequence}-{attempt}.{extension}",
+                std::process::id()
+            );
+            let path = dir.join(name);
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => {
+                    drop(file);
+                    return Ok(TempFile(path));
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "no unique temporary export name available",
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn expand_inline_text_ext(
+    text: &str,
+    dialect: &papyrus_config::DialectOptions,
+    out: &mut Vec<Event<'static>>,
+) {
+    let bytes = text.as_bytes();
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if dialect.enable_highlight
+            && bytes[i] == b'='
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'='
+            && let Some(rel) = text[i + 2..].find("==")
+            && rel > 0
+        {
+            if i > cursor {
+                out.push(Event::Text(CowStr::from(text[cursor..i].to_string())));
+            }
+            let close = i + 2 + rel;
+            out.push(Event::InlineHtml(CowStr::Borrowed("<mark>")));
+            out.push(Event::Text(CowStr::from(text[i + 2..close].to_string())));
+            out.push(Event::InlineHtml(CowStr::Borrowed("</mark>")));
+            cursor = close + 2;
+            i = cursor;
+            continue;
+        }
+        if dialect.enable_subscript && bytes[i] == b'~' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'~' {
+                if let Some(rel) = text[i + 2..].find("~~")
+                    && rel > 0
+                {
+                    if i > cursor {
+                        out.push(Event::Text(CowStr::from(text[cursor..i].to_string())));
+                    }
+                    let close = i + 2 + rel;
+                    out.push(Event::InlineHtml(CowStr::Borrowed("<del>")));
+                    out.push(Event::Text(CowStr::from(text[i + 2..close].to_string())));
+                    out.push(Event::InlineHtml(CowStr::Borrowed("</del>")));
+                    cursor = close + 2;
+                    i = cursor;
+                    continue;
+                }
+            } else if let Some(rel) = text[i + 1..].find('~')
+                && rel > 0
+                && !text[i + 1..i + 1 + rel].contains(char::is_whitespace)
+            {
+                if i > cursor {
+                    out.push(Event::Text(CowStr::from(text[cursor..i].to_string())));
+                }
+                let close = i + 1 + rel;
+                out.push(Event::InlineHtml(CowStr::Borrowed("<sub>")));
+                out.push(Event::Text(CowStr::from(text[i + 1..close].to_string())));
+                out.push(Event::InlineHtml(CowStr::Borrowed("</sub>")));
+                cursor = close + 1;
+                i = cursor;
+                continue;
+            }
+        }
+        i += text[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    if cursor < text.len() {
+        out.push(Event::Text(CowStr::from(text[cursor..].to_string())));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    /// Unique temp directory removed on drop; never touches the repository.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let sequence = TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock")
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "papyrus-export-{tag}-{}-{nanos}-{sequence}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create temp dir");
+            TempDir(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn encode_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let image = image::RgbaImage::from_pixel(width, height, image::Rgba(rgba));
+        let mut cursor = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut cursor, ImageFormat::Png)
+            .expect("encode png");
+        cursor.into_inner()
+    }
+
+    /// Independent base64 decoder used only to verify embedded payloads.
+    fn base64_decode(text: &str) -> Vec<u8> {
+        fn value(byte: u8) -> u32 {
+            match byte {
+                b'A'..=b'Z' => u32::from(byte - b'A'),
+                b'a'..=b'z' => u32::from(byte - b'a') + 26,
+                b'0'..=b'9' => u32::from(byte - b'0') + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => 0,
+            }
+        }
+        let bytes: Vec<u8> = text.bytes().filter(|b| *b != b'=').collect();
+        let mut out = Vec::new();
+        for chunk in bytes.chunks(4) {
+            let mut acc = 0u32;
+            for (i, byte) in chunk.iter().enumerate() {
+                acc |= value(*byte) << (18 - 6 * i);
+            }
+            out.push((acc >> 16) as u8);
+            if chunk.len() > 2 {
+                out.push((acc >> 8) as u8);
+            }
+            if chunk.len() > 3 {
+                out.push(acc as u8);
+            }
+        }
+        out
+    }
+
+    fn embedded_payload(html: &str) -> Option<Vec<u8>> {
+        let start = html.find("base64,")? + 7;
+        let end = html[start..].find('"')? + start;
+        Some(base64_decode(&html[start..end]))
+    }
+
+    #[test]
+    fn html_structure_uses_chinese_css() {
+        let out = html("# 标题\n\n正文段落。", None).expect("html");
+        assert!(out.starts_with("<!DOCTYPE html>"));
+        assert!(out.contains("lang=\"zh-CN\""));
+        assert!(out.contains("charset=\"utf-8\""));
+        assert!(out.contains("Microsoft YaHei"));
+        assert!(out.contains("<h1>标题</h1>"));
+        assert!(out.contains("<p>正文段落。</p>"));
+        assert!(!out.contains("http://"), "no external resources: {out}");
+        assert!(!out.contains("https://"), "no external resources: {out}");
+    }
+
+    #[test]
+    fn html_supports_gfm() {
+        let source = "| 甲 | 乙 |\n| --- | --- |\n| 1 | 2 |\n\n~~删除~~\n\n- [x] 完成\n- [ ] 待办\n\n> [!NOTE]\n> 提示\n\n脚注[^1]。\n\n[^1]: 说明";
+        let out = html(source, None).expect("gfm");
+        assert!(out.contains("<table>"));
+        assert!(out.contains("<th>甲</th>"));
+        assert!(out.contains("<del>删除</del>"));
+        assert!(out.contains("checked=\"\""));
+        assert!(out.contains("markdown-alert-note"));
+        assert!(out.contains("footnote-definition"));
+    }
+
+    #[test]
+    fn html_escapes_raw_html() {
+        let out = html(
+            "<script>alert(\"x\")</script>\n\n行内 <img src=x onerror=alert(1)> 与 <b>粗体</b>",
+            None,
+        )
+        .expect("escape");
+        assert!(!out.contains("<script"), "script must be escaped");
+        assert!(!out.contains("<img src=x"), "img must be escaped");
+        assert!(out.contains("&lt;script&gt;"));
+        assert!(out.contains("&lt;b&gt;"));
+        assert!(out.contains("&lt;img"));
+    }
+
+    #[test]
+    fn html_blocks_dangerous_link_schemes() {
+        let out = html(
+            "[a](javascript:alert(1)) [b](JaVaScRiPt:alert(2)) [c](data:text/html,<script>) [d](vbscript:x)",
+            None,
+        )
+        .expect("links");
+        assert!(!out.to_ascii_lowercase().contains("javascript:"));
+        assert!(!out.to_ascii_lowercase().contains("vbscript:"));
+        assert!(!out.contains("data:text/html"));
+        assert!(out.contains("href=\"#\""));
+    }
+
+    #[test]
+    fn html_keeps_safe_links() {
+        let out = html(
+            "[相对](notes/other.md) [片段](#sec) [站点](https://example.com) <john@example.org>",
+            None,
+        )
+        .expect("links");
+        assert!(out.contains("href=\"notes/other.md\""));
+        assert!(out.contains("href=\"#sec\""));
+        assert!(out.contains("href=\"https://example.com\""));
+        assert!(out.contains("mailto:john@example.org"));
+    }
+
+    #[test]
+    fn html_remote_images_become_placeholders() {
+        let out = html(
+            "![猫](https://example.com/cat.png) ![狗](//example.com/dog.png) ![鼠](data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=)",
+            None,
+        )
+        .expect("images");
+        assert!(!out.contains("https://example.com/cat.png"));
+        assert!(!out.contains("<img"));
+        assert!(out.contains("[图片: 猫]"));
+        assert!(out.contains("[图片: 狗]"));
+        assert!(out.contains("[图片: 鼠]"));
+    }
+
+    #[test]
+    fn html_embeds_local_png() {
+        let temp = TempDir::new("embed");
+        let bytes = encode_png(4, 4, [255, 0, 0, 255]);
+        fs::write(temp.path().join("pic.png"), &bytes).expect("write png");
+        let document = temp.path().join("doc.md");
+        let out = html("![图](pic.png)", Some(&document)).expect("embed");
+        assert!(out.contains("data:image/png;base64,"));
+        assert_eq!(embedded_payload(&out).expect("payload"), bytes);
+    }
+
+    #[test]
+    fn html_embeds_local_svg_as_png() {
+        let temp = TempDir::new("svg-embed");
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\">\
+                   <rect width=\"8\" height=\"8\" fill=\"#ff0000\"/></svg>";
+        fs::write(temp.path().join("pic.svg"), svg).expect("write svg");
+        let document = temp.path().join("doc.md");
+        let out = html("![矢量](pic.svg)", Some(&document)).expect("embed svg");
+        assert!(out.contains("data:image/png;base64,"));
+        assert!(out.contains("alt=\"矢量\""));
+        assert!(!out.contains("src=\"pic.svg\""));
+        let payload = embedded_payload(&out).expect("payload");
+        assert!(payload.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let decoded = image::load_from_memory(&payload)
+            .expect("decode png")
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), (8, 8));
+        assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn html_failed_svg_keeps_reference_and_alt() {
+        let temp = TempDir::new("svg-fail");
+        let document = temp.path().join("doc.md");
+        fs::write(
+            temp.path().join("unsafe.svg"),
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\">\
+             <script>alert(1)</script></svg>",
+        )
+        .expect("write unsafe svg");
+        fs::write(temp.path().join("malformed.svg"), "<svg").expect("write malformed svg");
+        let out = html(
+            "![坏图](unsafe.svg)\n\n![坏图2](malformed.svg)",
+            Some(&document),
+        )
+        .expect("fallback");
+        assert!(out.contains("src=\"unsafe.svg\""));
+        assert!(out.contains("alt=\"坏图\""));
+        assert!(out.contains("src=\"malformed.svg\""));
+        assert!(out.contains("alt=\"坏图2\""));
+        assert!(!out.contains("data:image/png;base64,"));
+    }
+
+    #[test]
+    fn html_svg_render_is_bounded() {
+        let temp = TempDir::new("svg-bounded");
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100000\" height=\"50000\">\
+                   <rect width=\"100000\" height=\"50000\" fill=\"#00ff00\"/></svg>";
+        fs::write(temp.path().join("huge.svg"), svg).expect("write svg");
+        let document = temp.path().join("doc.md");
+        let out = html("![大](huge.svg)", Some(&document)).expect("bounded svg");
+        let payload = embedded_payload(&out).expect("payload");
+        let decoded = image::load_from_memory(&payload)
+            .expect("decode png")
+            .to_rgba8();
+        let (width, height) = decoded.dimensions();
+        assert!(width <= MAX_SVG_EXPORT_SIDE && height <= MAX_SVG_EXPORT_SIDE);
+        assert!(u64::from(width) * u64::from(height) <= MAX_SVG_EXPORT_PIXELS);
+        assert_eq!(decoded.get_pixel(0, 0).0, [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn html_oversized_svg_is_not_embedded() {
+        let temp = TempDir::new("svg-big");
+        let path = temp.path().join("big.svg");
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .expect("create svg");
+        file.set_len(MAX_EMBED_BYTES + 1).expect("extend");
+        drop(file);
+        let document = temp.path().join("doc.md");
+        let out = html("![大](big.svg)", Some(&document)).expect("keep");
+        assert!(out.contains("src=\"big.svg\""));
+        assert!(!out.contains("data:image/png;base64,"));
+    }
+
+    #[test]
+    fn html_embeds_percent_encoded_path() {
+        let temp = TempDir::new("encoded");
+        let bytes = encode_png(2, 2, [0, 255, 0, 255]);
+        fs::write(temp.path().join("my pic.png"), &bytes).expect("write png");
+        let document = temp.path().join("doc.md");
+        let out = html("![图](my%20pic.png)", Some(&document)).expect("embed");
+        assert!(out.contains("data:image/png;base64,"));
+        assert_eq!(embedded_payload(&out).expect("payload"), bytes);
+    }
+
+    #[test]
+    fn html_missing_local_image_keeps_path() {
+        let temp = TempDir::new("missing");
+        let document = temp.path().join("doc.md");
+        let out = html("![图](absent.png)", Some(&document)).expect("keep");
+        assert!(out.contains("src=\"absent.png\""));
+        assert!(!out.contains("data:image"));
+    }
+
+    #[test]
+    fn html_without_document_path_keeps_relative() {
+        let out = html("![图](pic.png)", None).expect("keep");
+        assert!(out.contains("src=\"pic.png\""));
+        assert!(!out.contains("data:image"));
+    }
+
+    #[test]
+    fn html_oversized_image_is_not_embedded() {
+        let temp = TempDir::new("big");
+        let path = temp.path().join("big.png");
+        fs::write(&path, encode_png(1, 1, [0, 0, 0, 255])).expect("write header");
+        let file = OpenOptions::new().write(true).open(&path).expect("open");
+        file.set_len(MAX_EMBED_BYTES + 1).expect("extend");
+        drop(file);
+        let document = temp.path().join("doc.md");
+        let out = html("![图](big.png)", Some(&document)).expect("keep");
+        assert!(out.contains("src=\"big.png\""));
+        assert!(!out.contains("data:image"));
+    }
+
+    #[test]
+    fn html_embed_budget_is_bounded() {
+        let temp = TempDir::new("budget");
+        let mut source = String::new();
+        for i in 0..5 {
+            let path = temp.path().join(format!("img{i}.png"));
+            fs::write(&path, encode_png(1, 1, [0, 0, 0, 255])).expect("write header");
+            let file = OpenOptions::new().write(true).open(&path).expect("open");
+            file.set_len(MAX_EMBED_BYTES).expect("extend");
+            drop(file);
+            source.push_str(&format!("![图{i}](img{i}.png)\n\n"));
+        }
+        let document = temp.path().join("doc.md");
+        let out = html(&source, Some(&document)).expect("budget");
+        assert_eq!(out.matches("data:image/png;base64,").count(), 4);
+        assert!(out.contains("src=\"img4.png\""), "fifth image keeps path");
+    }
+
+    #[test]
+    fn html_escapes_title() {
+        let temp = TempDir::new("title");
+        let document = temp.path().join("a&b.md");
+        let out = html("正文", Some(&document)).expect("title");
+        assert!(out.contains("<title>a&amp;b</title>"));
+    }
+
+    #[test]
+    fn base64_rfc4648_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
+        assert_eq!(base64_encode(b"fooba"), "Zm9vYmE=");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        let data: Vec<u8> = (0..=255u8).collect();
+        assert_eq!(base64_decode(&base64_encode(&data)), data);
+    }
+
+    #[test]
+    fn url_classification() {
+        assert!(matches!(classify("pic.png"), UrlKind::Local));
+        assert!(matches!(classify("../pic.png"), UrlKind::Local));
+        assert!(matches!(classify("#frag"), UrlKind::Local));
+        assert!(matches!(classify("C:\\pics\\a.png"), UrlKind::Local));
+        assert!(matches!(classify("file:///c:/a.png"), UrlKind::Local));
+        assert!(matches!(classify("file:c:/a.png"), UrlKind::Local));
+        assert!(matches!(
+            classify("\\\\server\\share\\a.png"),
+            UrlKind::Blocked
+        ));
+        assert!(matches!(
+            classify("file://server/share/a.png"),
+            UrlKind::Blocked
+        ));
+        assert!(matches!(classify("https://x/y"), UrlKind::Http));
+        assert!(matches!(classify("//x/y"), UrlKind::Http));
+        assert!(matches!(classify("mailto:a@b.c"), UrlKind::Mailto));
+        assert!(matches!(classify("javascript:x"), UrlKind::Blocked));
+        assert!(matches!(
+            classify("data:image/png;base64,AA"),
+            UrlKind::Blocked
+        ));
+        assert!(matches!(classify("java\tscript:x"), UrlKind::Blocked));
+    }
+
+    #[test]
+    fn pandoc_refuses_existing_target() {
+        let temp = TempDir::new("pandoc-exists");
+        let target = temp.path().join("out.html");
+        fs::write(&target, "keep").expect("write target");
+        let err = pandoc("# 你好", &target, None).expect_err("must refuse");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&target).expect("read"), "keep");
+        assert_eq!(fs::read_dir(temp.path()).expect("dir").count(), 1);
+    }
+
+    #[test]
+    fn pandoc_rejects_unsafe_extensions() {
+        let temp = TempDir::new("pandoc-ext");
+        let err = pandoc("x", &temp.path().join("out.--lua-filter=evil"), None)
+            .expect_err("injection extension");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let err = pandoc("x", &temp.path().join("out"), None).expect_err("no extension");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read_dir(temp.path()).expect("dir").count(), 0);
+    }
+
+    #[test]
+    fn pandoc_rejects_missing_resource_dir() {
+        let temp = TempDir::new("pandoc-dir");
+        let err = pandoc(
+            "x",
+            &temp.path().join("out.html"),
+            Some(&temp.path().join("absent")),
+        )
+        .expect_err("missing dir");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn pandoc_exports_or_reports_missing_program() {
+        let temp = TempDir::new("pandoc-run");
+        let target = temp.path().join("out.html");
+        match pandoc("# 你好\n\n世界", &target, Some(temp.path())) {
+            Ok(()) => {
+                let content = fs::read_to_string(&target).expect("read export");
+                assert!(content.contains("你好"));
+                // No temporary files remain.
+                assert_eq!(fs::read_dir(temp.path()).expect("dir").count(), 1);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                assert!(!target.exists(), "no partial target without pandoc");
+                assert_eq!(fs::read_dir(temp.path()).expect("dir").count(), 0);
+            }
+            Err(err) => panic!("unexpected pandoc failure: {err}"),
+        }
+    }
+
+    #[test]
+    fn underline_inline_html_exports_cleanly_while_xss_is_escaped() {
+        let md = "<u>下划线</u> <mark>高亮</mark> <u onclick=\"alert(1)\">坏</u> <script>evil()</script> <img src=x onerror=alert(1)>";
+        let out = html(md, None).expect("html export");
+        assert!(out.contains("<u>下划线</u>"));
+        assert!(out.contains("<mark>高亮</mark>"));
+        assert!(!out.contains("<u onclick"));
+        assert!(!out.contains("<script>"));
+        assert!(!out.contains("<img "));
+        assert!(out.contains("&lt;img "));
+    }
+
+    #[test]
+    fn highlight_and_tilde_family_respect_dialect_options() {
+        let mut opts = papyrus_config::DialectOptions::default();
+        let out_off = html_with_options("==key== H~2~O ~~del~~", None, &opts).unwrap();
+        assert!(!out_off.contains("<mark>"));
+        assert!(!out_off.contains("<sub>"));
+        assert!(out_off.contains("<del>del</del>"));
+
+        opts.enable_highlight = true;
+        opts.enable_subscript = true;
+        let out_on = html_with_options("==key== H~2~O ~~del~~", None, &opts).unwrap();
+        assert!(out_on.contains("<mark>key</mark>"));
+        assert!(out_on.contains("H<sub>2</sub>O"));
+        assert!(out_on.contains("<del>del</del>"));
+    }
+
+    #[test]
+    fn html_without_styles_omits_style_block() {
+        let opts = papyrus_config::DialectOptions::default();
+        let plain = html_without_styles("# Title\n\n<u>text</u>", None, &opts).unwrap();
+        assert!(!plain.contains("<style>"));
+        assert!(plain.contains("<u>text</u>"));
+    }
+}

@@ -1,0 +1,50 @@
+# Papyrus 非 Cargo 资产台账
+
+本台账依据 `assets/brand/asset-manifest.json`（`schema_version: 1`，资产组 `papyrus-brand-official`，选定方案 `ribbon-p`）登记 Papyrus 品牌非 Cargo 资产。登记范围为清单 `distributable_files` 中全部 **28 个**可分发文件，路径均相对于 `assets/brand/`。
+
+- 许可：MIT (Papyrus 自有原创)
+- 来源：Papyrus 原创矢量与位图资产，见 assets/brand/NOTICE.txt
+
+| 路径 | 字节大小 | SHA-256 | 用途 | 许可 | 来源 |
+| --- | ---: | --- | --- | --- | --- |
+| `papyrus-glyph.ico` | 36445 | `1f88386bdf1e7f54a54773e78549e2b9cf2e126a863e9ba4555d221fd329eb63` | Windows 主程序与安装器图标（透明底纯图形，内嵌 16–256px 七档尺寸） | MIT (Papyrus 自有原创) | Papyrus 原创矢量与位图资产，见 assets/brand/NOTICE.txt |
+| `papyrus.ico` | 32248 | `9dc5d6c497cf46b5daf045b63be0847bb931e3a8277d2f94b6360c45a75b07ad` | Windows 备用图标（白底圆角徽章，内嵌 16–256px 七档尺寸） | MIT (Papyrus 自有原创) | Papyrus 原创矢量与位图资产，见 assets/brand/NOTICE.txt |
+| `png/icon-badge-1024.png` | 124548 | `a9b7a44c7d307aa8caafd9766559dd164ba0a762689cc8252140d4e971e30e79` | 应用图标徽章位图 1024×1024 px（透明圆角外角） | MIT (Papyrus 自有原创) | Papyrus 原创矢量与位图资产，见 assets/brand/NOTICE.txt |
+| `png/icon-badge-128.png` | 7185 | `df4140547e576f644c1085d1a31ea83796ac032df7e470677aa8ab615f229c75` | 应用图标徽章位图 128×128 px（透明圆角外角） | MIT (Papyrus 自有原创) | Papyrus 原创矢量与位图资产，见 assets/brand/NOTICE.txt |
+| `png/icon-badge-16.png` | 584 | `5237245f421d33d1cf36247113aa6ea6001ba30f6382b1cff8a73e43d12b431c` | 应用图标徽章位图 16×16 px（透明圆角外角） | MIT (Papyrus 自有原创) | Papyrus 原创矢量与位图资产，见 assets/brand/NOTICE.txt |
+| `png/icon-badge-24.png` | 917 | `3ac00004bd063a5a0a2f7f91c610603d252750279a1a38c5b1a097489918e9b8` | 应用图标徽章位图 24×24 px（透明圆角外角） | MIT (Papyrus 自有原创) | Papyrus 原创矢量与位图资产，见 assets/brand/NOTICE.txt |
+| `png/icon-badge-256.png` | 16967 | `df7e5c4320ecb5c453d3194aeaeecae1810e9a8b0e28d10da5a0610c01ec4a03` | 应用图标徽章位图 256×256 px（透明圆角外角） | MIT (Papyrus 自有原创) | Papyrus 原创矢量与位图资产，见 assets/brand/NOTICE.txt |
+| `png/icon-badge-32.png` | 1285 | `a59a651ac77071665c056492c8f88293fa7a2cb9f1f84155ec9b967c1f9ad6c2` | 应用图标徽章位图 32×32 px（透明圆角外角） | MIT (Papyrus 自有原创) | Papyrus 原创矢量与位图资产，见 assets/brand/NOTICE.txt |
+| `png/icon-badge-48.png` | 2148 | `f92b8579c919a13afff17f463d808876839f3ed38ab5211477bc3e981ebda378` | 应用图标徽章位图 48×48 px（透明圆角外角） | MIT (Papyrus 自有原创) | Papyrus 原创矢量与位图资产，见 assets/brand/NOTICE.txt |
+| `png/icon-badge-512.png` | 45561 | `1aa181a273f147feeebbba66ba73419b36f12f8ff12e6a59e3791a5a107f05d2` | 应用图标徽章位图 512×512 px（透明圆角外角） | MIT (Papyrus 自有原创) | Papyrus 原创矢量与位图资产，见 assets/brand/NOTICE.txt |
+| `png/icon-badge-64.png` | 3044 | `41ee71c7bc5a2301107bede0f8fd1e4665e3c35002c3464de41466a5e1d1be89` | 应用图标徽章位图 64×64 px（透明圆角外角） | MIT (Papyrus 自有原创) | Papyrus 原创矢量与位图资产，见 assets/brand/NOTICE.txt |
+| `png/icon-glyph-1024.png` | 172014 | `b36fd4b125a13161e44799a1c1f4b9e907a2c79c777f573e9ee72b09b24152e5` | 透明底纯图形位图 1024×1024 px | MIT (Papyrus 自有原创) | Papyrus 原创矢量与位图资产，见 assets/brand/NOTICE.txt |
+| `png/icon-glyph-256.png` | 20506 | `770ca215b422b04e679d6f8085eeb5dfccfe065c3269e850f9d9815ed289cc0b` | 透明底纯图形位图 256×256 px | MIT (Papyrus 自有原创) | Papyrus 原创矢量与位图资产，见 assets/brand/NOTICE.txt |
+| `png/icon-glyph-512.png` | 60211 | `157646ed62d42227ea57f931f15de9e5f2915b14698be558bdb5a8e8caf75380` | 透明底纯图形位图 512×512 px | MIT (Papyrus 自有原创) | Papyrus 原创矢量与位图资产，见 assets/brand/NOTICE.txt |
+| `png/lockup-badge-color.png` | 63483 | `542514eddaba669e413ded18c1b6c62267f4585af1d3ac159151431e1caebd25` | 徽章+彩色字横排高清透明 PNG（2048px 宽） | MIT (Papyrus 自有原创) | Papyrus 原创矢量与位图资产，见 assets/brand/NOTICE.txt |
+| `png/lockup-badge-white.png` | 64011 | `90cbe440c760967c8d4374aac4d0046bc30f4301ded5c715362a9185a03a0b5f` | 徽章+白字横排高清透明 PNG（2048px 宽） | MIT (Papyrus 自有原创) | Papyrus 原创矢量与位图资产，见 assets/brand/NOTICE.txt |
+| `png/lockup-glyph-color.png` | 81609 | `7be338fefbbc7540c185c96dc5f6f5a5ce8ba46eda6b0149c8e3469cbe4552f1` | 纯图形+彩色字横排高清透明 PNG（2048px 宽） | MIT (Papyrus 自有原创) | Papyrus 原创矢量与位图资产，见 assets/brand/NOTICE.txt |
+| `png/lockup-glyph-ink.png` | 80809 | `797220f29150e3583ad7bea553b0013e5dc5ffb7cde8b09b741feb73d6d99f2a` | 纯图形+深灰字横排高清透明 PNG（2048px 宽） | MIT (Papyrus 自有原创) | Papyrus 原创矢量与位图资产，见 assets/brand/NOTICE.txt |
+| `png/wordmark-color.png` | 45587 | `8f02912261eeb8250e26da8b7b6e1933d017a3144dd7dd5d4fe0584ad41467f6` | 彩色字标高清透明 PNG（2048px 宽） | MIT (Papyrus 自有原创) | Papyrus 原创矢量与位图资产，见 assets/brand/NOTICE.txt |
+| `png/wordmark-ink.png` | 44416 | `75efc6bb3492b93e946b8d51f80809317a96c04fa61c2e3cafaaf9fd2b49d038` | 深墨灰字标高清透明 PNG（2048px 宽） | MIT (Papyrus 自有原创) | Papyrus 原创矢量与位图资产，见 assets/brand/NOTICE.txt |
+| `svg/icon-badge.svg` | 16748 | `c706d60d948704bcb1ee29b21107902d693f81dee97539b510b30c1aa3fe1dff` | 矢量图标 · 白底圆角徽章版 | MIT (Papyrus 自有原创) | Papyrus 原创矢量与位图资产，见 assets/brand/NOTICE.txt |
+| `svg/icon-glyph.svg` | 16469 | `15875cc67a76f9b23f7b4269169c5a39a8ab277538c74c0008928e40db1dcb35` | 矢量图标 · 透明底纯图形版 | MIT (Papyrus 自有原创) | Papyrus 原创矢量与位图资产，见 assets/brand/NOTICE.txt |
+| `svg/lockup-badge-color.svg` | 17758 | `3e21a8076556dba9ed194da7b5dbd49202e76e6063707593c0aca470709426e7` | 横排组合 · 徽章图标 + 彩色字标 | MIT (Papyrus 自有原创) | Papyrus 原创矢量与位图资产，见 assets/brand/NOTICE.txt |
+| `svg/lockup-badge-white.svg` | 17758 | `3d31ff372ad8886d2c7b9af0de014360c8eaf416cd0ebad1a757408ac10a0b6d` | 横排组合 · 徽章图标 + 白色字标（深色背景） | MIT (Papyrus 自有原创) | Papyrus 原创矢量与位图资产，见 assets/brand/NOTICE.txt |
+| `svg/lockup-glyph-color.svg` | 17524 | `218b97c6d350b09f515f68f27d91e6e990f142e6c3d5e383c288d61052110009` | 横排组合 · 纯图形 + 彩色字标 | MIT (Papyrus 自有原创) | Papyrus 原创矢量与位图资产，见 assets/brand/NOTICE.txt |
+| `svg/lockup-glyph-ink.svg` | 17524 | `d454b68ed789bc85ceafc508b11b3126a70ba36648844a774280a4cc2050f7b7` | 横排组合 · 纯图形 + 深墨灰字标 | MIT (Papyrus 自有原创) | Papyrus 原创矢量与位图资产，见 assets/brand/NOTICE.txt |
+| `svg/wordmark-color.svg` | 1572 | `6c8a0fef92eacc31e5f6629b26613843caf3e8a123d45b461c352503b7bc694b` | 矢量商标字标 · 彩色原色版（纯路径无字体依赖） | MIT (Papyrus 自有原创) | Papyrus 原创矢量与位图资产，见 assets/brand/NOTICE.txt |
+| `svg/wordmark-ink.svg` | 1572 | `4ee3da8a29ebb921234b246582afdc445b5aee0d9bd6be3eb92ef78b4fdd0b88` | 矢量商标字标 · 深墨灰单色版（黑白稿/单色场景） | MIT (Papyrus 自有原创) | Papyrus 原创矢量与位图资产，见 assets/brand/NOTICE.txt |
+
+## 排除范围与集成约定
+
+- `preview/` 子目录：仅用于本地预览，**不入台账**，不纳入构建与发行包白名单；`asset-manifest.json` 的 `non_distributable_dirs` 与 `planned_integration.excluded_from_build_and_release` 均明确排除该目录。
+- 未登记的非 `.rs` 文件不得落入 `crates/**`；如需在界面中引用品牌资产，应引用本台账已登记资产（若复制进 `crates/`，须先确保台账覆盖对应文件），并接受 `scripts/check_assets.ps1` 门禁检查。
+- **build.rs 图标嵌入约定**：按 [roadmap.md](roadmap.md) 的发布前置规划，通过 `crates/papyrus-app/build.rs` 将 `papyrus-glyph.ico` 作为 Windows 图标资源（资源 ID=1）嵌入，不重复编译 `RT_MANIFEST`（`gpui-pre` 的 `windows-manifest` 已提供）。
+- **M6 白名单打包约定**：凭本台账内合规图标与资产身份进入 `release-staging` 白名单打包交付；`preview/` 不进入发行包，未登记资产不得打包。
+- 商标使用权与代码 MIT 许可相互独立：依 MIT 许可可使用代码，但使用 Papyrus 品牌标识时不应暗示获得官方背书（详见 `assets/brand/NOTICE.txt`）。
+
+
+## 数学字体分发说明
+
+KaTeX 字体随 Cargo 依赖 ratex-katex-fonts 0.1.16 嵌入，由 SIL OFL 1.1 单独许可。来源为 [KaTeX](https://github.com/KaTeX/KaTeX)。打包时从锁定的 crate 读取 FONT_NOTICE.txt 与 OFL.txt 并附到第三方声明。字体不计入上面的 28 项自有品牌资产。

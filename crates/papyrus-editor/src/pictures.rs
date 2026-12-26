@@ -1,0 +1,856 @@
+use super::*;
+use papyrus_media::vector::{Preview, Primitive, Scene};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
+/// In-memory decoded bitmap LRU budget (128 MiB holds ~40–120 screenshots warm).
+const BUDGET: usize = 128 * 1024 * 1024;
+const DECODE_MAX_WIDTH: u32 = 1200;
+const DECODE_MAX_HEIGHT: u32 = 900;
+const MAX_REMOTE_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+/// Match Chromium/Electron HTTP/2 multiplexing concurrency so documents with many
+/// images warm up in parallel without blocking on 4-slot queues.
+const MAX_CONCURRENT_LOADS: usize = 12;
+const MAX_PREFETCH_KEYS: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum ImageSizing {
+    Auto,
+    WidthPx(f32),
+    WidthPercent(f32),
+    Zoom(f32),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum ImageKey {
+    Local(PathBuf),
+    Remote(String),
+    Diagram(String),
+}
+
+impl ImageKey {
+    fn resolve(doc: Option<&Path>, dest: &str) -> Option<Self> {
+        let trimmed = dest.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+            return Some(Self::Remote(trimmed.to_string()));
+        }
+        let clean = trimmed.replace("%20", " ");
+        let path = Path::new(&clean);
+        if path.is_absolute() {
+            return Some(Self::Local(path.to_path_buf()));
+        }
+        if clean.contains(':') || path.has_root() {
+            return None;
+        }
+        let parent = doc?.parent()?;
+        Some(Self::Local(parent.join(clean)))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Pictures {
+    items: HashMap<ImageKey, Entry>,
+    loading: Vec<Arc<ImageKey>>,
+    pub visible: Vec<ImageKey>,
+    /// All image URLs/paths discovered in the current document for eager background prefetch.
+    prefetch: Vec<ImageKey>,
+    clock: u64,
+}
+struct Entry {
+    scene: Option<Arc<Scene>>,
+    bitmap: Option<Arc<RenderImage>>,
+    size: Size<Pixels>,
+    bytes: usize,
+    last_access: u64,
+    failed: bool,
+}
+pub(super) struct Picture {
+    pub bounds: Bounds<Pixels>,
+    pub scene: Option<Arc<Scene>>,
+    pub bitmap: Option<Arc<RenderImage>>,
+    pub source: u64,
+}
+impl Pictures {
+    pub fn clear(&mut self, w: &mut Window) {
+        for (_, e) in self.items.drain() {
+            if let Some(img) = e.bitmap {
+                let _ = w.drop_image(img);
+            }
+        }
+        self.visible.clear();
+        self.prefetch.clear();
+        self.loading.clear();
+    }
+    /// Release decoded GPU/RAM bitmaps for an inactive tab while keeping
+    /// intrinsic image dimensions so returning to the tab avoids layout jump.
+    pub fn release_bitmaps(&mut self, w: &mut Window) {
+        for e in self.items.values_mut() {
+            if let Some(img) = e.bitmap.take() {
+                let _ = w.drop_image(img);
+            }
+            e.scene = None;
+            e.bytes = 0;
+        }
+        self.visible.clear();
+        self.loading.clear();
+    }
+    pub fn set_document_images(&mut self, doc: Option<&Path>, destinations: &[String]) {
+        self.prefetch.clear();
+        for dest in destinations {
+            if self.prefetch.len() >= MAX_PREFETCH_KEYS {
+                break;
+            }
+            if let Some(key) = ImageKey::resolve(doc, dest)
+                && !self.prefetch.contains(&key)
+            {
+                self.prefetch.push(key);
+            }
+        }
+    }
+    pub fn place(
+        &mut self,
+        doc: Option<&Path>,
+        dest: &str,
+        source: u64,
+        origin: Point<Pixels>,
+        width: f32,
+        zoom: f32,
+    ) -> Option<Picture> {
+        self.place_sized(doc, dest, source, origin, width, zoom, ImageSizing::Auto)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn place_sized(
+        &mut self,
+        doc: Option<&Path>,
+        dest: &str,
+        source: u64,
+        origin: Point<Pixels>,
+        width: f32,
+        zoom: f32,
+        sizing: ImageSizing,
+    ) -> Option<Picture> {
+        let key = ImageKey::resolve(doc, dest)?;
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        if let Some(existing) = self.items.get_mut(&key) {
+            existing.last_access = tick;
+            if existing.failed {
+                return None;
+            }
+        }
+        if !self.visible.contains(&key) {
+            self.visible.push(key.clone());
+        }
+        let z = zoom.clamp(0.25, 4.0);
+        let entry = self.items.get(&key);
+        let mut dims = entry.map_or(
+            size(px((width.min(180.) * z).min(width)), px(48. * z)),
+            |e| size(e.size.width * z, e.size.height * z),
+        );
+        match sizing {
+            ImageSizing::Auto => {}
+            ImageSizing::WidthPx(target_w) if dims.width > px(1.) => {
+                let w = (target_w * z).max(16.);
+                dims.height *= px(w) / dims.width;
+                dims.width = px(w);
+            }
+            ImageSizing::WidthPercent(pct) if dims.width > px(1.) => {
+                let w = (width * (pct / 100.).clamp(0.05, 1.0)).max(16.);
+                dims.height *= px(w) / dims.width;
+                dims.width = px(w);
+            }
+            ImageSizing::Zoom(factor) => {
+                let f = factor.clamp(0.05, 4.0);
+                dims.width *= f;
+                dims.height *= f;
+            }
+            _ => {}
+        }
+        if dims.width > px(width) {
+            dims.height *= px(width) / dims.width;
+            dims.width = px(width);
+        }
+        let x_offset = ((width - f32::from(dims.width)) * 0.5).max(0.);
+        Some(Picture {
+            bounds: Bounds::new(point(origin.x + px(x_offset), origin.y), dims),
+            scene: entry.and_then(|e| e.scene.clone()),
+            bitmap: entry.and_then(|e| e.bitmap.clone()),
+            source,
+        })
+    }
+    pub(super) fn diagram(&mut self, source: &str) -> Option<(Arc<RenderImage>, Size<Pixels>)> {
+        if source.len() > 65536 {
+            return None;
+        }
+        let key = ImageKey::Diagram(source.to_owned());
+        if !self.visible.contains(&key) {
+            self.visible.push(key.clone());
+        }
+        let entry = self.items.get_mut(&key)?;
+        self.clock = self.clock.wrapping_add(1);
+        entry.last_access = self.clock;
+        Some((entry.bitmap.clone()?, entry.size))
+    }
+    fn evict(&mut self, mut release: impl FnMut(Arc<RenderImage>)) -> usize {
+        let mut used = 0usize;
+        for e in self.items.values_mut() {
+            if let Some(img) = &e.bitmap {
+                if e.bytes == 0 {
+                    e.bytes = img.as_bytes(0).map_or(0, |b| b.len());
+                }
+                used = used.saturating_add(e.bytes);
+            }
+        }
+        if used > BUDGET {
+            let mut candidates: Vec<(ImageKey, u64)> = self
+                .items
+                .iter()
+                .filter(|(k, e)| e.bitmap.is_some() && !self.visible.contains(k))
+                .map(|(k, e)| ((*k).clone(), e.last_access))
+                .collect();
+            candidates.sort_by_key(|(_, access)| *access);
+            for (k, _) in candidates {
+                if used <= BUDGET {
+                    break;
+                }
+                if let Some(entry) = self.items.get_mut(&k)
+                    && let Some(img) = entry.bitmap.take()
+                {
+                    used = used.saturating_sub(entry.bytes);
+                    entry.bytes = 0;
+                    release(img);
+                }
+            }
+        }
+        if self.items.len() > 4096 {
+            self.items
+                .retain(|k, e| self.visible.contains(k) || e.bitmap.is_some() || e.scene.is_some());
+        }
+        used
+    }
+    pub fn refresh(&mut self, _width: f32, w: &mut Window, cx: &mut Context<Editor>) {
+        let used = self.evict(|image| {
+            let _ = w.drop_image(image);
+        });
+        // Keep a safety headroom before starting speculative offscreen prefetches,
+        // while always allowing visible/overscan images to load.
+        let allow_prefetch = used < (BUDGET * 3) / 4;
+        while self.loading.len() < MAX_CONCURRENT_LOADS {
+            let needs_load = |k: &&ImageKey| {
+                !self.loading.iter().any(|l| l.as_ref() == *k)
+                    && self
+                        .items
+                        .get(*k)
+                        .is_none_or(|e| !e.failed && e.bitmap.is_none() && e.scene.is_none())
+            };
+            let next_key = self.visible.iter().find(needs_load).or_else(|| {
+                allow_prefetch
+                    .then(|| self.prefetch.iter().find(needs_load))
+                    .flatten()
+            });
+            let Some(key) = next_key else {
+                break;
+            };
+            let key = Arc::new(key.clone());
+            self.loading.push(key.clone());
+            let target = key.clone();
+            let job = cx.background_executor().spawn(async move {
+                match target.as_ref() {
+                    ImageKey::Local(file) => {
+                        if file
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+                        {
+                            papyrus_media::vector::preview(
+                                file,
+                                DECODE_MAX_WIDTH,
+                                DECODE_MAX_HEIGHT,
+                            )
+                        } else {
+                            papyrus_media::thumbnail(file, DECODE_MAX_WIDTH, DECODE_MAX_HEIGHT)
+                                .map(Preview::Bitmap)
+                        }
+                    }
+                    ImageKey::Diagram(src) => {
+                        let mut img = papyrus_media::rich::render(
+                            papyrus_media::rich::Kind::Mermaid,
+                            src,
+                            [0; 3],
+                        )
+                        .ok_or_else(|| std::io::Error::other("Unsupported diagram"))?;
+                        for p in img.pixels_mut() {
+                            p.0.swap(0, 2);
+                        }
+                        Ok(Preview::Bitmap(img))
+                    }
+                    ImageKey::Remote(url) => load_or_fetch_remote_image(url).map(Preview::Bitmap),
+                }
+            });
+            cx.spawn_in(w, async move |view, cx| {
+                let result = job.await;
+                let _ = cx.update(|w, cx| {
+                    view.update(cx, |e, cx| {
+                        let cache = &mut e.pictures;
+                        let Some(pos) = cache
+                            .loading
+                            .iter()
+                            .position(|current| Arc::ptr_eq(current, &key))
+                        else {
+                            return;
+                        };
+                        cache.loading.swap_remove(pos);
+                        cache.clock = cache.clock.wrapping_add(1);
+                        let tick = cache.clock;
+                        let entry = match result {
+                            Ok(Preview::Native(scene)) => {
+                                let scale = (DECODE_MAX_WIDTH as f32 / scene.width)
+                                    .min(DECODE_MAX_HEIGHT as f32 / scene.height)
+                                    .min(1.0);
+                                Entry {
+                                    size: size(px(scene.width * scale), px(scene.height * scale)),
+                                    scene: Some(Arc::new(scene)),
+                                    bitmap: None,
+                                    bytes: 0,
+                                    last_access: tick,
+                                    failed: false,
+                                }
+                            }
+                            Ok(Preview::Bitmap(img)) => {
+                                let byte_len = img.as_raw().len();
+                                Entry {
+                                    scene: None,
+                                    size: size(px(img.width() as f32), px(img.height() as f32)),
+                                    bytes: byte_len,
+                                    last_access: tick,
+                                    failed: false,
+                                    bitmap: Some(Arc::new(RenderImage::new(vec![
+                                        image::Frame::new(img),
+                                    ]))),
+                                }
+                            }
+                            Err(_) => Entry {
+                                scene: None,
+                                size: Default::default(),
+                                bitmap: None,
+                                bytes: 0,
+                                last_access: tick,
+                                failed: true,
+                            },
+                        };
+                        if let Some(old) = cache
+                            .items
+                            .insert((*key).clone(), entry)
+                            .and_then(|e| e.bitmap)
+                        {
+                            let _ = w.drop_image(old);
+                        }
+                        cache.evict(|image| {
+                            let _ = w.drop_image(image);
+                        });
+                        cx.notify();
+                    })
+                });
+            })
+            .detach();
+        }
+    }
+}
+
+fn remote_cache_path(url: &str) -> PathBuf {
+    let dir = papyrus_config::StoragePaths::resolve()
+        .ok()
+        .map(|p| p.cache_dir().join("images"))
+        .unwrap_or_else(|| std::env::temp_dir().join("papyrus-cache").join("images"));
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for &b in url.as_bytes() {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = h2
+            .wrapping_add(u64::from(b))
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    dir.join(format!("{h1:016x}{h2:016x}_{}.img", url.len()))
+}
+
+fn load_or_fetch_remote_image(url: &str) -> std::io::Result<image::RgbaImage> {
+    let cache_file = remote_cache_path(url);
+    if cache_file.is_file()
+        && let Ok(meta) = std::fs::metadata(&cache_file)
+        && meta.len() > 0
+        && meta.len() <= MAX_REMOTE_IMAGE_BYTES as u64
+        && let Ok(cached_bytes) = std::fs::read(&cache_file)
+    {
+        if let Ok(decoded) =
+            papyrus_media::thumbnail_bytes(&cached_bytes, DECODE_MAX_WIDTH, DECODE_MAX_HEIGHT)
+        {
+            return Ok(decoded);
+        }
+        let _ = std::fs::remove_file(&cache_file);
+    }
+
+    let bytes = papyrus_platform::http::fetch_url_bytes(url, MAX_REMOTE_IMAGE_BYTES)?;
+    let decoded = papyrus_media::thumbnail_bytes(&bytes, DECODE_MAX_WIDTH, DECODE_MAX_HEIGHT)?;
+
+    if let Some(parent) = cache_file.parent()
+        && std::fs::create_dir_all(parent).is_ok()
+    {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp = cache_file.with_extension(format!("tmp-{}-{nanos}", std::process::id()));
+        if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &cache_file).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+    Ok(decoded)
+}
+impl Editor {
+    pub(super) fn paste(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        if let Some(text) = item.text() {
+            self.update_text(self.range(), &text, w, cx);
+            return;
+        }
+        let Some(img) = item.entries().iter().find_map(|i| {
+            if let ClipboardEntry::Image(img) = i {
+                Some(img)
+            } else {
+                None
+            }
+        }) else {
+            return;
+        };
+        if self.read_only || !self.document.is_writable() || self.rectangle().is_some() {
+            return;
+        }
+        let Some(doc) = self.path.clone() else {
+            self.status = "请先保存文档，再粘贴图片".into();
+            cx.notify();
+            return;
+        };
+        let version = self.document.version();
+        let range = self.range();
+        if img.bytes.len() > 64 << 20 {
+            self.status = "剪贴板图片超过 64 MiB".into();
+            cx.notify();
+            return;
+        }
+        let bytes = img.bytes.clone();
+        let file = doc.clone();
+        let identity = self.document.content_id();
+        let job = cx
+            .background_executor()
+            .spawn(async move { store_image(&file, bytes) });
+        cx.spawn_in(w, async move |view, cx| {
+            let result = job.await;
+            let _ = cx.update(|w, cx| {
+                view.update(cx, |e, cx| {
+                    match result {
+                        Ok(link)
+                            if e.path.as_ref() == Some(&doc)
+                                && e.document.content_id() == identity
+                                && e.document.version() == version
+                                && e.range() == range
+                                && e.composition.is_none() =>
+                        {
+                            e.update_text(range, &link, w, cx)
+                        }
+                        Ok(link) => {
+                            e.status = format!("文档或选区已变化，图片已保存，未插入 {link}")
+                        }
+                        Err(err) => e.status = format!("图片粘贴失败 · {err}"),
+                    }
+                    cx.notify();
+                })
+            });
+        })
+        .detach();
+    }
+}
+
+fn store_image(file: &Path, bytes: Vec<u8>) -> std::io::Result<String> {
+    if matches!(image::guess_format(&bytes), Ok(image::ImageFormat::Bmp)) {
+        let mut reader =
+            image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Bmp);
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(64 << 20);
+        limits.max_image_width = Some(8192);
+        limits.max_image_height = Some(8192);
+        reader.limits(limits);
+        let decoded = reader.decode().map_err(std::io::Error::other)?;
+        let mut out = std::io::Cursor::new(Vec::new());
+        decoded
+            .write_to(&mut out, image::ImageFormat::Png)
+            .map_err(std::io::Error::other)?;
+        papyrus_media::save_clipboard(file, out.get_ref())
+    } else {
+        papyrus_media::save_clipboard(file, &bytes)
+    }
+}
+
+pub(super) fn paint_scene(
+    scene: &Scene,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let scale = f32::from(bounds.size.width) / scene.width;
+    let pos = |x: f32, y: f32| bounds.origin + point(px(x * scale), px(y * scale));
+    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        for item in &scene.items {
+            match *item {
+                Primitive::Rect {
+                    x,
+                    y,
+                    width,
+                    height,
+                    color,
+                } => window.paint_quad(fill(
+                    Bounds::new(pos(x, y), size(px(width * scale), px(height * scale))),
+                    rgb(color),
+                )),
+                Primitive::Line {
+                    start,
+                    end,
+                    stroke,
+                    color,
+                } => {
+                    let mut path = PathBuilder::stroke(px(stroke * scale));
+                    path.move_to(pos(start.0, start.1));
+                    path.line_to(pos(end.0, end.1));
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, rgb(color));
+                    }
+                }
+                Primitive::Text {
+                    x,
+                    y,
+                    size,
+                    color,
+                    ref text,
+                } => {
+                    let run = TextRun {
+                        len: text.len(),
+                        font: window.text_style().font(),
+                        color: rgb(color).into(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let line = window.text_system().shape_line(
+                        text.clone().into(),
+                        px(size * scale),
+                        &[run],
+                        None,
+                    );
+                    let origin = pos(x, y) - point(px(0.), line.ascent);
+                    let _ = line.paint(
+                        origin,
+                        line.ascent + line.descent,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Arc, BUDGET, Entry, ImageKey, Pictures, RenderImage, px, size};
+    #[test]
+    fn dib_clipboard_bmp_roundtrips_through_a_relative_png_link() {
+        let folder = std::env::temp_dir().join(format!(
+            "papyrus-dib-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&folder).unwrap();
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(5, 3, image::Rgb([12, 34, 56])))
+            .write_to(&mut encoded, image::ImageFormat::Bmp)
+            .unwrap();
+        let link = super::store_image(&folder.join("日记.md"), encoded.into_inner()).unwrap();
+        let mut document = papyrus_core::Document::new("记录");
+        document.replace(6..6, &link).unwrap();
+        let text = document.read(0..document.len()).unwrap();
+        let parsed = papyrus_markdown::parse(
+            &document.snapshot(),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        let projected = papyrus_markdown::project(&parsed, &text).unwrap();
+        let image = &projected.blocks[0].links[0];
+        assert!(image.is_image && image.destination.ends_with(".png"));
+        let path = folder.join(&image.destination);
+        let pixels = papyrus_media::thumbnail(&path, 100, 100).unwrap();
+        assert_eq!(pixels.get_pixel(0, 0).0, [56, 34, 12, 255]);
+        document.undo().unwrap();
+        assert_eq!(document.read(0..document.len()).unwrap(), "记录");
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(folder).unwrap();
+    }
+
+    #[test]
+    fn offscreen_bitmaps_remain_cached_within_budget_and_evict_lru_above_budget() {
+        let mut cache = Pictures::default();
+        let dims = size(px(1600.), px(600.));
+        // Each 1600x600 RGBA image is 3,840,000 bytes (~3.66 MiB).
+        // 4 images (~14.6 MiB) fit well inside the 128 MiB LRU budget even when offscreen!
+        let mut first_batch = Vec::new();
+        for i in 0usize..4 {
+            let path = ImageKey::Local(std::path::PathBuf::from(format!("warm_{i}.png")));
+            let img = image::RgbaImage::new(1600, 600);
+            let bytes = img.as_raw().len();
+            let data = Arc::new(RenderImage::new(vec![image::Frame::new(img)]));
+            first_batch.push(Arc::downgrade(&data));
+            cache.items.insert(
+                path,
+                Entry {
+                    bitmap: Some(data),
+                    scene: None,
+                    size: dims,
+                    bytes,
+                    last_access: (i + 1) as u64,
+                    failed: false,
+                },
+            );
+        }
+        cache.visible.clear();
+        let used = cache.evict(drop);
+        assert!(used > 0 && used <= BUDGET);
+        assert!(
+            first_batch.iter().all(|w| w.upgrade().is_some()),
+            "offscreen bitmaps within the 128 MiB budget must stay warm on scroll"
+        );
+
+        // Now exceed 128 MiB (add 34 more 3.66 MiB images -> 38 * 3.84 MB = 145.9 MB > 134.2 MB).
+        for i in 4usize..38 {
+            let path = ImageKey::Local(std::path::PathBuf::from(format!("warm_{i}.png")));
+            let img = image::RgbaImage::new(1600, 600);
+            let bytes = img.as_raw().len();
+            let data = Arc::new(RenderImage::new(vec![image::Frame::new(img)]));
+            cache.items.insert(
+                path,
+                Entry {
+                    bitmap: Some(data),
+                    scene: None,
+                    size: dims,
+                    bytes,
+                    last_access: (i + 1) as u64,
+                    failed: false,
+                },
+            );
+        }
+        let used_after = cache.evict(drop);
+        assert!(used_after <= BUDGET);
+        // Oldest LRU items (`last_access` 1..=4) are evicted first while intrinsic dimensions remain.
+        assert!(first_batch.iter().all(|w| w.upgrade().is_none()));
+        assert_eq!(cache.items.len(), 38);
+        assert!(cache.items.values().all(|e| e.size == dims));
+    }
+
+    #[test]
+    fn remote_https_urls_resolve_without_saved_document_path() {
+        let key = ImageKey::resolve(None, "https://s2.loli.net/2024/04/01/example.png");
+        assert_eq!(
+            key,
+            Some(ImageKey::Remote(
+                "https://s2.loli.net/2024/04/01/example.png".to_string()
+            ))
+        );
+        assert_eq!(ImageKey::resolve(None, "relative.png"), None);
+        assert_eq!(
+            ImageKey::resolve(Some(std::path::Path::new("C:/docs/a.md")), "relative.png"),
+            Some(ImageKey::Local(std::path::PathBuf::from(
+                "C:/docs/relative.png"
+            )))
+        );
+    }
+}
+
+#[cfg(test)]
+mod stable_layout {
+    use super::{
+        Arc, Bounds, Context, Document, Editor, Entry, ImageKey, RenderImage, Window, point, px,
+        size,
+    };
+    use gpui::{AppContext, EntityInputHandler};
+
+    fn prepare(src: &str, cx: &mut Context<Editor>) -> Editor {
+        let mut e = Editor::new(Document::new(src), cx);
+        e.caret = src.len() as u64;
+        e.anchor = e.caret;
+        let data = image::RgbaImage::new(650, 81);
+        e.pictures.items.insert(
+            ImageKey::Local("C:/probe.png".into()),
+            Entry {
+                bitmap: Some(Arc::new(RenderImage::new(vec![image::Frame::new(data)]))),
+                scene: None,
+                size: size(px(650.), px(81.)),
+                bytes: 650 * 81 * 4,
+                last_access: 0,
+                failed: false,
+            },
+        );
+        e
+    }
+    fn snapshot(
+        e: &mut Editor,
+        w: &mut Window,
+        cx: &mut Context<Editor>,
+        label: &str,
+    ) -> (usize, usize, usize, Option<f32>) {
+        e.request_parse(w, cx);
+        let surface = e.layout_surface(
+            Bounds::new(point(px(0.), px(0.)), size(px(1000.), px(900.))),
+            w,
+            cx,
+        );
+        let valid = surface
+            .pictures
+            .iter()
+            .filter(|p| p.bitmap.is_some())
+            .count();
+        let y = surface
+            .rows
+            .iter()
+            .rfind(|r| r.start <= surface.caret && surface.caret <= r.end)
+            .map(|r| f32::from(r.origin.y));
+        let counts = (valid, surface.media.len(), surface.cells.len(), y);
+        assert!(
+            e.pictures
+                .items
+                .values()
+                .any(|entry| entry.bitmap.is_some()),
+            "lost cached image during {label}"
+        );
+
+        counts
+    }
+    #[gpui::test]
+    fn isolated_preedit(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let cases = [
+            "![sample](C:/probe.png)\n\n---\n\n正文段落\n\n开始输入",
+            "![sample](C:/probe.png)\n\n$$a^2+b^2$$\n\n```mermaid\nflowchart TD\nA-->B\n```\n\n|a|b|\n|---|---|\n|1|2|\n\n开始输入",
+            "![sample](C:/probe.png)\n开始输入",
+            "开始输入",
+        ];
+        cx.update(|w, cx| {
+            for src in cases {
+                let ed = cx.new(|cx| prepare(src, cx));
+                ed.update(cx, |e, cx| {
+                    let v = e.document.version();
+                    let start = snapshot(e, w, cx, "baseline");
+                    if src.starts_with("![") {
+                        assert_eq!(start.0, 1);
+                    }
+                    e.replace_and_mark_text_in_range(None, "w", None, w, cx);
+                    let pre = snapshot(e, w, cx, "start");
+                    e.replace_and_mark_text_in_range(None, "wo'yao", None, w, cx);
+                    let upd = snapshot(e, w, cx, "update");
+                    assert_eq!(e.document.version(), v);
+                    assert!(!e.document.is_dirty());
+                    e.unmark_text(w, cx);
+                    let cancel = snapshot(e, w, cx, "cancel");
+                    assert_eq!(e.document.version(), v);
+                    e.replace_and_mark_text_in_range(None, "wo'yao", None, w, cx);
+                    e.replace_text_in_range(None, "我要", w, cx);
+                    let done = snapshot(e, w, cx, "commit");
+                    assert_eq!(
+                        e.document.read(0..e.document.len()).unwrap(),
+                        format!("{src}我要")
+                    );
+                    assert_eq!(pre, upd);
+                    assert_eq!(pre, start);
+                    assert_eq!(start, cancel);
+                    assert_eq!(start, done);
+                    e.replace_text_in_range(None, "z", w, cx);
+                    let ascii = snapshot(e, w, cx, "ASCII");
+                    assert_eq!(start, ascii);
+                });
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn composing_in_table_preserves_grid_and_following_image(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let src = "| a | b |\n|---|---|\n| 中 | next |\n\n![sample](C:/probe.png)";
+        cx.update(|w, cx| {
+            let editor = cx.new(|cx| prepare(src, cx));
+            editor.update(cx, |e, cx| {
+                e.caret = src.find("中").unwrap() as u64 + 3;
+                e.anchor = e.caret;
+                let before = snapshot(e, w, cx, "before");
+                assert_eq!((before.0, before.2), (1, 4));
+                e.replace_and_mark_text_in_range(None, "wen", None, w, cx);
+                assert_eq!(snapshot(e, w, cx, "composing"), before);
+                let surface = e.layout_surface(
+                    Bounds::new(point(px(0.), px(0.)), size(px(1000.), px(900.))),
+                    w,
+                    cx,
+                );
+                assert_eq!(
+                    surface.pictures[0].source,
+                    src.find("sample").unwrap() as u64 + 3
+                );
+                assert!(
+                    surface
+                        .rows
+                        .iter()
+                        .any(|row| row.start == src.find("next").unwrap() as u64 + 3)
+                );
+            });
+        });
+    }
+    #[gpui::test]
+    fn async_gap(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let head = "![warm](C:/probe.png)\n\n正文";
+        let src = format!(
+            "{head}\n\n$$a+b$$\n\n```mermaid\nflowchart LR\nA-->B\n```\n\n{}",
+            "pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad\n\n".repeat(4200)
+        );
+
+        let ed = cx.update(|w, cx| {
+            let ed = cx.new(|cx| prepare(&src, cx));
+            ed.update(cx, |e, cx| {
+                e.caret = head.len() as u64;
+                e.anchor = e.caret;
+                e.request_parse(w, cx);
+            });
+            ed
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            ed.update(cx, |e, cx| {
+                let ready = snapshot(e, w, cx, "ready");
+                assert_eq!(ready.0, 1);
+                e.replace_text_in_range(None, "a", w, cx);
+                assert_eq!(ready, snapshot(e, w, cx, "pending"));
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            ed.update(cx, |e, cx| {
+                let ready = snapshot(e, w, cx, "finished");
+                assert_eq!(ready.0, 1);
+            })
+        });
+    }
+}

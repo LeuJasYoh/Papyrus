@@ -1,0 +1,132 @@
+use crate::dialect::DialectOptions;
+use crate::settings::{AppSettings, StartupAction, UiLanguage};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsSideEffect {
+    Persist,
+    ClearRecentFiles,
+    RestartRequired,
+    ReparseDocuments,
+    RelayoutDocuments,
+    RefreshFileTree,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsMutation {
+    SetAutoSave(bool),
+    SetSaveOnSwitch(bool),
+    SetRecordRecentFiles(bool),
+    SetStartupAction(StartupAction),
+    SetShowHiddenFiles(bool),
+    SetUseCustomFontSize(bool),
+    SetCustomFontSize(u8),
+    SetDefaultZoomLevel(i8),
+    SetLightTheme(String),
+    SetUseSeparateDarkTheme(bool),
+    SetDarkTheme(String),
+    SetUiLanguage(UiLanguage),
+    SetDialect(DialectOptions),
+    ResetToDefaults,
+}
+
+pub struct SettingsReducer;
+
+impl SettingsReducer {
+    pub fn apply(
+        settings: &mut AppSettings,
+        mutation: SettingsMutation,
+    ) -> Vec<SettingsSideEffect> {
+        let mut effects = Vec::new();
+        match mutation {
+            SettingsMutation::SetAutoSave(enabled) => {
+                settings.auto_save_enabled = enabled;
+                if enabled {
+                    settings.save_on_switch = true;
+                }
+                effects.push(SettingsSideEffect::Persist);
+            }
+            SettingsMutation::SetSaveOnSwitch(enabled) => {
+                if !settings.auto_save_enabled {
+                    settings.save_on_switch = enabled;
+                    effects.push(SettingsSideEffect::Persist);
+                }
+            }
+            SettingsMutation::SetRecordRecentFiles(enabled) => {
+                settings.record_recent_files = enabled;
+                effects.push(SettingsSideEffect::Persist);
+                if !enabled {
+                    effects.push(SettingsSideEffect::ClearRecentFiles);
+                }
+            }
+            SettingsMutation::SetStartupAction(action) => {
+                settings.startup_action = action;
+                effects.push(SettingsSideEffect::Persist);
+            }
+            SettingsMutation::SetShowHiddenFiles(show) => {
+                settings.show_hidden_files = show;
+                effects.push(SettingsSideEffect::Persist);
+                effects.push(SettingsSideEffect::RefreshFileTree);
+            }
+            SettingsMutation::SetUseCustomFontSize(enabled) => {
+                settings.use_custom_font_size = enabled;
+                effects.push(SettingsSideEffect::Persist);
+                effects.push(SettingsSideEffect::RelayoutDocuments);
+            }
+            SettingsMutation::SetCustomFontSize(px) => {
+                settings.custom_font_size = px.clamp(9, 24);
+                effects.push(SettingsSideEffect::Persist);
+                effects.push(SettingsSideEffect::RelayoutDocuments);
+            }
+            SettingsMutation::SetDefaultZoomLevel(level) => {
+                settings.default_zoom_level = level.clamp(-3, 6);
+                effects.push(SettingsSideEffect::Persist);
+                effects.push(SettingsSideEffect::RelayoutDocuments);
+            }
+            SettingsMutation::SetLightTheme(id) => {
+                settings.light_theme_id = id;
+                effects.push(SettingsSideEffect::Persist);
+                effects.push(SettingsSideEffect::RelayoutDocuments);
+            }
+            SettingsMutation::SetUseSeparateDarkTheme(enabled) => {
+                settings.use_separate_dark_theme = enabled;
+                effects.push(SettingsSideEffect::Persist);
+                effects.push(SettingsSideEffect::RelayoutDocuments);
+            }
+            SettingsMutation::SetDarkTheme(id) => {
+                settings.dark_theme_id = id;
+                effects.push(SettingsSideEffect::Persist);
+                effects.push(SettingsSideEffect::RelayoutDocuments);
+            }
+            SettingsMutation::SetUiLanguage(lang) => {
+                if settings.ui_language != lang {
+                    settings.ui_language = lang;
+                    effects.push(SettingsSideEffect::Persist);
+                    effects.push(SettingsSideEffect::RestartRequired);
+                }
+            }
+            SettingsMutation::SetDialect(dialect) => {
+                let changed =
+                    settings.dialect.options_fingerprint() != dialect.options_fingerprint();
+                settings.dialect = dialect;
+                settings.normalize();
+                effects.push(SettingsSideEffect::Persist);
+                if changed {
+                    effects.push(SettingsSideEffect::ReparseDocuments);
+                }
+            }
+            SettingsMutation::ResetToDefaults => {
+                let prev_lang = settings.ui_language;
+                *settings = AppSettings::default();
+                effects.push(SettingsSideEffect::Persist);
+                effects.push(SettingsSideEffect::ReparseDocuments);
+                effects.push(SettingsSideEffect::RelayoutDocuments);
+                effects.push(SettingsSideEffect::RefreshFileTree);
+                if prev_lang != settings.ui_language {
+                    effects.push(SettingsSideEffect::RestartRequired);
+                }
+            }
+        }
+        settings.normalize();
+        effects
+    }
+}

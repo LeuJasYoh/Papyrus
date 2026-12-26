@@ -1,0 +1,9 @@
+[package]
+name = "papyrus-commands"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+papyrus-config = { path = "../papyrus-config" }
+serde.workspace = true

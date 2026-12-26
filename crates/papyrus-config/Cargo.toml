@@ -1,0 +1,15 @@
+[package]
+name = "papyrus-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3 = "1.8"
+dirs.workspace = true
+papyrus-platform = { path = "../papyrus-platform" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

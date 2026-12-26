@@ -1,0 +1,405 @@
+use crate::settings::AppSettings;
+use serde_json::{Map, Value};
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const ENV_CONFIG_DIR: &str = "PAPYRUS_CONFIG_DIR";
+pub const ENV_DATA_DIR: &str = "PAPYRUS_DATA_DIR";
+
+/// Storage directory layout contract:
+/// - Default (portable / app-local): `<exe_dir>/data/` holds `settings.json`,
+///   `state/`, `drafts/`, `cache/`, `logs/`, and `updates/`, and `<exe_dir>/documents/`
+///   is the default save directory for new documents.
+/// - Read-only fallback (when `<exe_dir>` is not writable):
+///   Roaming (`%APPDATA%\Papyrus\`), Local (`%LOCALAPPDATA%\Papyrus\`), and
+///   Documents (`%USERPROFILE%\Documents\Papyrus\`).
+/// - Environment overrides: `PAPYRUS_CONFIG_DIR` and `PAPYRUS_DATA_DIR`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoragePaths {
+    pub roaming_dir: PathBuf,
+    pub local_dir: PathBuf,
+    pub documents_dir: PathBuf,
+}
+
+fn portable_dir_if_writable(exe_dir: &Path) -> Option<PathBuf> {
+    let data_dir = exe_dir.join("data");
+    if fs::create_dir_all(&data_dir).is_err() {
+        return None;
+    }
+    let probe = data_dir.join(format!(".papyrus-write-probe-{}", std::process::id()));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            Some(data_dir)
+        }
+        Err(_) => None,
+    }
+}
+
+impl StoragePaths {
+    pub fn resolve() -> io::Result<Self> {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        Self::resolve_with_exe_dir(exe_dir.as_deref())
+    }
+
+    pub fn resolve_with_exe_dir(exe_dir: Option<&Path>) -> io::Result<Self> {
+        let env_config = std::env::var_os(ENV_CONFIG_DIR).filter(|v| !v.is_empty());
+        let env_data = std::env::var_os(ENV_DATA_DIR).filter(|v| !v.is_empty());
+
+        let portable = if env_config.is_none() || env_data.is_none() {
+            exe_dir.and_then(portable_dir_if_writable)
+        } else {
+            None
+        };
+
+        let roaming_dir = match env_config {
+            Some(val) => PathBuf::from(val),
+            None => match &portable {
+                Some(dir) => dir.clone(),
+                None => dirs::config_dir()
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::NotFound, "roaming config dir unavailable")
+                    })?
+                    .join("Papyrus"),
+            },
+        };
+        let local_dir = match env_data.as_ref() {
+            Some(val) => PathBuf::from(val),
+            None => match portable.as_ref() {
+                Some(dir) => dir.clone(),
+                None => dirs::data_local_dir()
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::NotFound, "local data dir unavailable")
+                    })?
+                    .join("Papyrus"),
+            },
+        };
+        let documents_dir = match env_data {
+            Some(_) => local_dir.join("documents"),
+            None => match portable {
+                Some(_) => exe_dir
+                    .map(|dir| dir.join("documents"))
+                    .unwrap_or_else(|| local_dir.join("documents")),
+                None => dirs::document_dir()
+                    .map(|dir| dir.join("Papyrus"))
+                    .unwrap_or_else(|| local_dir.join("documents")),
+            },
+        };
+        Ok(Self {
+            roaming_dir,
+            local_dir,
+            documents_dir,
+        })
+    }
+
+    pub fn from_roots(roaming_dir: PathBuf, local_dir: PathBuf) -> Self {
+        let documents_dir = local_dir.join("documents");
+        Self {
+            roaming_dir,
+            local_dir,
+            documents_dir,
+        }
+    }
+
+    pub fn settings_file(&self) -> PathBuf {
+        self.roaming_dir.join("settings.json")
+    }
+
+    pub fn settings_backup_file(&self) -> PathBuf {
+        self.roaming_dir.join("settings.json.bak")
+    }
+
+    pub fn state_dir(&self) -> PathBuf {
+        self.local_dir.join("state")
+    }
+
+    pub fn drafts_dir(&self) -> PathBuf {
+        self.local_dir.join("drafts")
+    }
+
+    pub fn cache_dir(&self) -> PathBuf {
+        self.local_dir.join("cache")
+    }
+
+    pub fn logs_dir(&self) -> PathBuf {
+        self.local_dir.join("logs")
+    }
+
+    pub fn updates_dir(&self) -> PathBuf {
+        self.local_dir.join("updates")
+    }
+
+    pub fn documents_dir(&self) -> PathBuf {
+        self.documents_dir.clone()
+    }
+
+    pub fn ensure_documents_dir(&self) -> io::Result<PathBuf> {
+        fs::create_dir_all(&self.documents_dir)?;
+        Ok(self.documents_dir.clone())
+    }
+
+    pub fn ensure_dirs(&self) -> io::Result<()> {
+        fs::create_dir_all(&self.roaming_dir)?;
+        fs::create_dir_all(self.state_dir())?;
+        fs::create_dir_all(self.drafts_dir())?;
+        fs::create_dir_all(self.cache_dir())?;
+        fs::create_dir_all(self.logs_dir())?;
+        fs::create_dir_all(self.updates_dir())?;
+        fs::create_dir_all(&self.documents_dir)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadOutcome {
+    pub settings: AppSettings,
+    pub warnings: Vec<String>,
+    pub corrupt_backup: Option<PathBuf>,
+}
+
+pub struct SettingsStore {
+    paths: StoragePaths,
+}
+
+impl SettingsStore {
+    pub fn new(paths: StoragePaths) -> Self {
+        Self { paths }
+    }
+
+    pub fn paths(&self) -> &StoragePaths {
+        &self.paths
+    }
+
+    /// Load settings with two-tier corruption recovery:
+    /// 1. If the entire file is invalid JSON (or not a JSON object), rename it to
+    ///    `settings.json.corrupt-<unix_ms>` and fall back to defaults without clobbering.
+    /// 2. If the JSON object has individual fields with invalid types/values, fall back
+    ///    only those fields to defaults while preserving all valid fields.
+    pub fn load(&self) -> io::Result<LoadOutcome> {
+        let path = self.paths.settings_file();
+        if !path.exists() {
+            return Ok(LoadOutcome {
+                settings: AppSettings::default(),
+                warnings: Vec::new(),
+                corrupt_backup: None,
+            });
+        }
+
+        let raw = fs::read_to_string(&path)?;
+        let parsed: Value = match serde_json::from_str(&raw) {
+            Ok(Value::Object(map)) => Value::Object(map),
+            Ok(_) | Err(_) => {
+                let backup = backup_corrupt_file(&path)?;
+                return Ok(LoadOutcome {
+                    settings: AppSettings::default(),
+                    warnings: vec![format!(
+                        "Invalid settings JSON backed up to {}",
+                        backup.display()
+                    )],
+                    corrupt_backup: Some(backup),
+                });
+            }
+        };
+
+        // Fast path: full struct deserializes cleanly.
+        if let Ok(mut settings) = serde_json::from_value::<AppSettings>(parsed.clone()) {
+            settings.normalize();
+            return Ok(LoadOutcome {
+                settings,
+                warnings: Vec::new(),
+                corrupt_backup: None,
+            });
+        }
+
+        // Field-level fallback: merge valid fields onto default JSON object.
+        let mut base = match serde_json::to_value(AppSettings::default()) {
+            Ok(Value::Object(map)) => map,
+            _ => Map::new(),
+        };
+        let mut warnings = Vec::new();
+        if let Value::Object(incoming) = parsed {
+            for (key, value) in incoming {
+                if !base.contains_key(&key) {
+                    continue;
+                }
+                let mut probe = base.clone();
+                probe.insert(key.clone(), value.clone());
+                if serde_json::from_value::<AppSettings>(Value::Object(probe)).is_ok() {
+                    base.insert(key, value);
+                } else {
+                    warnings.push(format!("Reset invalid setting field `{key}` to default"));
+                }
+            }
+        }
+
+        let mut settings: AppSettings =
+            serde_json::from_value(Value::Object(base)).unwrap_or_else(|_| AppSettings::default());
+        settings.normalize();
+
+        Ok(LoadOutcome {
+            settings,
+            warnings,
+            corrupt_backup: None,
+        })
+    }
+
+    /// Save settings atomically via `papyrus_platform::atomic_write`, rotating the
+    /// previous `settings.json` to `settings.json.bak` first.
+    pub fn save(&self, settings: &AppSettings) -> io::Result<()> {
+        fs::create_dir_all(&self.paths.roaming_dir)?;
+        let path = self.paths.settings_file();
+        if path.exists() {
+            let bak = self.paths.settings_backup_file();
+            let _ = fs::copy(&path, &bak);
+        }
+        let mut normalized = settings.clone();
+        normalized.normalize();
+        let bytes = serde_json::to_vec_pretty(&normalized)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        let replace = path.exists();
+        papyrus_platform::atomic_write(&path, replace, |file| file.write_all(&bytes), || Ok(()))
+    }
+}
+
+fn backup_corrupt_file(path: &Path) -> io::Result<PathBuf> {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("settings.json");
+    let backup = path.with_file_name(format!("{file_name}.corrupt-{ts}"));
+    fs::rename(path, &backup)?;
+    Ok(backup)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reducer::{SettingsMutation, SettingsReducer, SettingsSideEffect};
+    use crate::settings::UiLanguage;
+    use tempfile::tempdir;
+
+    fn test_store() -> (tempfile::TempDir, SettingsStore) {
+        let dir = tempdir().unwrap();
+        let paths = StoragePaths::from_roots(dir.path().join("roaming"), dir.path().join("local"));
+        (dir, SettingsStore::new(paths))
+    }
+
+    #[test]
+    fn roundtrip_save_load_and_backup_rotation() {
+        let (_dir, store) = test_store();
+        let mut settings = AppSettings {
+            custom_font_size: 18,
+            default_zoom_level: 2,
+            light_theme_id: "papyrus-tex-nl".to_string(),
+            ..Default::default()
+        };
+
+        store.save(&settings).unwrap();
+        assert!(store.paths().settings_file().exists());
+        assert!(!store.paths().settings_backup_file().exists());
+
+        settings.custom_font_size = 20;
+        store.save(&settings).unwrap();
+        assert!(store.paths().settings_backup_file().exists());
+
+        let loaded = store.load().unwrap();
+        assert!(loaded.warnings.is_empty());
+        assert!(loaded.corrupt_backup.is_none());
+        assert_eq!(loaded.settings.custom_font_size, 20);
+        assert_eq!(loaded.settings.default_zoom_level, 2);
+        assert_eq!(loaded.settings.light_theme_id, "papyrus-tex-nl");
+    }
+
+    #[test]
+    fn field_level_corruption_falls_back_only_bad_field() {
+        let (_dir, store) = test_store();
+        fs::create_dir_all(&store.paths().roaming_dir).unwrap();
+        fs::write(
+            store.paths().settings_file(),
+            r#"{"indent_size": 4, "default_zoom_level": "not-a-number", "show_status_bar": false}"#,
+        )
+        .unwrap();
+
+        let loaded = store.load().unwrap();
+        assert!(loaded.corrupt_backup.is_none());
+        assert_eq!(loaded.settings.indent_size, 4);
+        assert!(!loaded.settings.show_status_bar);
+        assert_eq!(loaded.settings.default_zoom_level, 0);
+        assert_eq!(loaded.warnings.len(), 1);
+        assert!(loaded.warnings[0].contains("default_zoom_level"));
+    }
+
+    #[test]
+    fn whole_file_corrupt_json_is_backed_up_not_clobbered() {
+        let (_dir, store) = test_store();
+        fs::create_dir_all(&store.paths().roaming_dir).unwrap();
+        let bad = "{ broken json";
+        fs::write(store.paths().settings_file(), bad).unwrap();
+
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.settings, AppSettings::default());
+        let backup = loaded.corrupt_backup.expect("corrupt backup created");
+        assert!(backup.exists());
+        assert_eq!(fs::read_to_string(&backup).unwrap(), bad);
+        assert!(!store.paths().settings_file().exists());
+    }
+
+    #[test]
+    fn reducer_enforces_auto_save_locks_save_on_switch() {
+        let mut s = AppSettings::default();
+        assert!(!s.auto_save_enabled);
+        assert!(!s.save_on_switch);
+        assert!(!s.is_save_on_switch_disabled());
+
+        let effects = SettingsReducer::apply(&mut s, SettingsMutation::SetAutoSave(true));
+        assert!(effects.contains(&SettingsSideEffect::Persist));
+        assert!(s.auto_save_enabled);
+        assert!(s.save_on_switch);
+        assert!(s.is_save_on_switch_disabled());
+
+        // Attempting to turn off save_on_switch while auto_save is enabled is ignored.
+        let effects = SettingsReducer::apply(&mut s, SettingsMutation::SetSaveOnSwitch(false));
+        assert!(effects.is_empty());
+        assert!(s.save_on_switch);
+    }
+
+    #[test]
+    fn reducer_emits_reparse_and_restart_side_effects() {
+        let mut s = AppSettings::default();
+        let mut dialect = s.dialect.clone();
+        let before = dialect.options_fingerprint();
+        dialect.enable_highlight = !dialect.enable_highlight;
+        assert_ne!(before, dialect.options_fingerprint());
+
+        let effects = SettingsReducer::apply(&mut s, SettingsMutation::SetDialect(dialect));
+        assert!(effects.contains(&SettingsSideEffect::ReparseDocuments));
+
+        let effects =
+            SettingsReducer::apply(&mut s, SettingsMutation::SetUiLanguage(UiLanguage::En));
+        assert!(effects.contains(&SettingsSideEffect::RestartRequired));
+    }
+
+    #[test]
+    fn portable_storage_resolves_to_exe_adjacent_data_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StoragePaths::resolve_with_exe_dir(Some(dir.path())).unwrap();
+        let expected = dir.path().join("data");
+        assert_eq!(paths.roaming_dir, expected);
+        assert_eq!(paths.local_dir, expected);
+        assert_eq!(paths.documents_dir(), dir.path().join("documents"));
+        assert_eq!(paths.settings_file(), expected.join("settings.json"));
+        assert_eq!(paths.cache_dir(), expected.join("cache"));
+    }
+}

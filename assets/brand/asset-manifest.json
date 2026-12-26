@@ -1,0 +1,220 @@
+{
+  "schema_version": 1,
+  "asset_group": "papyrus-brand-official",
+  "brand_name": "Papyrus",
+  "status": "approved_planned_for_build_and_release",
+  "selected_variant": "ribbon-p (丝带光谱图标 + 同组原色字标)",
+  "license": "MIT",
+  "copyright": "Papyrus contributors",
+  "origin": "Original geometric vector artwork created for Papyrus using hand-authored SVG paths and native gradients; uses no third-party font files or third-party icon assets.",
+  "palette": {
+    "blue": "#3286FE",
+    "green": "#12BB5F",
+    "yellow": "#FFCE0C",
+    "yellow_text": "#FFC200",
+    "red": "#FE4947",
+    "ink": "#25282E"
+  },
+  "ico": {
+    "files": [
+      "papyrus.ico",
+      "papyrus-glyph.ico"
+    ],
+    "sizes_px": [
+      16,
+      24,
+      32,
+      48,
+      64,
+      128,
+      256
+    ],
+    "encoding": "PNG-compressed 32-bit RGBA frames"
+  },
+  "distributable_files": [
+    {
+      "path": "papyrus-glyph.ico",
+      "bytes": 36445,
+      "sha256": "1f88386bdf1e7f54a54773e78549e2b9cf2e126a863e9ba4555d221fd329eb63",
+      "purpose": "Windows 应用图标变体（透明底纯图形，内嵌 16–256px 七档尺寸）"
+    },
+    {
+      "path": "papyrus.ico",
+      "bytes": 32248,
+      "sha256": "9dc5d6c497cf46b5daf045b63be0847bb931e3a8277d2f94b6360c45a75b07ad",
+      "purpose": "Windows 主应用图标（白底圆角徽章，内嵌 16–256px 七档尺寸，计划经 build.rs 嵌入）"
+    },
+    {
+      "path": "png/icon-badge-1024.png",
+      "bytes": 124548,
+      "sha256": "a9b7a44c7d307aa8caafd9766559dd164ba0a762689cc8252140d4e971e30e79",
+      "purpose": "应用图标徽章位图 1024×1024 px（透明圆角外角）"
+    },
+    {
+      "path": "png/icon-badge-128.png",
+      "bytes": 7185,
+      "sha256": "df4140547e576f644c1085d1a31ea83796ac032df7e470677aa8ab615f229c75",
+      "purpose": "应用图标徽章位图 128×128 px（透明圆角外角）"
+    },
+    {
+      "path": "png/icon-badge-16.png",
+      "bytes": 584,
+      "sha256": "5237245f421d33d1cf36247113aa6ea6001ba30f6382b1cff8a73e43d12b431c",
+      "purpose": "应用图标徽章位图 16×16 px（透明圆角外角）"
+    },
+    {
+      "path": "png/icon-badge-24.png",
+      "bytes": 917,
+      "sha256": "3ac00004bd063a5a0a2f7f91c610603d252750279a1a38c5b1a097489918e9b8",
+      "purpose": "应用图标徽章位图 24×24 px（透明圆角外角）"
+    },
+    {
+      "path": "png/icon-badge-256.png",
+      "bytes": 16967,
+      "sha256": "df7e5c4320ecb5c453d3194aeaeecae1810e9a8b0e28d10da5a0610c01ec4a03",
+      "purpose": "应用图标徽章位图 256×256 px（透明圆角外角）"
+    },
+    {
+      "path": "png/icon-badge-32.png",
+      "bytes": 1285,
+      "sha256": "a59a651ac77071665c056492c8f88293fa7a2cb9f1f84155ec9b967c1f9ad6c2",
+      "purpose": "应用图标徽章位图 32×32 px（透明圆角外角）"
+    },
+    {
+      "path": "png/icon-badge-48.png",
+      "bytes": 2148,
+      "sha256": "f92b8579c919a13afff17f463d808876839f3ed38ab5211477bc3e981ebda378",
+      "purpose": "应用图标徽章位图 48×48 px（透明圆角外角）"
+    },
+    {
+      "path": "png/icon-badge-512.png",
+      "bytes": 45561,
+      "sha256": "1aa181a273f147feeebbba66ba73419b36f12f8ff12e6a59e3791a5a107f05d2",
+      "purpose": "应用图标徽章位图 512×512 px（透明圆角外角）"
+    },
+    {
+      "path": "png/icon-badge-64.png",
+      "bytes": 3044,
+      "sha256": "41ee71c7bc5a2301107bede0f8fd1e4665e3c35002c3464de41466a5e1d1be89",
+      "purpose": "应用图标徽章位图 64×64 px（透明圆角外角）"
+    },
+    {
+      "path": "png/icon-glyph-1024.png",
+      "bytes": 172014,
+      "sha256": "b36fd4b125a13161e44799a1c1f4b9e907a2c79c777f573e9ee72b09b24152e5",
+      "purpose": "透明底纯图形位图 1024×1024 px"
+    },
+    {
+      "path": "png/icon-glyph-256.png",
+      "bytes": 20506,
+      "sha256": "770ca215b422b04e679d6f8085eeb5dfccfe065c3269e850f9d9815ed289cc0b",
+      "purpose": "透明底纯图形位图 256×256 px"
+    },
+    {
+      "path": "png/icon-glyph-512.png",
+      "bytes": 60211,
+      "sha256": "157646ed62d42227ea57f931f15de9e5f2915b14698be558bdb5a8e8caf75380",
+      "purpose": "透明底纯图形位图 512×512 px"
+    },
+    {
+      "path": "png/lockup-badge-color.png",
+      "bytes": 63483,
+      "sha256": "542514eddaba669e413ded18c1b6c62267f4585af1d3ac159151431e1caebd25",
+      "purpose": "徽章+彩色字横排高清透明 PNG（2048px 宽）"
+    },
+    {
+      "path": "png/lockup-badge-white.png",
+      "bytes": 64011,
+      "sha256": "90cbe440c760967c8d4374aac4d0046bc30f4301ded5c715362a9185a03a0b5f",
+      "purpose": "徽章+白字横排高清透明 PNG（2048px 宽）"
+    },
+    {
+      "path": "png/lockup-glyph-color.png",
+      "bytes": 81609,
+      "sha256": "7be338fefbbc7540c185c96dc5f6f5a5ce8ba46eda6b0149c8e3469cbe4552f1",
+      "purpose": "纯图形+彩色字横排高清透明 PNG（2048px 宽）"
+    },
+    {
+      "path": "png/lockup-glyph-ink.png",
+      "bytes": 80809,
+      "sha256": "797220f29150e3583ad7bea553b0013e5dc5ffb7cde8b09b741feb73d6d99f2a",
+      "purpose": "纯图形+深灰字横排高清透明 PNG（2048px 宽）"
+    },
+    {
+      "path": "png/wordmark-color.png",
+      "bytes": 45587,
+      "sha256": "8f02912261eeb8250e26da8b7b6e1933d017a3144dd7dd5d4fe0584ad41467f6",
+      "purpose": "彩色字标高清透明 PNG（2048px 宽）"
+    },
+    {
+      "path": "png/wordmark-ink.png",
+      "bytes": 44416,
+      "sha256": "75efc6bb3492b93e946b8d51f80809317a96c04fa61c2e3cafaaf9fd2b49d038",
+      "purpose": "深墨灰字标高清透明 PNG（2048px 宽）"
+    },
+    {
+      "path": "svg/icon-badge.svg",
+      "bytes": 16748,
+      "sha256": "c706d60d948704bcb1ee29b21107902d693f81dee97539b510b30c1aa3fe1dff",
+      "purpose": "矢量图标 · 白底圆角徽章版"
+    },
+    {
+      "path": "svg/icon-glyph.svg",
+      "bytes": 16469,
+      "sha256": "15875cc67a76f9b23f7b4269169c5a39a8ab277538c74c0008928e40db1dcb35",
+      "purpose": "矢量图标 · 透明底纯图形版"
+    },
+    {
+      "path": "svg/lockup-badge-color.svg",
+      "bytes": 17758,
+      "sha256": "3e21a8076556dba9ed194da7b5dbd49202e76e6063707593c0aca470709426e7",
+      "purpose": "横排组合 · 徽章图标 + 彩色字标"
+    },
+    {
+      "path": "svg/lockup-badge-white.svg",
+      "bytes": 17758,
+      "sha256": "3d31ff372ad8886d2c7b9af0de014360c8eaf416cd0ebad1a757408ac10a0b6d",
+      "purpose": "横排组合 · 徽章图标 + 白色字标（深色背景）"
+    },
+    {
+      "path": "svg/lockup-glyph-color.svg",
+      "bytes": 17524,
+      "sha256": "218b97c6d350b09f515f68f27d91e6e990f142e6c3d5e383c288d61052110009",
+      "purpose": "横排组合 · 纯图形 + 彩色字标"
+    },
+    {
+      "path": "svg/lockup-glyph-ink.svg",
+      "bytes": 17524,
+      "sha256": "d454b68ed789bc85ceafc508b11b3126a70ba36648844a774280a4cc2050f7b7",
+      "purpose": "横排组合 · 纯图形 + 深墨灰字标"
+    },
+    {
+      "path": "svg/wordmark-color.svg",
+      "bytes": 1572,
+      "sha256": "6c8a0fef92eacc31e5f6629b26613843caf3e8a123d45b461c352503b7bc694b",
+      "purpose": "矢量商标字标 · 彩色原色版（纯路径无字体依赖）"
+    },
+    {
+      "path": "svg/wordmark-ink.svg",
+      "bytes": 1572,
+      "sha256": "4ee3da8a29ebb921234b246582afdc445b5aee0d9bd6be3eb92ef78b4fdd0b88",
+      "purpose": "矢量商标字标 · 深墨灰单色版（黑白稿/单色场景）"
+    }
+  ],
+  "non_distributable_dirs": [
+    "preview/"
+  ],
+  "integration_notes": {
+    "asset_ledger": "Mandatory registration in M4.5 increment-0 non-Cargo asset ledger (Papyrus self-owned original / MIT) so these assets qualify for M5 crates/** gates (if copied in) and M6 whitelist packaging.",
+    "m5_exe_icon": "Embed papyrus-glyph.ico via crates/papyrus-app/build.rs as ICON resource ID=1; do not compile a second RT_MANIFEST."
+  },
+  "planned_integration": {
+    "asset_ledger": "M4.5 增量 0：全部 distributable_files（28 个）登记进非 Cargo 资产台账（Papyrus 自有原创 / MIT），并按约定记入 LICENSE/声明汇总",
+    "ui_reference": "M4.5 界面（如关于页）可引用已登记台账内的字标或图形，未登记非 .rs 文件不得落入 crates/**",
+    "exe_icon": "经 build.rs 以资源 ID=1 嵌入 papyrus-glyph.ico，不重复编译 RT_MANIFEST",
+    "release_package": "M6：凭台账内合规图标身份进入白名单 release-staging 打包交付",
+    "excluded_from_build_and_release": [
+      "preview/"
+    ]
+  }
+}

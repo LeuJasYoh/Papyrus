@@ -1,0 +1,35 @@
+[package]
+name = "papyrus-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "papyrus"
+path = "src/main.rs"
+
+[dependencies]
+gpui.workspace = true
+gpui_platform.workspace = true
+papyrus-core = { path = "../papyrus-core" }
+papyrus-editor = { path = "../papyrus-editor" }
+papyrus-vfs = { path = "../papyrus-vfs" }
+log = "0.4"
+papyrus-workspace = { path = "../papyrus-workspace" }
+papyrus-media = { path = "../papyrus-media" }
+papyrus-config = { path = "../papyrus-config" }
+papyrus-commands = { path = "../papyrus-commands" }
+papyrus-theme = { path = "../papyrus-theme" }
+papyrus-platform = { path = "../papyrus-platform" }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+
+[target.'cfg(windows)'.dependencies]
+gpui_windows.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0"
+
+[features]
+native-smoke = []

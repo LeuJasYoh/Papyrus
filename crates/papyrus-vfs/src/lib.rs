@@ -1,0 +1,757 @@
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+use encoding_rs::GBK;
+use papyrus_core::{Document, RangeSource, Snapshot};
+use papyrus_platform::{FileStamp, atomic_write, file_stamp, open_regular, open_stable};
+
+pub const LARGE_THRESHOLD: u64 = 32 * 1024 * 1024;
+const PREVIEW_LIMIT: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Encoding {
+    Utf8,
+    Utf8Bom,
+    Utf16Le,
+    Utf16LeBom,
+    Utf16Be,
+    Utf16BeBom,
+    Gbk,
+}
+
+pub struct LoadedDocument {
+    pub document: Document,
+    pub file: FileSession,
+    pub warning: Option<String>,
+}
+
+const DISK_CACHE_BLOCK: usize = 256 * 1024;
+const DISK_CACHE_SLOTS: usize = 4;
+
+struct CachedBlock {
+    start: u64,
+    data: Vec<u8>,
+}
+
+struct DiskState {
+    file: File,
+    cache: Vec<CachedBlock>,
+    next_slot: usize,
+}
+
+struct DiskSource {
+    state: Mutex<DiskState>,
+    stamp: FileStamp,
+    offset: u64,
+}
+
+fn conflict() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "file changed externally")
+}
+
+fn unchanged(a: &FileStamp, b: &FileStamp) -> bool {
+    a.identity == b.identity && a.len == b.len && a.modified == b.modified
+}
+
+impl DiskSource {
+    fn new(file: File, stamp: FileStamp, offset: u64) -> Self {
+        Self {
+            state: Mutex::new(DiskState {
+                file,
+                cache: Vec::with_capacity(DISK_CACHE_SLOTS),
+                next_slot: 0,
+            }),
+            stamp,
+            offset,
+        }
+    }
+
+    fn read_raw(&self, offset: u64, bytes: &mut [u8]) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("disk source lock poisoned"))?;
+        if !unchanged(&file_stamp(&state.file)?, &self.stamp) {
+            return Err(conflict());
+        }
+        // Serve small/medium reads from the 4 x 256 KiB block cache when hit.
+        if bytes.len() <= DISK_CACHE_BLOCK {
+            for block in &state.cache {
+                let end = block.start + block.data.len() as u64;
+                if offset >= block.start && offset < end {
+                    let rel = (offset - block.start) as usize;
+                    let avail = block.data.len() - rel;
+                    let n = bytes.len().min(avail);
+                    bytes[..n].copy_from_slice(&block.data[rel..rel + n]);
+                    return Ok(n);
+                }
+            }
+            // Populate a 256 KiB aligned block on cache miss.
+            let block_start = (offset / DISK_CACHE_BLOCK as u64) * DISK_CACHE_BLOCK as u64;
+            let max_len = self
+                .stamp
+                .len
+                .saturating_sub(block_start)
+                .min(DISK_CACHE_BLOCK as u64) as usize;
+            if max_len > 0 {
+                let mut buf = vec![0u8; max_len];
+                state.file.seek(SeekFrom::Start(block_start))?;
+                let mut filled = 0usize;
+                while filled < max_len {
+                    let n = state.file.read(&mut buf[filled..])?;
+                    if n == 0 {
+                        break;
+                    }
+                    filled += n;
+                }
+                buf.truncate(filled);
+                if !unchanged(&file_stamp(&state.file)?, &self.stamp) {
+                    return Err(conflict());
+                }
+                if offset >= block_start && offset < block_start + buf.len() as u64 {
+                    let rel = (offset - block_start) as usize;
+                    let n = bytes.len().min(buf.len() - rel);
+                    bytes[..n].copy_from_slice(&buf[rel..rel + n]);
+                    let entry = CachedBlock {
+                        start: block_start,
+                        data: buf,
+                    };
+                    if state.cache.len() < DISK_CACHE_SLOTS {
+                        state.cache.push(entry);
+                    } else {
+                        let slot = state.next_slot % DISK_CACHE_SLOTS;
+                        state.cache[slot] = entry;
+                        state.next_slot = state.next_slot.wrapping_add(1);
+                    }
+                    return Ok(n);
+                }
+            }
+        }
+        state.file.seek(SeekFrom::Start(offset))?;
+        let read = state.file.read(bytes)?;
+        if !unchanged(&file_stamp(&state.file)?, &self.stamp) {
+            return Err(conflict());
+        }
+        Ok(read)
+    }
+
+    fn fingerprint(&self, cancel: &AtomicBool) -> io::Result<blake3::Hash> {
+        let mut hasher = blake3::Hasher::new();
+        let mut buffer = vec![0; 1024 * 1024];
+        let mut offset = 0;
+        while offset < self.stamp.len {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "fingerprint canceled",
+                ));
+            }
+            let count = self.read_raw(offset, &mut buffer)?;
+            if count == 0 {
+                return Err(conflict());
+            }
+            hasher.update(&buffer[..count]);
+            offset += count as u64;
+        }
+        self.validate()?;
+        Ok(hasher.finalize())
+    }
+}
+
+impl RangeSource for DiskSource {
+    fn len(&self) -> u64 {
+        self.stamp.len - self.offset
+    }
+
+    fn read_at(&self, offset: u64, bytes: &mut [u8]) -> io::Result<usize> {
+        if offset >= self.len() {
+            return Ok(0);
+        }
+        let limit = bytes.len().min((self.len() - offset) as usize);
+        self.read_raw(offset + self.offset, &mut bytes[..limit])
+    }
+
+    fn validate(&self) -> io::Result<()> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("disk source lock poisoned"))?;
+        if !unchanged(&file_stamp(&state.file)?, &self.stamp) {
+            return Err(conflict());
+        }
+        Ok(())
+    }
+}
+
+struct Baseline {
+    stamp: FileStamp,
+    hash: Option<blake3::Hash>,
+    pending: Option<JoinHandle<io::Result<blake3::Hash>>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Baseline {
+    fn known(stamp: FileStamp, hash: blake3::Hash) -> Self {
+        Self {
+            stamp,
+            hash: Some(hash),
+            pending: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn scanning(source: Arc<DiskSource>) -> Self {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let task_cancel = cancel.clone();
+        let stamp = source.stamp.clone();
+        let pending = std::thread::spawn(move || source.fingerprint(&task_cancel));
+        Self {
+            stamp,
+            hash: None,
+            pending: Some(pending),
+            cancel,
+        }
+    }
+
+    fn hash(&mut self) -> io::Result<blake3::Hash> {
+        if let Some(task) = self.pending.take() {
+            self.hash = Some(
+                task.join()
+                    .map_err(|_| io::Error::other("fingerprint thread panicked"))??,
+            );
+        }
+        self.hash.ok_or_else(conflict)
+    }
+}
+
+impl Drop for Baseline {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+pub struct FileSession {
+    path: Option<PathBuf>,
+    encoding: Encoding,
+    newline: &'static str,
+    readonly: bool,
+    baseline: Option<Baseline>,
+}
+
+impl Default for FileSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FileSession {
+    pub fn new() -> Self {
+        Self {
+            path: None,
+            encoding: Encoding::Utf8,
+            newline: "\r\n",
+            readonly: false,
+            baseline: None,
+        }
+    }
+
+    pub fn disk_changed(&self) -> io::Result<bool> {
+        let Some(path) = self.path() else {
+            return Ok(false);
+        };
+        let Some(base) = &self.baseline else {
+            return Ok(false);
+        };
+        Ok(!unchanged(&base.stamp, &file_stamp(&open_regular(path)?)?))
+    }
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+    pub fn encoding(&self) -> Encoding {
+        self.encoding
+    }
+    pub fn is_read_only(&self) -> bool {
+        self.readonly
+    }
+    pub fn preferred_newline(&self) -> &str {
+        self.newline
+    }
+
+    pub fn save_snapshot(&mut self, snapshot: &Snapshot) -> io::Result<()> {
+        let path = self
+            .path
+            .clone()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "save as required"))?;
+        self.save_to(snapshot, &path, true, self.encoding)
+    }
+
+    pub fn save_as(&mut self, snapshot: &Snapshot, path: impl AsRef<Path>) -> io::Result<()> {
+        let path = absolute_destination(path.as_ref())?;
+        let same = self.path.as_ref() == Some(&path);
+        self.save_to(snapshot, &path, same, self.encoding)
+    }
+
+    /// Save to a user-confirmed destination path (e.g. from a native Save As
+    /// dialog where the user explicitly confirmed overwriting an existing file).
+    /// Atomically replaces an existing regular destination without clobbering on
+    /// failure, rejecting symlinks, read-only files, and hard links.
+    pub fn save_as_overwrite(
+        &mut self,
+        snapshot: &Snapshot,
+        path: impl AsRef<Path>,
+    ) -> io::Result<()> {
+        let path = absolute_destination(path.as_ref())?;
+        let same = self.path.as_ref() == Some(&path);
+        if same || fs::symlink_metadata(&path).is_err() {
+            return self.save_to(snapshot, &path, same, self.encoding);
+        }
+        // Destination is a different existing file confirmed for overwrite.
+        let existing = open_regular(&path)?;
+        let stamp = file_stamp(&existing)?;
+        if stamp.readonly || stamp.links != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "read-only or hard-linked destination",
+            ));
+        }
+        let source = DiskSource::new(existing, stamp.clone(), 0);
+        let expected_hash = source.fingerprint(&AtomicBool::new(false))?;
+        let prev_baseline = self.baseline.replace(Baseline::known(stamp, expected_hash));
+        let res = self.save_to(snapshot, &path, true, self.encoding);
+        if res.is_err() {
+            self.baseline = prev_baseline;
+        }
+        res
+    }
+
+    /// Explicitly migrate the frozen snapshot to a brand-new UTF-8 (no BOM) file.
+    /// The destination must differ from the current path and must not exist; the
+    /// original file, encoding, path and baseline stay untouched on any failure.
+    /// Read-only (including lossy-decoded) documents are refused by `save_to`.
+    pub fn save_as_utf8(&mut self, snapshot: &Snapshot, path: impl AsRef<Path>) -> io::Result<()> {
+        let path = absolute_destination(path.as_ref())?;
+        if self.path.as_ref() == Some(&path) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "UTF-8 save-as requires a different destination",
+            ));
+        }
+        self.save_to(snapshot, &path, false, Encoding::Utf8)?;
+        self.encoding = Encoding::Utf8;
+        Ok(())
+    }
+
+    /// Copy the untouched source to an unused pathname, retaining even invalid encoding bytes.
+    /// This does not change the active document or savepoint.
+    pub fn save_original_copy(&mut self, path: impl AsRef<Path>) -> io::Result<()> {
+        let path = absolute_destination(path.as_ref())?;
+        let source_path = self.path.as_ref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "document has no original file")
+        })?;
+        let baseline = self.baseline.as_mut().ok_or_else(conflict)?;
+        let expected = baseline.hash()?;
+        let stamp = baseline.stamp.clone();
+        let mut source = open_regular(source_path)?;
+        if !unchanged(&stamp, &file_stamp(&source)?) {
+            return Err(conflict());
+        }
+        atomic_write(
+            &path,
+            false,
+            |destination| {
+                let mut digest = blake3::Hasher::new();
+                let mut buffer = vec![0; 1024 * 1024];
+                loop {
+                    let size = source.read(&mut buffer)?;
+                    if size == 0 {
+                        break;
+                    }
+                    digest.update(&buffer[..size]);
+                    destination.write_all(&buffer[..size])?;
+                }
+                if digest.finalize() != expected || !unchanged(&stamp, &file_stamp(&source)?) {
+                    return Err(conflict());
+                }
+                Ok(())
+            },
+            || {
+                if !unchanged(&stamp, &file_stamp(&open_regular(source_path)?)?) {
+                    return Err(conflict());
+                }
+                Ok(())
+            },
+        )
+    }
+    fn save_to(
+        &mut self,
+        snapshot: &Snapshot,
+        path: &Path,
+        replace: bool,
+        encoding: Encoding,
+    ) -> io::Result<()> {
+        if self.readonly {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "read-only document",
+            ));
+        }
+        let old = if replace {
+            let base = self.baseline.as_mut().ok_or_else(conflict)?;
+            let hash = base.hash()?;
+            Some((base.stamp.clone(), hash))
+        } else {
+            None
+        };
+        let check = || -> io::Result<()> {
+            if let Some((expected, digest)) = &old {
+                let actual = open_regular(path)?;
+                let stamp = file_stamp(&actual)?;
+                if !unchanged(expected, &stamp) {
+                    return Err(conflict());
+                }
+                if stamp.readonly || stamp.links != 1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "read-only or hard-linked destination",
+                    ));
+                }
+                let source = DiskSource::new(actual, stamp, 0);
+                if source.fingerprint(&AtomicBool::new(false))? != *digest
+                    || !unchanged(expected, &file_stamp(&open_regular(path)?)?)
+                {
+                    return Err(conflict());
+                }
+            } else if fs::symlink_metadata(path).is_ok() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "destination already exists",
+                ));
+            }
+            Ok(())
+        };
+        check()?;
+        let mut digest = None;
+        atomic_write(
+            path,
+            replace,
+            |file| {
+                let mut writer = EncodedWriter::new(file, encoding)?;
+                snapshot.write_to(&mut writer)?;
+                digest = Some(writer.finish()?);
+                Ok(())
+            },
+            check,
+        )?;
+        let file = open_regular(path)?;
+        let stamp = file_stamp(&file)?;
+        // Verify the new pathname still names the complete written bytes.
+        let source = DiskSource::new(file, stamp.clone(), 0);
+        let hash = digest.ok_or_else(conflict)?;
+        if source.fingerprint(&AtomicBool::new(false))? != hash
+            || !unchanged(&stamp, &file_stamp(&open_regular(path)?)?)
+        {
+            return Err(conflict());
+        }
+        self.path = Some(path.to_path_buf());
+        self.baseline = Some(Baseline::known(stamp, hash));
+        Ok(())
+    }
+}
+
+fn absolute_destination(path: &Path) -> io::Result<PathBuf> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing filename"))?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    Ok(parent.canonicalize()?.join(name))
+}
+
+fn newline_style(text: &str) -> &'static str {
+    match text.find(['\r', '\n']) {
+        Some(index) if text[index..].starts_with("\r\n") => "\r\n",
+        Some(index) if text[index..].starts_with('\r') => "\r",
+        Some(_) => "\n",
+        None => "\r\n",
+    }
+}
+
+pub fn load(path: impl AsRef<Path>) -> io::Result<LoadedDocument> {
+    let path = absolute_destination(path.as_ref())?;
+    let mut file = open_regular(&path)?;
+    let stamp = file_stamp(&file)?;
+    if stamp.len >= LARGE_THRESHOLD {
+        file = open_stable(&path)?;
+        if !unchanged(&stamp, &file_stamp(&file)?) {
+            return Err(conflict());
+        }
+        let mut prefix = vec![0; (stamp.len as usize).min(PREVIEW_LIMIT)];
+        file.read_exact(&mut prefix)?;
+        let bom = prefix.starts_with(&[0xef, 0xbb, 0xbf]);
+        let offset = if bom { 3 } else { 0 };
+        let utf8_prefix = match std::str::from_utf8(&prefix[offset..]) {
+            Ok(s) => Some(s),
+            Err(error) if error.error_len().is_none() => {
+                std::str::from_utf8(&prefix[offset..offset + error.valid_up_to()]).ok()
+            }
+            Err(_) => None,
+        };
+        if let Some(text) = utf8_prefix.filter(|text| !text.contains('\0')) {
+            let newline = newline_style(text);
+            let source = Arc::new(DiskSource::new(file, stamp, offset as u64));
+            let document = Document::from_large(source.clone())?;
+            let readonly = source.stamp.readonly || source.stamp.links != 1;
+            let baseline = Baseline::scanning(source);
+            return Ok(LoadedDocument {
+                document,
+                file: FileSession {
+                    path: Some(path),
+                    encoding: if bom {
+                        Encoding::Utf8Bom
+                    } else {
+                        Encoding::Utf8
+                    },
+                    newline,
+                    readonly,
+                    baseline: Some(baseline),
+                },
+                warning: readonly.then(|| "只读或硬链接文件".to_owned()),
+            });
+        }
+        let (text, encoding, _) = decode(&prefix);
+        let source = Arc::new(DiskSource::new(file, stamp, 0));
+        let baseline = Baseline::scanning(source);
+        return Ok(LoadedDocument {
+            document: Document::new(&text),
+            file: FileSession {
+                path: Some(path),
+                encoding,
+                newline: newline_style(&text),
+                readonly: true,
+                baseline: Some(baseline),
+            },
+            warning: Some("大文件编码无法确认，目前仅显示只读首段".into()),
+        });
+    }
+    let mut bytes = Vec::with_capacity(stamp.len as usize);
+    file.read_to_end(&mut bytes)?;
+    if !unchanged(&stamp, &file_stamp(&file)?) {
+        return Err(conflict());
+    }
+    let (text, encoding, uncertain) = decode(&bytes);
+    let readonly = uncertain || stamp.readonly || stamp.links != 1;
+    let warning = if uncertain {
+        Some("文件编码可疑，已进入只读预览".into())
+    } else if readonly {
+        Some("只读或硬链接文件".into())
+    } else {
+        None
+    };
+    let baseline = Baseline::known(stamp, blake3::hash(&bytes));
+    Ok(LoadedDocument {
+        document: Document::new(&text),
+        file: FileSession {
+            path: Some(path),
+            encoding,
+            newline: newline_style(&text),
+            readonly,
+            baseline: Some(baseline),
+        },
+        warning,
+    })
+}
+
+fn decode_utf16(bytes: &[u8], little: bool) -> Option<String> {
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let words: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            if little {
+                u16::from_le_bytes([pair[0], pair[1]])
+            } else {
+                u16::from_be_bytes([pair[0], pair[1]])
+            }
+        })
+        .collect();
+    String::from_utf16(&words).ok()
+}
+
+fn decode(bytes: &[u8]) -> (String, Encoding, bool) {
+    if let Some(rest) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
+        return match std::str::from_utf8(rest) {
+            Ok(text) => (text.to_owned(), Encoding::Utf8Bom, false),
+            Err(_) => (
+                String::from_utf8_lossy(rest).into_owned(),
+                Encoding::Utf8Bom,
+                true,
+            ),
+        };
+    }
+    for (bom, little, encoding) in [
+        ([0xff, 0xfe], true, Encoding::Utf16LeBom),
+        ([0xfe, 0xff], false, Encoding::Utf16BeBom),
+    ] {
+        if let Some(rest) = bytes.strip_prefix(&bom) {
+            return match decode_utf16(rest, little) {
+                Some(text) => (text, encoding, false),
+                None => (String::from_utf8_lossy(rest).into_owned(), encoding, true),
+            };
+        }
+    }
+    let pairs = bytes.len() / 2;
+    if pairs > 0 && bytes.len().is_multiple_of(2) {
+        let odd_zero = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .filter(|p| p[1] == 0 && p[0] != 0)
+            .count();
+        let even_zero = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .filter(|p| p[0] == 0 && p[1] != 0)
+            .count();
+        for (count, little, encoding) in [
+            (odd_zero, true, Encoding::Utf16Le),
+            (even_zero, false, Encoding::Utf16Be),
+        ] {
+            if count * 3 >= pairs
+                && let Some(text) = decode_utf16(bytes, little)
+            {
+                return (text, encoding, false);
+            }
+        }
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return (text.to_owned(), Encoding::Utf8, text.contains('\0'));
+    }
+    let (text, _, errors) = GBK.decode(bytes);
+    let (encoded, _, encode_errors) = GBK.encode(&text);
+    let cjk = text
+        .chars()
+        .filter(|ch| ('\u{3400}'..='\u{9fff}').contains(ch))
+        .count();
+    if !errors && !encode_errors && encoded.as_ref() == bytes && cjk >= 2 {
+        return (text.into_owned(), Encoding::Gbk, false);
+    }
+    (
+        String::from_utf8_lossy(bytes).into_owned(),
+        Encoding::Utf8,
+        true,
+    )
+}
+
+struct EncodedWriter<'a> {
+    file: &'a mut File,
+    encoding: Encoding,
+    hasher: blake3::Hasher,
+    tail: Vec<u8>,
+}
+
+impl<'a> EncodedWriter<'a> {
+    fn new(file: &'a mut File, encoding: Encoding) -> io::Result<Self> {
+        let mut writer = Self {
+            file,
+            encoding,
+            hasher: blake3::Hasher::new(),
+            tail: Vec::new(),
+        };
+        let bom: &[u8] = match encoding {
+            Encoding::Utf8Bom => &[0xef, 0xbb, 0xbf],
+            Encoding::Utf16LeBom => &[0xff, 0xfe],
+            Encoding::Utf16BeBom => &[0xfe, 0xff],
+            _ => &[],
+        };
+        writer.raw(bom)?;
+        Ok(writer)
+    }
+
+    fn raw(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.file.write_all(bytes)?;
+        self.hasher.update(bytes);
+        Ok(())
+    }
+
+    fn encode(&mut self, text: &str) -> io::Result<()> {
+        match self.encoding {
+            Encoding::Utf8 | Encoding::Utf8Bom => self.raw(text.as_bytes()),
+            Encoding::Gbk => {
+                let (encoded, _, errors) = GBK.encode(text);
+                if errors {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "new character cannot be encoded in GBK",
+                    ));
+                }
+                // encoding_rs's GBK encoder covers GB18030; verify reversibility.
+                let (decoded, _, errors) = GBK.decode(&encoded);
+                if errors || decoded != text {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "GBK conversion was not reversible",
+                    ));
+                }
+                self.raw(&encoded)
+            }
+            encoding => {
+                let little = matches!(encoding, Encoding::Utf16Le | Encoding::Utf16LeBom);
+                let bytes: Vec<u8> = text
+                    .encode_utf16()
+                    .flat_map(|word| {
+                        if little {
+                            word.to_le_bytes()
+                        } else {
+                            word.to_be_bytes()
+                        }
+                    })
+                    .collect();
+                self.raw(&bytes)
+            }
+        }
+    }
+
+    fn finish(self) -> io::Result<blake3::Hash> {
+        if !self.tail.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "incomplete UTF-8",
+            ));
+        }
+        Ok(self.hasher.finalize())
+    }
+}
+
+impl Write for EncodedWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let mut pending = std::mem::take(&mut self.tail);
+        pending.extend_from_slice(bytes);
+        match std::str::from_utf8(&pending) {
+            Ok(text) => self.encode(text)?,
+            Err(error) if error.error_len().is_none() => {
+                let valid = error.valid_up_to();
+                self.encode(std::str::from_utf8(&pending[..valid]).map_err(io::Error::other)?)?;
+                self.tail.extend_from_slice(&pending[valid..]);
+            }
+            Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData, error)),
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}

@@ -1,0 +1,14 @@
+[package]
+name = "papyrus-workspace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pulldown-cmark.workspace = true
+papyrus-core = { path = "../papyrus-core" }
+papyrus-markdown = { path = "../papyrus-markdown" }
+regex = "=1.13.2"
+
+[lib]
+path = "src/lib.rs"

@@ -1,0 +1,10 @@
+[package]
+name = "papyrus-markdown"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+papyrus-core = { path = "../papyrus-core" }
+papyrus-config = { path = "../papyrus-config" }
+pulldown-cmark.workspace = true

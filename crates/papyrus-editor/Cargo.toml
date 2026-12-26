@@ -1,0 +1,23 @@
+[package]
+name = "papyrus-editor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mathglyph = { version = "=0.1.0", features = ["gpui"] }
+gpui.workspace = true
+papyrus-core = { path = "../papyrus-core" }
+unicode-segmentation.workspace = true
+
+papyrus-markdown = { path = "../papyrus-markdown" }
+papyrus-typeset = { path = "../papyrus-typeset" }
+papyrus-media = { path = "../papyrus-media" }
+papyrus-theme = { path = "../papyrus-theme" }
+papyrus-platform = { path = "../papyrus-platform" }
+papyrus-config = { path = "../papyrus-config" }
+image.workspace = true
+pulldown-cmark.workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
