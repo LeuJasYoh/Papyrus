@@ -1,6 +1,3 @@
-//! Reproducible performance benchmarks for `papyrus-core` Piece Table.
-//! Run with: `cargo test --release -p papyrus-core --test perf_bench -- --ignored --nocapture`
-
 use papyrus_core::{Document, RangeSource};
 use std::io;
 use std::sync::Arc;
@@ -35,9 +32,8 @@ fn percentile_us(samples: &mut [u128], p: f64) -> f64 {
 }
 
 #[test]
-#[ignore]
+#[ignore = "release performance measurement"]
 fn bench_large_piece_table_edits_and_reads() {
-    // Fixed 40 MiB UTF-8 Markdown corpus (> 32 MiB LARGE_THRESHOLD).
     let para = "## 章节标题\n\n这是一段用于大文件基准测试的混合 Markdown 段落，包含 **粗体**、`code` 与 English words。\n\n";
     let mut data = Vec::with_capacity(40 * 1024 * 1024 + para.len());
     while data.len() < 40 * 1024 * 1024 {
@@ -58,11 +54,8 @@ fn bench_large_piece_table_edits_and_reads() {
     doc.accept_index(&index).expect("accept index");
     let index_ms = t_idx.elapsed().as_secs_f64() * 1000.0;
 
-    // 1. Sequential typing (2,000 single-character inserts at midpoint).
-    let mut cursor = total_bytes / 2;
-    while doc.read(cursor..cursor + 1).is_err() {
-        cursor += 1;
-    }
+    let midpoint = total_bytes / 2;
+    let mut cursor = doc.read_window(midpoint..midpoint + 4).unwrap().0.start;
     let mut seq_samples = Vec::with_capacity(2_000);
     let t_seq = Instant::now();
     for i in 0..2_000u64 {
@@ -74,44 +67,39 @@ fn bench_large_piece_table_edits_and_reads() {
     }
     let seq_total_ms = t_seq.elapsed().as_secs_f64() * 1000.0;
 
-    // 2. Scattered edits (1,000 edits across the 40 MiB document).
     let mut scatter_samples = Vec::with_capacity(1_000);
     let stride = (doc.len() / 1_050).max(128);
     let t_scat = Instant::now();
     for i in 0..1_000u64 {
-        let mut pos = (i * stride) % (doc.len() - 64);
-        while doc.read(pos..pos + 1).is_err() {
-            pos += 1;
-        }
+        let offset = (i * stride) % (doc.len() - 64);
+        let pos = doc.read_window(offset..offset + 4).unwrap().0.start;
         let s = Instant::now();
         doc.replace(pos..pos, "x").expect("scatter insert");
         scatter_samples.push(s.elapsed().as_nanos());
     }
     let scatter_total_ms = t_scat.elapsed().as_secs_f64() * 1000.0;
 
-    // 3. Random window reads (2,000 x 256 B) after heavy fragmentation.
     let mut read_samples = Vec::with_capacity(2_000);
     let snap = doc.snapshot();
     for i in 0..2_000u64 {
         let pos = (i * 19_997) % (snap.len() - 512);
         let s = Instant::now();
-        let _ = snap.read_window(pos..pos + 256).expect("read window");
+        let (range, text) = snap.read_window(pos..pos + 256).expect("read window");
         read_samples.push(s.elapsed().as_nanos());
+        assert_eq!(range.end - range.start, text.len() as u64);
+        assert!(text.len() >= 250);
     }
 
-    // 4. Random byte_to_utf16 lookups (1,000) after heavy fragmentation.
     let mut utf16_samples = Vec::with_capacity(1_000);
     for i in 0..1_000u64 {
-        let mut pos = (i * 39_989) % (snap.len() - 64);
-        while snap.read(pos..pos + 1).is_err() {
-            pos += 1;
-        }
+        let offset = (i * 39_989) % (snap.len() - 64);
+        let pos = snap.read_window(offset..offset + 4).unwrap().0.start;
         let s = Instant::now();
         let _ = snap.byte_to_utf16(pos).expect("byte_to_utf16");
         utf16_samples.push(s.elapsed().as_nanos());
     }
 
-    println!("=== CORE PIECE TABLE BENCH (40 MiB) ===");
+    assert_eq!(snap.len(), total_bytes + 3_400);
     println!("open_ms={open_ms:.3} index_ms={index_ms:.3}");
     println!(
         "seq_insert_2000: total={seq_total_ms:.2}ms p50={:.2}us p95={:.2}us p99={:.2}us",

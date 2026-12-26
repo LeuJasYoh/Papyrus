@@ -1,40 +1,26 @@
-//! Papyrus 原生数学排版：纯 Rust、MIT 许可下的独立实现。
+//! Independent MIT-licensed Rust fallback for LaTeX-style math.
 //!
-//! 支持上下标、分数、根号、矩阵、大型算子与常见 LaTeX 符号；盒模型记录基线、数学轴和
-//! 墨水范围；解析失败或超限时由调用方保留可编辑源码（本层返回 `None`）。
+//! Layout supports grouped symbols, scripts, primes, fractions, indexed roots,
+//! matrices, scalable delimiters, operators, functions and spacing commands.
+//! The caller measures advances and shapes glyphs. Output coordinates start
+//! at the top left of the ink box, with x rightward and y downward.
+//! Text uses an em box with 0.8 em ascent and 0.2 em descent.
 //!
-//! # 接口与坐标约定
-//! - [`layout`] 接受 LaTeX 风格的公式源码、基准字号 `size`，以及调用方注入的文本测量
-//!   闭包 `measure(text, size) -> 宽度`。本层不做整形，只输出相对几何与绘制指令。
-//! - 输出坐标系原点位于公式墨水盒左上角，x 向右、y 向下。[`MathLayout::baseline`] 是
-//!   主基线到盒顶的距离，[`MathLayout::axis`] 是数学轴（分数横线、根号顶线、大定界符
-//!   的竖直中心所在线）到盒顶的距离，`height` 为 ascent+descent 的墨水总高。
-//! - [`MathDraw::Text`] 的 `y` 是文字盒**顶部**。文字盒采用 em 盒近似：盒高 = `size`，
-//!   基线位于盒顶下方 `0.8 * size`（ascent 0.8、descent 0.2）。真实字形 ascent/descent
-//!   由调用方字体决定，这里只给出与测量一致的相对盒模型。
-//! - [`MathDraw::Rule`] 表示横线/根号顶线等实心矩形（分数线、根号顶线）。
-//!
-//! # 支持的语法子集
-//! 字母/数字、常见希腊字母（命令或 Unicode 直写）、常见运算符与关系符、`{}` 分组、
-//! `^`/`_` 上下标（含 `'` 撇号）、`\frac`（含 `\dfrac`/`\tfrac`）、`\sqrt`（含 `[n]` 根指数）、
-//! `\begin{matrix|pmatrix|bmatrix|vmatrix|Bmatrix|Vmatrix}...\end{...}`、`\left...\right`
-//! 可伸缩定界符、函数名（`\sin` 等）、间距命令（`\,` `\quad` 等）与转义符号。
-//!
-//! # 限制（超限或错误返回 `None`）
-//! 源码长度、嵌套深度、节点数、绘制指令数、矩阵行/列/单元格数、字号与几何量均有上限；
-//! 未支持的命令、非法语法、测量返回非有限/负宽度、几何溢出都返回 `None`。
+//! Unsupported syntax, invalid measurements or limits on input, nesting,
+//! nodes, matrix dimensions, draw count or geometry produce None so the
+//! editor can keep the original source editable.
 
-/// 一条绘制指令。坐标相对公式墨水盒左上角（y 向下）。
+/// One instruction relative to the top left of the ink box.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MathDraw {
-    /// 文本运行。`y` 为文字盒顶部，盒高 = `size`，基线在盒顶下方 `0.8 * size`。
+    /// Text box top at y, baseline at y + 0.8 * size.
     Text {
         text: String,
         x: f32,
         y: f32,
         size: f32,
     },
-    /// 实心矩形（分数线、根号顶线等）。
+    /// Solid rectangle for a fraction bar or a radical rule.
     Rule {
         x: f32,
         y: f32,
@@ -43,22 +29,22 @@ pub enum MathDraw {
     },
 }
 
-/// 公式排版结果：相对几何 + 绘制指令。
+/// Ink bounds and drawing instructions.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MathLayout {
-    /// 墨水盒总宽。
+    /// Ink width.
     pub width: f32,
-    /// 墨水盒总高（ascent + descent）。
+    /// Total ascent and descent.
     pub height: f32,
-    /// 主基线到盒顶的距离。
+    /// Baseline measured down from the top.
     pub baseline: f32,
-    /// 数学轴到盒顶的距离。
+    /// Math axis measured down from the top.
     pub axis: f32,
-    /// 绘制指令。
+    /// Ordered drawing operations.
     pub draws: Vec<MathDraw>,
 }
 
-// ---- 限额 ----
+// Resource limits
 const MAX_SOURCE: usize = 64 * 1024;
 const MAX_DEPTH: usize = 32;
 const MAX_NODES: usize = 8192;
@@ -69,26 +55,26 @@ const MAX_MATRIX_CELLS: usize = 2048;
 const MAX_SIZE: f32 = 4096.0;
 const MAX_DIM: f32 = 1_000_000.0;
 
-// ---- 排版常量（相对当前字号的 em 比例）----
-const ASCENT: f32 = 0.8; // 文字盒 ascent
-const DESCENT: f32 = 0.2; // 文字盒 descent
-const AXIS: f32 = 0.25; // 数学轴高于基线
-const SCRIPT: f32 = 0.7; // 一级上下标缩放
-const SCRIPTSCRIPT: f32 = 0.5; // 上下标缩放下限
-const RULE: f32 = 0.05; // 线宽
-const FRAC_GAP: f32 = 0.14; // 分子/分母与横线间距
-const FRAC_PAD: f32 = 0.10; // 分数左右内边距
-const SQRT_GAP: f32 = 0.10; // 根号顶线与被开方数间距
-const SQRT_PAD: f32 = 0.08; // 根号右侧内边距
-const DELIM_GAP: f32 = 0.06; // 定界符与内容间距
-const MAT_COLSEP: f32 = 0.55; // 矩阵列间距
-const MAT_ROWSEP: f32 = 0.35; // 矩阵行间距
-const SCRIPT_KERN: f32 = 0.03; // 上下标与基底的水平间距
+// Layout constants in em units
+const ASCENT: f32 = 0.8; // text ascent
+const DESCENT: f32 = 0.2; // text descent
+const AXIS: f32 = 0.25; // axis height above baseline
+const SCRIPT: f32 = 0.7; // first-level script scale
+const SCRIPTSCRIPT: f32 = 0.5; // minimum script scale
+const RULE: f32 = 0.05; // rule thickness
+const FRAC_GAP: f32 = 0.14; // gap to fraction bar
+const FRAC_PAD: f32 = 0.10; // horizontal padding
+const SQRT_GAP: f32 = 0.10; // gap above radicand
+const SQRT_PAD: f32 = 0.08; // right padding
+const DELIM_GAP: f32 = 0.06; // delimiter spacing
+const MAT_COLSEP: f32 = 0.55; // column spacing
+const MAT_ROWSEP: f32 = 0.35; // row spacing
+const SCRIPT_KERN: f32 = 0.03; // horizontal script spacing
 
-/// 将公式源码排版为相对几何与绘制指令；未支持、非法或超限返回 `None`。
+/// Lay out a formula, returning None for invalid or unsupported input.
 ///
-/// `measure(text, size)` 由调用方提供，返回该文本在字号 `size` 下的advance宽度；
-/// 返回非有限或负值视为错误。空源码返回零尺寸的空布局。
+/// The measurement callback supplies a finite, nonnegative advance.
+/// Empty input produces a zero-sized layout.
 pub fn layout(source: &str, size: f32, measure: impl Fn(&str, f32) -> f32) -> Option<MathLayout> {
     if !size.is_finite() || size <= 0.0 || size > MAX_SIZE {
         return None;
@@ -177,47 +163,47 @@ fn draw_finite(d: &MathDraw) -> bool {
     }
 }
 
-// ============================ 解析 ============================
+// Parsing
 
 #[derive(Clone, Debug)]
 enum Node {
-    /// 单个符号（已映射为渲染字形）。
+    /// Resolved glyph.
     Sym(String),
-    /// 直立体函数名，如 sin。
+    /// Upright function name.
     Func(String),
-    /// `{...}` 分组。
+    /// Braced group.
     Group(Vec<Node>),
-    /// 分数：分子、分母。
+    /// Numerator and denominator.
     Frac(Box<Node>, Box<Node>),
-    /// 根号：可选根指数、被开方数。
+    /// Optional index and radicand.
     Sqrt(Option<Box<Node>>, Box<Node>),
-    /// 上下标：基底、下标、上标。
+    /// Base, subscript and superscript.
     Script(Box<Node>, Option<Box<Node>>, Option<Box<Node>>),
-    /// 矩阵。
+    /// Matrix.
     Matrix(MatrixKind, Vec<Vec<Node>>),
-    /// `\left...\right`：左定界符、右定界符（`None` 表示不可见）、内容。
+    /// Paired delimiters and body. None denotes an invisible delimiter.
     Delim(Option<String>, Option<String>, Box<Node>),
-    /// 上划线（`\overline`）。
+    /// Overline.
     Overline(Box<Node>),
-    /// 下划线（`\underline`）。
+    /// Underline.
     Underline(Box<Node>),
-    /// 顶部修饰符（`\vec`, `\hat`, `\bar`, `\tilde`, `\dot`, `\ddot` 等）。
+    /// Accent above the base.
     Accent(&'static str, Box<Node>),
-    /// 二项式系数（`\binom{n}{k}`）。
+    /// Binomial coefficient.
     Binom(Box<Node>, Box<Node>),
-    /// 上下堆叠（`\overset` / `\underset` / `\stackrel` / `\xrightarrow` / `\overbrace` / `\underbrace`）。
+    /// Stacked annotations, arrows or braces.
     Stack {
         base: Box<Node>,
         above: Option<Box<Node>>,
         below: Option<Box<Node>>,
     },
-    /// 方框（`\boxed{...}`）。
+    /// Boxed expression.
     Boxed(Box<Node>),
-    /// 划掉（`\cancel` / `\bcancel` / `\xcancel`）。
+    /// Cancellation strokes.
     Cancel(Box<Node>, bool, bool),
-    /// 占位不可见（`\phantom` / `\hphantom` / `\vphantom`）。
+    /// Invisible box preserving selected dimensions.
     Phantom(Box<Node>, bool, bool),
-    /// 显式间距（em）。
+    /// Explicit spacing in em units.
     Space(f32),
 }
 
@@ -406,7 +392,7 @@ impl Parser {
         }
         Some(())
     }
-    /// 不消费地窥视当前命令名；非命令返回 `None`。控制符号返回单字符字符串。
+    /// Peek at a command without consuming it. Control symbols have one character.
     fn peek_cmd(&self) -> Option<String> {
         if self.chars.get(self.pos) != Some(&'\\') {
             return None;
@@ -465,7 +451,7 @@ impl Parser {
             if self.at_stop(stop) {
                 break;
             }
-            self.peek()?; // 未闭合的分组/环境
+            self.peek()?; // unclosed group or environment
             let base = self.parse_base()?;
             let node = self.parse_scripts(base)?;
             atoms.push(node);
@@ -473,7 +459,7 @@ impl Parser {
         Some(atoms)
     }
 
-    /// 解析一个基底原子（不含上下标），并做递归深度/节点预算守卫。
+    /// Parse one base atom under the recursion and node limits.
     fn parse_base(&mut self) -> Option<Node> {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
@@ -801,7 +787,7 @@ impl Parser {
             "#" => Node::Sym("#".into()),
             "$" => Node::Sym("$".into()),
             "_" => Node::Sym("_".into()),
-            "\\" => return None, // 矩阵行分隔符只在矩阵内合法
+            "\\" => return None, // row separator outside a matrix
             "right" | "end" => return None,
             _ => {
                 if let Some(glyph) = symbol_command(&name) {
@@ -809,7 +795,7 @@ impl Parser {
                 } else if is_function_name(&name) {
                     Node::Func(name)
                 } else {
-                    return None; // 未支持的命令
+                    return None; // unsupported command
                 }
             }
         };
@@ -817,7 +803,7 @@ impl Parser {
         Some(node)
     }
 
-    /// 上下标/撇号附着到基底。
+    /// Attach scripts and primes to a base.
     fn parse_scripts(&mut self, base: Node) -> Option<Node> {
         let mut sub: Option<Box<Node>> = None;
         let mut sup: Option<Box<Node>> = None;
@@ -827,14 +813,14 @@ impl Parser {
                 Some('^') => {
                     self.bump();
                     if sup.is_some() {
-                        return None; // 双重上标
+                        return None; // duplicate superscript
                     }
                     sup = Some(Box::new(self.parse_arg()?));
                 }
                 Some('_') => {
                     self.bump();
                     if sub.is_some() {
-                        return None; // 双重下标
+                        return None; // duplicate subscript
                     }
                     sub = Some(Box::new(self.parse_arg()?));
                 }
@@ -860,7 +846,7 @@ impl Parser {
         Some(Node::Script(Box::new(base), sub, sup))
     }
 
-    /// 单个参数：分组或单个基底原子。
+    /// A braced group or a single base atom.
     fn parse_arg(&mut self) -> Option<Node> {
         self.parse_base()
     }
@@ -1068,7 +1054,7 @@ impl Parser {
         if end_name != kind.name() {
             return None;
         }
-        // 去掉末尾多余的一个空行（来自结尾的 \\）。
+        // Discard the empty row left by a trailing row separator.
         let trailing_empty = rows.len() > 1
             && rows
                 .last()
@@ -1084,7 +1070,7 @@ impl Parser {
     }
 }
 
-/// 将直写字符映射为渲染字形；不支持的字符返回 `None`。
+/// Resolve a literal character to a supported glyph.
 fn map_symbol(c: char) -> Option<char> {
     match c {
         '-' => Some('−'),
@@ -1144,7 +1130,7 @@ fn is_supported_symbol(c: char) -> bool {
         return true;
     }
     let u = c as u32;
-    // 希腊字母、数学运算符、箭头、杂项技术/数学符号、撇号、省略号、拉丁补充数学符号。
+    // Greek, operators, arrows, technical symbols, primes and ellipses.
     (0x0370..=0x03FF).contains(&u)
         || (0x2200..=0x22FF).contains(&u)
         || (0x2190..=0x21FF).contains(&u)
@@ -1155,10 +1141,10 @@ fn is_supported_symbol(c: char) -> bool {
         || matches!(c, '±' | '×' | '÷' | '·' | '¬' | '°')
 }
 
-/// 命令名 → 字形（希腊字母、运算符、符号）。
+/// Map a command name to a glyph.
 fn symbol_command(name: &str) -> Option<&'static str> {
     Some(match name {
-        // 希腊小写
+        // Lowercase Greek
         "alpha" => "α",
         "beta" => "β",
         "gamma" => "γ",
@@ -1189,7 +1175,7 @@ fn symbol_command(name: &str) -> Option<&'static str> {
         "chi" => "χ",
         "psi" => "ψ",
         "omega" => "ω",
-        // 希腊大写
+        // Uppercase Greek
         "Gamma" => "Γ",
         "Delta" => "Δ",
         "Theta" => "Θ",
@@ -1214,7 +1200,7 @@ fn symbol_command(name: &str) -> Option<&'static str> {
         "Rho" => "Ρ",
         "Tau" => "Τ",
         "Chi" => "Χ",
-        // 运算符与关系符
+        // Operators and relations
         "times" => "×",
         "div" => "÷",
         "pm" => "±",
@@ -1252,7 +1238,7 @@ fn symbol_command(name: &str) -> Option<&'static str> {
         "otimes" => "⊗",
         "ominus" => "⊖",
         "odot" => "⊙",
-        // 大运算符
+        // Large operators
         "sum" => "∑",
         "prod" => "∏",
         "coprod" => "∐",
@@ -1264,7 +1250,7 @@ fn symbol_command(name: &str) -> Option<&'static str> {
         "bigcap" => "⋂",
         "bigoplus" => "⨁",
         "bigotimes" => "⨂",
-        // 箭头
+        // Arrows
         "to" | "rightarrow" => "→",
         "leftarrow" => "←",
         "leftrightarrow" => "↔",
@@ -1320,7 +1306,7 @@ fn symbol_command(name: &str) -> Option<&'static str> {
         "models" => "⊨",
         "therefore" => "∴",
         "because" => "∵",
-        // 扩展箭头与映射
+        // Extended arrows and mappings
         "uparrow" => "↑",
         "downarrow" => "↓",
         "updownarrow" => "↕",
@@ -1354,7 +1340,7 @@ fn symbol_command(name: &str) -> Option<&'static str> {
         "Longleftrightarrow" => "⟺",
         "longleftrightarrow" => "⟷",
         "gets" => "←",
-        // 扩展关系符与集合/逻辑算子
+        // Relations, sets and logic
         "leqslant" => "⩽",
         "geqslant" => "⩾",
         "leqq" => "≦",
@@ -1419,7 +1405,7 @@ fn symbol_command(name: &str) -> Option<&'static str> {
         "smallsetminus" => "∖",
         "coloneq" | "coloneqq" => "≔",
         "eqcolon" | "eqqcolon" => "≕",
-        // 扩展大运算符与微积分
+        // Calculus and large operators
         "iiiint" => "⨌",
         "idotsint" => "∫⋯∫",
         "oiint" => "∯",
@@ -1430,7 +1416,7 @@ fn symbol_command(name: &str) -> Option<&'static str> {
         "biguplus" => "⨄",
         "bigsqcup" => "⨆",
         "smallint" => "∫",
-        // 扩展杂项、几何与希伯来符号
+        // Geometry, Hebrew and miscellaneous symbols
         "beth" => "ℶ",
         "gimel" => "ℷ",
         "daleth" => "ℸ",
@@ -1637,9 +1623,9 @@ fn is_function_name(name: &str) -> bool {
     )
 }
 
-// ============================ 排版 ============================
+// Layout
 
-/// 内部盒模型：坐标以自身基线为 y=0（向上为负）。
+/// Internal coordinates use y = 0 at the baseline, negative upward.
 #[derive(Default)]
 struct MBox {
     width: f32,
@@ -1682,7 +1668,7 @@ impl Ctx<'_> {
             }],
         })
     }
-    /// 以基线为中心的实心矩形（顶 -h/2、底 +h/2）。
+    /// Solid rule centered on the baseline.
     fn rule(&mut self, w: f32, h: f32) -> Option<MBox> {
         if !w.is_finite() || !h.is_finite() || w < 0.0 || h < 0.0 {
             return None;
@@ -1705,7 +1691,7 @@ impl Ctx<'_> {
     }
 }
 
-/// 将子盒放置到父盒：`x` 为水平位置，`by` 为子盒基线相对父盒基线的偏移（向上为负）。
+/// Place a child at x with its baseline offset by `by` from the parent baseline.
 fn place(parent: &mut MBox, child: MBox, x: f32, by: f32) {
     parent.ascent = parent.ascent.max(child.ascent - by);
     parent.descent = parent.descent.max(child.descent + by);
@@ -1763,7 +1749,7 @@ impl Class {
     }
 }
 
-/// TeX 间距表（单位 mu = 1/18 em），行=左类、列=右类。
+/// TeX spacing in mu (1/18 em), indexed by left and right classes.
 const SPACING: [[u8; 8]; 8] = [
     [0, 3, 4, 5, 0, 0, 0, 3], // Ord
     [3, 3, 0, 5, 0, 0, 0, 3], // Op
@@ -1819,7 +1805,7 @@ fn classify_glyph(s: &str) -> Class {
     }
 }
 
-/// 将处于行首/行尾或紧随 Bin/Rel/Open/Punct 之后的 Bin 重分类为 Ord。
+/// Reclassify binary operators at boundaries or after Bin, Rel, Open or Punct.
 fn reclassify(mut classes: Vec<Class>) -> Vec<Class> {
     let n = classes.len();
     for i in 0..n {
@@ -2141,7 +2127,7 @@ fn layout_sqrt(index: Option<&Node>, radicand: &Node, size: f32, ctx: &mut Ctx) 
     let radical = ctx.text("√", gs)?;
     let rw = radical.width;
     let rad_x = rw;
-    // 以被开方数基线为 y=0。顶线顶部在 -rad.ascent - g - t。
+    // The radicand baseline is zero. The bar starts at -rad.ascent - g - t.
     let overline_top = -rad.ascent - g - t;
     let mut out = MBox::default();
     let rad_width = rad.width;
@@ -2191,11 +2177,11 @@ fn layout_script(
     };
     let kern = SCRIPT_KERN * size;
     let sx = base_box.width + kern;
-    let mut sup_shift = 0.0f32; // 上标基线高于主基线
+    let mut sup_shift = 0.0f32; // superscript rise
     if sup_box.is_some() {
         sup_shift = (base_box.ascent - 0.25 * ss).max(0.4 * ss);
     }
-    let mut sub_shift = 0.0f32; // 下标基线低于主基线
+    let mut sub_shift = 0.0f32; // subscript drop
     if sub_box.is_some() {
         sub_shift = (base_box.descent + 0.2 * ss).max(0.25 * ss);
     }
@@ -2335,7 +2321,7 @@ fn layout_delim(
     Some(out)
 }
 
-// ============================ 测试 ============================
+// Tests
 
 /// Bounded macro pre-expander for `\newcommand`, `\renewcommand`, and `\def`.
 fn expand_macros(source: &str) -> Option<String> {
@@ -2555,7 +2541,7 @@ fn expand_macros(source: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// 简单测量：每字符 0.5em。
+    /// Fixed advance of 0.5 em per character.
     fn m(s: &str, size: f32) -> f32 {
         s.chars().count() as f32 * size * 0.5
     }
@@ -2616,7 +2602,7 @@ mod tests {
             MathDraw::Text { text, x, y, size } => {
                 assert_eq!(text, "x");
                 approx(*x, 0.0);
-                approx(*y, 0.0); // 盒顶在公式顶部
+                approx(*y, 0.0); // top of formula
                 approx(*size, 20.0);
             }
             _ => panic!("expected text"),
@@ -2663,7 +2649,7 @@ mod tests {
             }
         }
         assert!(sizes.iter().any(|&s| (s - 14.0).abs() < 1e-3)); // 0.7*20
-        // 上标盒顶应高于基底盒顶（y 更小）。
+        // Superscripts extend above the base.
         assert!(ys[1] < ys[0]);
     }
 
@@ -2679,7 +2665,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(ys[1] > ys[0]); // 下标更低
+        assert!(ys[1] > ys[0]); // subscript sits lower
     }
 
     #[test]
@@ -2705,7 +2691,7 @@ mod tests {
         assert_eq!(rules(&l).len(), 1);
         assert!(has_text(&l, "a"));
         assert!(has_text(&l, "b"));
-        // 基线应大致居中（分数线在数学轴上）。
+        // The fraction bar sits on the math axis.
         assert!(l.baseline > 0.0 && l.baseline < l.height);
     }
 
@@ -2789,7 +2775,7 @@ mod tests {
         assert_geom(&l);
         assert!(has_text(&l, "("));
         assert!(has_text(&l, ")"));
-        // 定界符字号应大于基准字号以覆盖分数高度。
+        // Delimiters must grow to cover the fraction.
         let delim_size = l
             .draws
             .iter()
@@ -2820,7 +2806,7 @@ mod tests {
     fn spacing_commands_and_whitespace() {
         let ab = lay("ab").unwrap();
         let sp = lay("a b").unwrap();
-        approx(ab.width, sp.width); // 空白被忽略
+        approx(ab.width, sp.width); // ignore whitespace
         let quad = lay(r"a\quad b").unwrap();
         assert!(quad.width > ab.width);
         let thin = lay(r"a\,b").unwrap();
@@ -2873,15 +2859,15 @@ mod tests {
 
     #[test]
     fn syntax_errors_return_none() {
-        assert!(lay("{a").is_none()); // 未闭合
-        assert!(lay("a}").is_none()); // 多余闭括号
-        assert!(lay("x^2^3").is_none()); // 双重上标
-        assert!(lay("x_1_2").is_none()); // 双重下标
-        assert!(lay("^2").is_none()); // 无基底
-        assert!(lay(r"\frac{a}").is_none()); // 缺分母
+        assert!(lay("{a").is_none()); // unclosed group
+        assert!(lay("a}").is_none()); // extra closing brace
+        assert!(lay("x^2^3").is_none()); // duplicate superscript
+        assert!(lay("x_1_2").is_none()); // duplicate subscript
+        assert!(lay("^2").is_none()); // missing base
+        assert!(lay(r"\frac{a}").is_none()); // missing denominator
         assert!(lay(r"\left(a\right)").is_some());
-        assert!(lay(r"\left(a").is_none()); // 缺 \right
-        assert!(lay(r"\begin{matrix}a\end{pmatrix}").is_none()); // 环境不匹配
+        assert!(lay(r"\left(a").is_none()); // missing right delimiter
+        assert!(lay(r"\begin{matrix}a\end{pmatrix}").is_none()); // mismatched environment
         assert!(lay(r"\begin{unknown}a\end{unknown}").is_none());
     }
 
@@ -2959,7 +2945,7 @@ mod tests {
     #[test]
     fn text_y_is_top_and_rules_below() {
         let l = lay(r"\frac{a}{b}").unwrap();
-        // 所有文字盒顶 >= 0，且盒底 <= height。
+        // Every text box must fit vertically inside the layout.
         for d in &l.draws {
             if let MathDraw::Text { y, size, .. } = d {
                 assert!(*y >= -1e-3);

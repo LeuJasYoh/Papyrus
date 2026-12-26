@@ -3,7 +3,7 @@
 
 //! Single-file HTML export and optional Pandoc export.
 //!
-//! Independent MIT implementation for Papyrus (M4). The HTML exporter renders
+//! Independent MIT implementation for Papyrus. The HTML exporter renders
 //! GFM Markdown with Chinese-friendly CSS into one self-contained file: raw
 //! HTML from the document is escaped, dangerous link schemes are neutralized,
 //! remote images are never fetched, and bounded local raster images are

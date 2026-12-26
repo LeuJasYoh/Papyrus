@@ -176,7 +176,7 @@ pub fn parse_and_project_window(
     let slice_text = snapshot.read(window_range.clone())?;
     let local_doc = papyrus_core::Document::new(&slice_text);
     let local_snap = local_doc.snapshot();
-    let mut parsed = parse_with_dialect(&local_snap, dialect, cancel)?;
+    let mut parsed = parse_dialect_text(&local_snap, &slice_text, dialect, cancel)?;
     let mut proj = projection::project_with_dialect(&parsed, &slice_text, dialect, cancel)?;
 
     let base = window_range.start;
@@ -214,26 +214,7 @@ fn shift_projection(proj: &mut projection::Projection, base: u64, snapshot: &Sna
         return;
     }
     for block in &mut proj.blocks {
-        block.source.start += base;
-        block.source.end += base;
-        for seg in &mut block.segments {
-            seg.source.start += base;
-            seg.source.end += base;
-        }
-        for link in &mut block.links {
-            link.source.start += base;
-            link.source.end += base;
-            link.text_source.start += base;
-            link.text_source.end += base;
-        }
-        for inline in &mut block.inlines {
-            inline.source.start += base;
-            inline.source.end += base;
-            inline.open_delimiter.start += base;
-            inline.open_delimiter.end += base;
-            inline.close_delimiter.start += base;
-            inline.close_delimiter.end += base;
-        }
+        std::sync::Arc::make_mut(block).shift_source(base as i64);
     }
 }
 
@@ -256,14 +237,24 @@ pub fn options_from_dialect(dialect: &papyrus_config::DialectOptions) -> Options
     if dialect.enable_superscript {
         options.insert(Options::ENABLE_SUPERSCRIPT);
     }
-    // Note: `~` family (`~~del~~` vs `~sub~`) is handled cleanly by `dialect_scan`
-    // when subscript is enabled or disabled; keep pulldown strikethrough only when
-    // subscript is off? Better: keep pulldown strikethrough off when subscript is on
-    // so single `~` never mis-parses as strikethrough.
+    // With subscripts enabled, dialect_scan disambiguates ~sub~ and ~~del~~.
     if !dialect.enable_subscript {
         options.insert(Options::ENABLE_STRIKETHROUGH);
     }
     options
+}
+
+/// Preview and default heading events agree when differing parser extensions
+/// cannot occur. Reject ambiguous source even inside code or escaped text.
+pub fn outline_compatible(text: &str, d: &papyrus_config::DialectOptions) -> bool {
+    !text.bytes().any(|b| match b {
+        b'$' => true,
+        b'\\' => d.enable_legacy_math_delimiters,
+        b'^' => d.enable_superscript,
+        b'~' => d.enable_subscript,
+        b'>' => !d.enable_alert,
+        _ => false,
+    })
 }
 
 /// Parses a snapshot using the unified [`DialectOptions`] and records its
@@ -273,15 +264,23 @@ pub fn parse_with_dialect(
     dialect: &papyrus_config::DialectOptions,
     cancel: &AtomicBool,
 ) -> io::Result<ParsedDocument> {
-    let mut doc = parse_with_options_raw(
+    parse_dialect_text(snapshot, &read_source(snapshot, cancel)?, dialect, cancel)
+}
+
+fn parse_dialect_text(
+    snapshot: &Snapshot,
+    text: &str,
+    dialect: &papyrus_config::DialectOptions,
+    cancel: &AtomicBool,
+) -> io::Result<ParsedDocument> {
+    parse_with_options_raw(
         snapshot,
+        text,
         options_from_dialect(dialect),
         dialect.options_fingerprint(),
         Some(dialect),
         cancel,
-    )?;
-    doc.options_fingerprint = dialect.options_fingerprint();
-    Ok(doc)
+    )
 }
 
 fn validate_range(range: &Range<usize>, text: &str) -> io::Result<()> {
@@ -404,6 +403,7 @@ fn parse_document(
 ) -> io::Result<ParsedDocument> {
     parse_with_options_raw(
         snapshot,
+        &read_source(snapshot, cancel)?,
         parser_options(enable_math),
         u64::from(enable_math),
         None,
@@ -411,13 +411,7 @@ fn parse_document(
     )
 }
 
-fn parse_with_options_raw(
-    snapshot: &Snapshot,
-    options: Options,
-    options_fingerprint: u64,
-    dialect: Option<&papyrus_config::DialectOptions>,
-    cancel: &AtomicBool,
-) -> io::Result<ParsedDocument> {
+fn read_source(snapshot: &Snapshot, cancel: &AtomicBool) -> io::Result<String> {
     let source_len = snapshot.len();
     if snapshot.is_large() || source_len >= LARGE_THRESHOLD {
         return Err(invalid(
@@ -427,6 +421,19 @@ fn parse_with_options_raw(
     check_cancel(cancel)?;
     let text = snapshot.read(0..source_len)?;
     check_cancel(cancel)?;
+    Ok(text)
+}
+
+fn parse_with_options_raw(
+    snapshot: &Snapshot,
+    text: &str,
+    options: Options,
+    options_fingerprint: u64,
+    dialect: Option<&papyrus_config::DialectOptions>,
+    cancel: &AtomicBool,
+) -> io::Result<ParsedDocument> {
+    let source_len = snapshot.len();
+    check_cancel(cancel)?;
     if text.len() as u64 != source_len {
         return Err(malformed(
             "snapshot length does not match the text read from it",
@@ -434,8 +441,8 @@ fn parse_with_options_raw(
     }
 
     let input = dialect
-        .map(|d| math_input::input(&text, options, d))
-        .unwrap_or(std::borrow::Cow::Borrowed(&text));
+        .map(|d| math_input::input(text, options, d))
+        .unwrap_or(std::borrow::Cow::Borrowed(text));
     let mut parser = Parser::new_ext(&input, options).into_offset_iter();
     let mut events = Vec::new();
     let mut blocks = Vec::new();
@@ -444,9 +451,9 @@ fn parse_with_options_raw(
 
     for (event, range) in parser.by_ref() {
         check_cancel(cancel)?;
-        validate_range(&range, &text)?;
+        validate_range(&range, text)?;
         let event = if let Some(d) = dialect {
-            math_input::adapt(&text, d, event, range.clone())
+            math_input::adapt(text, d, event, range.clone())
         } else {
             event
         };
@@ -532,7 +539,7 @@ fn parse_with_options_raw(
         ));
     }
 
-    let references = collect_references(parser.reference_definitions(), &text)?;
+    let references = collect_references(parser.reference_definitions(), text)?;
     let blocks = assemble_blocks(blocks, events.len(), source_len)?;
     let block_ids = (0..blocks.len()).map(|_| next_block_id()).collect();
     Ok(ParsedDocument {

@@ -1,12 +1,5 @@
-//! Papyrus 纯 Rust 排版层：中文断行、表格列宽分配与数学公式盒模型。
-//!
-//! 设计要点：
-//! - 断行以 UAX #14（`unicode-linebreak`）给出的断行机会为基础，再叠加扩展字素簇
-//!   （`unicode-segmentation`）、不可拆分原子与行首/行尾禁则约束。
-//! - 测量通过调用方注入的 `x`（整段已整形的“字节偏移 → 累计横坐标”）完成，本层不做
-//!   整形、不处理页边距与横滚（由编辑器负责）。
-//! - 列宽按文档：先分配最小宽，再把剩余空间逐列均分到自然宽上限；超宽时返回最小宽，
-//!   借用页边距与表内横滚交由调用方。
+//! Native CJK wrapping, column sizing and math layout.
+//! The editor supplies shaped advances and handles margins and scrolling.
 
 pub mod highlight;
 pub mod math;
@@ -15,18 +8,14 @@ use std::ops::Range;
 use unicode_linebreak::{BreakOpportunity, linebreaks};
 use unicode_segmentation::UnicodeSegmentation;
 
-/// 将整段文本按可用宽度 `width` 折行，返回连续覆盖所有字节的行区间。
+/// Partition a paragraph into contiguous UTF-8 byte ranges, including
+/// one empty range for empty input. Width is the difference between
+/// nondecreasing shaped advances at two byte offsets. Trailing spaces
+/// and tabs remain in the range but do not contribute to its width.
 ///
-/// 约定与保证：
-/// - `text` 为段落原文；`x(byte_offset)` 返回整段整形后该字节处的累计横坐标，
-///   片段 `[a, b)` 的宽度按 `x(b) - x(a)` 计算（`x` 单调不减）。
-/// - `atoms` 是不可拆分的字节区间（行内图片、公式、占位对象等），假定互不重叠且对齐
-///   字符边界；任何行边界都不会落在原子内部。比 `width` 更宽的原子独占一行（允许超宽）。
-/// - 返回的行首尾相接：第一行从 `0` 开始，最后一行到 `text.len()`，相邻行 `end == next.start`。
-///   空串也返回一行 `0..0`。
-/// - 断行不拆分扩展字素簇；优先在英文词边界（UAX #14 机会）折行，超长词可按字素应急拆分。
-/// - 避禁则：正常断行由 UAX #14 保证；应急拆分额外避开行首/行尾禁则标点，必要时悬挂。
-/// - 行尾随行的空格/制表符在测量时悬挂（不计入宽度），但仍保留在该行字节区间内。
+/// Prefer UAX #14 opportunities. Emergency breaks preserve grapheme clusters,
+/// punctuation constraints and indivisible atoms (non-overlapping ranges
+/// aligned to character boundaries). An oversized atom may overflow alone.
 pub fn wrap(
     text: &str,
     width: f32,
@@ -36,18 +25,18 @@ pub fn wrap(
     if text.is_empty() {
         return std::iter::once(0..0).collect();
     }
-    // 非法宽度按 0 处理；+inf 表示不限制。
+    // Treat invalid widths as zero and positive infinity as unbounded.
     let width = if width.is_nan() || width < 0.0 {
         0.0
     } else {
         width
     };
 
-    // 扩展字素簇边界（字节偏移，升序），末尾补 text.len()。
+    // Sorted grapheme boundaries including the end of the paragraph.
     let mut bounds: Vec<usize> = text.grapheme_indices(true).map(|(i, _)| i).collect();
     bounds.push(text.len());
 
-    // 规范化原子：裁剪到文本范围、去掉空区间、按起点排序。
+    // Clip atoms, remove empty ranges and sort by start.
     let mut atoms: Vec<Range<usize>> = atoms
         .iter()
         .map(|a| a.start.min(text.len())..a.end.min(text.len()))
@@ -55,7 +44,7 @@ pub fn wrap(
         .collect();
     atoms.sort_by_key(|a| a.start);
 
-    // 断行机会：UAX #14，且必须落在字素边界上、不在原子内部。bool 表示是否强制断行。
+    // Only allow UAX #14 breaks at grapheme boundaries outside atoms.
     let legal = |i: usize| {
         i == text.len()
             || (text[i..].chars().next().is_none_or(|c| !is_no_start(c))
@@ -84,12 +73,12 @@ pub fn wrap(
         }
         opps.push((off, mandatory));
     }
-    // 文本末尾总是一个强制断行点（unicode-linebreak 已保证，这里兜底）。
+    // Always terminate the paragraph with a mandatory break.
     if opps.last().is_none_or(|&(o, _)| o != text.len()) {
         opps.push((text.len(), true));
     }
 
-    // 应急拆分：没有任何可容纳的 UAX #14 机会时（超长词、超宽单字素等）。
+    // Handle oversized words and clusters.
     // Emergency breaks still respect clusters and punctuation. If even
     // the first legal unit overflows, give it a line of its own.
     let emergency = |start: usize| {
@@ -109,20 +98,20 @@ pub fn wrap(
     let mut start = 0usize;
     while start < text.len() {
         let first = opps.partition_point(|&(o, _)| o <= start);
-        let mut best: Option<usize> = None; // 最近一个能容纳下的可选断点
+        let mut best: Option<usize> = None; // last optional break that fits
         let mut end: Option<usize> = None;
         for &(off, mandatory) in &opps[first..] {
             let measured = trim_trailing_spaces(text, start, off);
             let w = x(measured) - x(start);
             if mandatory {
-                // 强制断行：能放下就在该行收尾；放不下则退回最近的可选断点（或应急）。
+                // If a mandatory break overflows, use an earlier opportunity.
                 end = if w <= width { Some(off) } else { best };
                 break;
             }
             if w <= width {
                 best = Some(off);
             } else {
-                // x 单调，后续断点只会更宽，无需再看。
+                // Monotonic advances rule out all later breaks.
                 end = best;
                 break;
             }
@@ -134,17 +123,12 @@ pub fn wrap(
     lines
 }
 
-/// 按文档第五节分配表格列宽。
+/// Start at each column's minimum and distribute spare width equally
+/// among columns below their natural size. Never stretch past natural
+/// widths or shrink below minima. The caller handles any overflow.
 ///
-/// 规则：先给每列分配最小宽 `minimum[i]`，再把剩余空间 `available - sum(minimum)`
-/// 逐列均分，每列增长到自然宽 `natural[i]` 上限；某列到达上限后，其份额继续均分给
-/// 其余未到上限的列（水位填充）。
-///
-/// 边界：
-/// - `available >= sum(natural)`：各列取自然宽，多余空间不再拉伸（由调用方决定对齐）。
-/// - `available <= sum(minimum)`：返回最小宽；总和可能超过 `available`，借用页边距与
-///   表内横滚由主模型处理。
-/// - `natural` 与 `minimum` 长度必须一致；负值/非有限值按 0 兜底。
+/// The two input slices must have equal length. Negative and non-finite
+/// measurements count as zero.
 pub fn columns(natural: &[f32], minimum: &[f32], available: f32) -> Vec<f32> {
     assert_eq!(
         natural.len(),
@@ -166,11 +150,11 @@ pub fn columns(natural: &[f32], minimum: &[f32], available: f32) -> Vec<f32> {
         0.0
     };
     if remaining <= 0.0 {
-        // 连最小宽都放不下：返回最小宽，超宽交给调用方（页边距/横滚）。
+        // Keep minimum widths and let the caller handle overflow.
         return widths;
     }
 
-    // 每列距自然宽上限的可增长空间。
+    // Remaining capacity up to natural width.
     let mut headroom: Vec<f32> = natural
         .iter()
         .zip(&widths)
@@ -195,7 +179,7 @@ pub fn columns(natural: &[f32], minimum: &[f32], available: f32) -> Vec<f32> {
             }
         }
         if capped_any {
-            // 有列到达上限：扣除其用量，把剩余空间继续均分给其余列。
+            // Redistribute the shares of saturated columns.
             remaining -= used;
             active.retain(|&i| headroom[i] > 0.0);
         } else {
@@ -209,12 +193,12 @@ pub fn columns(natural: &[f32], minimum: &[f32], available: f32) -> Vec<f32> {
     widths
 }
 
-/// 判断字节偏移 `b` 是否严格落在某个原子内部。
+/// Test whether b lies strictly inside an atom.
 fn inside_atom(atoms: &[Range<usize>], b: usize) -> bool {
     atoms.iter().any(|a| a.start < b && b < a.end)
 }
 
-/// 悬挂行尾随行的空格/制表符，返回用于测量的收尾偏移（不改动行的字节区间）。
+/// Exclude trailing whitespace from measurement only.
 fn trim_trailing_spaces(text: &str, start: usize, end: usize) -> usize {
     let mut e = end;
     while e > start {
@@ -226,7 +210,7 @@ fn trim_trailing_spaces(text: &str, start: usize, end: usize) -> usize {
     e
 }
 
-/// 行首禁则：不应出现在行首的标点/符号（闭括号、点号、小假名、长音等）。
+/// Characters prohibited at line start, including closing punctuation and small kana.
 fn is_no_start(c: char) -> bool {
     matches!(
         c,
@@ -304,7 +288,7 @@ fn is_no_start(c: char) -> bool {
     )
 }
 
-/// 行尾禁则：不应出现在行尾的开括号/前引号。
+/// Opening punctuation prohibited at line end.
 fn is_no_end(c: char) -> bool {
     matches!(
         c,
@@ -337,7 +321,7 @@ fn is_no_end(c: char) -> bool {
 mod tests {
     use super::*;
 
-    /// 断言各行首尾相接、完整覆盖文本，且边界都是合法字符边界。
+    /// Verify contiguous coverage and character boundaries.
     fn assert_contiguous(text: &str, lines: &[Range<usize>]) {
         assert!(!lines.is_empty(), "至少应有一行");
         assert_eq!(lines[0].start, 0);
@@ -378,7 +362,7 @@ mod tests {
 
     #[test]
     fn trailing_spaces_hang() {
-        // "a " 的随行空格不计宽，宽度 1 也能放下 "a"。
+        // A trailing space does not count against the width.
         let t = "a b";
         let lines = wrap(t, 1.0, &[], |b| b as f32);
         assert_contiguous(t, &lines);
@@ -403,7 +387,7 @@ mod tests {
 
     #[test]
     fn cjk_breaks_between_chars() {
-        // 每个汉字 3 字节、宽 2；宽度 4 → 每行 2 字。
+        // Each CJK character occupies three bytes and two width units.
         let t = "一二三四五六七八九十";
         let x = |b: usize| (b / 3) as f32 * 2.0;
         let lines = wrap(t, 4.0, &[], x);
@@ -416,7 +400,7 @@ mod tests {
 
     #[test]
     fn kinsoku_no_line_starts_with_closing_punct() {
-        // 。不能出现在行首；宽度 2 字时 “你” 只能单独成行。
+        // A full stop cannot begin a line.
         let t = "你好。世界";
         let x = |b: usize| (b / 3) as f32 * 2.0;
         let lines = wrap(t, 4.0, &[], x);
@@ -430,7 +414,7 @@ mod tests {
 
     #[test]
     fn kinsoku_no_line_ends_with_opening_punct() {
-        // （不能出现在行尾。
+        // An opening parenthesis cannot end a line.
         let t = "甲乙（丙丁戊己";
         let x = |b: usize| (b / 3) as f32 * 2.0;
         let lines = wrap(t, 4.0, &[], x);
@@ -443,7 +427,7 @@ mod tests {
 
     #[test]
     fn degenerate_width_hangs_closing_punct() {
-        // 宽度仅 1 字：“字。” 放不下两字，但也不把 。孤到下一行行首，整体悬挂成一行。
+        // Hang the full stop to keep it with the preceding character.
         let t = "字。";
         let x = |b: usize| (b / 3) as f32 * 2.0;
         let lines = wrap(t, 2.0, &[], x);
@@ -462,7 +446,7 @@ mod tests {
             assert!(bounds.contains(&l.start), "行首不在字素边界");
             assert!(bounds.contains(&l.end), "行尾不在字素边界");
         }
-        // 家庭表情（ZWJ 序列）与组合音标必须整体落在某一行内。
+        // Keep ZWJ sequences and combining marks intact.
         for g in ["👨‍👩‍👧", "e\u{0301}", "🇨🇳"] {
             let (i, _) = t.grapheme_indices(true).find(|(_, s)| *s == g).unwrap();
             let r = i..i + g.len();
@@ -481,7 +465,7 @@ mod tests {
 
     #[test]
     fn atom_is_not_split() {
-        // "aa BBBB cc"，原子为 BBBB（3..7）。
+        // The middle word is an atom at bytes 3..7.
         let t = "aa BBBB cc";
         let atom = 3..7;
         let lines = wrap(t, 6.0, std::slice::from_ref(&atom), |b| b as f32);
@@ -502,7 +486,7 @@ mod tests {
 
     #[test]
     fn wide_atom_gets_own_line() {
-        // 原子 BIGATOM（3..10）比宽度更宽，应整体独占一行（允许超宽）。
+        // An oversized atom occupies one line without splitting.
         let t = "aa BIGATOM cc";
         let atom = 3..10;
         let lines = wrap(t, 4.0, std::slice::from_ref(&atom), |b| b as f32);
@@ -539,7 +523,7 @@ mod tests {
         let x = |b: usize| b as f32;
         let lines = wrap(t, 8.0, &[], x);
         assert_contiguous(t, &lines);
-        // 英文词不应被从中间拆开（这里每个英文词都能整体放到某行）。
+        // Words that fit must stay intact.
         {
             let w = "mixed";
             let i = t.find(w).unwrap();
@@ -548,7 +532,7 @@ mod tests {
         }
     }
 
-    /// 综合不变量：覆盖、字素边界、原子完整、（无原子时）行首禁则。
+    /// Check coverage, grapheme boundaries, atoms and line-start punctuation.
     fn check_invariants(t: &str, width: f32, atoms: &[Range<usize>], x: impl Fn(usize) -> f32) {
         let lines = wrap(t, width, atoms, x);
         assert_contiguous(t, &lines);
@@ -620,19 +604,19 @@ mod tests {
 
     #[test]
     fn columns_waterfill_redistributes_after_cap() {
-        // 第一列先到自然宽 5，其份额转给第二列。
+        // The first column saturates at five.
         approx(&columns(&[5.0, 20.0], &[0.0, 0.0], 15.0), &[5.0, 10.0]);
     }
 
     #[test]
     fn columns_min_then_grow() {
-        // 最小宽 [3,4]，剩余 7 均分 → [6.5,7.5]，均不超过自然宽。
+        // Split seven spare units equally between the two columns.
         approx(&columns(&[10.0, 10.0], &[3.0, 4.0], 14.0), &[6.5, 7.5]);
     }
 
     #[test]
     fn columns_overflow_returns_minimum() {
-        // available 小于最小宽总和：返回最小宽，超宽由调用方横滚。
+        // The caller handles horizontal overflow.
         approx(&columns(&[10.0, 10.0], &[6.0, 6.0], 5.0), &[6.0, 6.0]);
         approx(&columns(&[10.0, 10.0], &[3.0, 4.0], 7.0), &[3.0, 4.0]);
     }
@@ -640,7 +624,7 @@ mod tests {
     #[test]
     fn columns_no_headroom() {
         approx(&columns(&[5.0, 5.0], &[5.0, 5.0], 100.0), &[5.0, 5.0]);
-        // minimum 大于 natural 时保持 minimum。
+        // A minimum takes precedence over a smaller natural width.
         approx(&columns(&[5.0], &[8.0], 100.0), &[8.0]);
     }
 

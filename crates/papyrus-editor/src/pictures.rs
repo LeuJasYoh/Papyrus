@@ -1,3 +1,4 @@
+mod pool;
 use super::*;
 use papyrus_media::vector::{Preview, Primitive, Scene};
 use std::{
@@ -9,8 +10,7 @@ const BUDGET: usize = 128 * 1024 * 1024;
 const DECODE_MAX_WIDTH: u32 = 1200;
 const DECODE_MAX_HEIGHT: u32 = 900;
 const MAX_REMOTE_IMAGE_BYTES: usize = 16 * 1024 * 1024;
-/// Match Chromium/Electron HTTP/2 multiplexing concurrency so documents with many
-/// images warm up in parallel without blocking on 4-slot queues.
+/// Bound concurrent loads per editor, including speculative prefetches.
 const MAX_CONCURRENT_LOADS: usize = 12;
 const MAX_PREFETCH_KEYS: usize = 256;
 
@@ -59,14 +59,30 @@ pub(super) struct Pictures {
     /// All image URLs/paths discovered in the current document for eager background prefetch.
     prefetch: Vec<ImageKey>,
     clock: u64,
+    inactive: bool,
 }
 struct Entry {
-    scene: Option<Arc<Scene>>,
-    bitmap: Option<Arc<RenderImage>>,
+    asset: Option<Arc<pool::Asset>>,
     size: Size<Pixels>,
-    bytes: usize,
     last_access: u64,
     failed: bool,
+}
+
+impl Entry {
+    fn loaded(asset: Arc<pool::Asset>, tick: u64) -> Self {
+        Self {
+            size: asset.data().size,
+            asset: Some(asset),
+            last_access: tick,
+            failed: false,
+        }
+    }
+    fn bitmap(&self) -> Option<Arc<RenderImage>> {
+        self.asset.as_ref()?.data().bitmap.clone()
+    }
+    fn release(&mut self) -> Option<Arc<RenderImage>> {
+        self.asset.take()?.data().bitmap.clone()
+    }
 }
 pub(super) struct Picture {
     pub bounds: Bounds<Pixels>,
@@ -76,8 +92,8 @@ pub(super) struct Picture {
 }
 impl Pictures {
     pub fn clear(&mut self, w: &mut Window) {
-        for (_, e) in self.items.drain() {
-            if let Some(img) = e.bitmap {
+        for (_, mut e) in self.items.drain() {
+            if let Some(img) = e.release() {
                 let _ = w.drop_image(img);
             }
         }
@@ -89,25 +105,47 @@ impl Pictures {
     /// intrinsic image dimensions so returning to the tab avoids layout jump.
     pub fn release_bitmaps(&mut self, w: &mut Window) {
         for e in self.items.values_mut() {
-            if let Some(img) = e.bitmap.take() {
+            if let Some(img) = e.release() {
                 let _ = w.drop_image(img);
             }
-            e.scene = None;
-            e.bytes = 0;
         }
         self.visible.clear();
+        self.prefetch.clear();
         self.loading.clear();
     }
-    pub fn set_document_images(&mut self, doc: Option<&Path>, destinations: &[String]) {
+    pub(super) fn has_resources(&self) -> bool {
+        !self.loading.is_empty()
+            || !self.prefetch.is_empty()
+            || self.items.values().any(|e| e.asset.is_some())
+    }
+
+    pub fn set_document_images(&mut self, doc: Option<&Path>, projection: &Projection) {
         self.prefetch.clear();
-        for dest in destinations {
-            if self.prefetch.len() >= MAX_PREFETCH_KEYS {
-                break;
-            }
+        let mut enqueue = |dest: &str| {
             if let Some(key) = ImageKey::resolve(doc, dest)
                 && !self.prefetch.contains(&key)
             {
                 self.prefetch.push(key);
+            }
+            self.prefetch.len() >= MAX_PREFETCH_KEYS
+        };
+        for block in &projection.blocks {
+            for link in &block.links {
+                if link.is_image && enqueue(&link.destination) {
+                    return;
+                }
+            }
+            if block.kind
+                == papyrus_markdown::BlockKind::Container(pulldown_cmark::TagEnd::HtmlBlock)
+                || block.display.contains("<img")
+            {
+                for line in block.display.lines() {
+                    if let Some(spec) = preview::parse_standalone_html_img(line)
+                        && enqueue(&spec.src)
+                    {
+                        return;
+                    }
+                }
             }
         }
     }
@@ -177,8 +215,8 @@ impl Pictures {
         let x_offset = ((width - f32::from(dims.width)) * 0.5).max(0.);
         Some(Picture {
             bounds: Bounds::new(point(origin.x + px(x_offset), origin.y), dims),
-            scene: entry.and_then(|e| e.scene.clone()),
-            bitmap: entry.and_then(|e| e.bitmap.clone()),
+            scene: entry.and_then(|e| e.asset.as_ref()?.data().scene.clone()),
+            bitmap: entry.and_then(Entry::bitmap),
             source,
         })
     }
@@ -193,59 +231,67 @@ impl Pictures {
         let entry = self.items.get_mut(&key)?;
         self.clock = self.clock.wrapping_add(1);
         entry.last_access = self.clock;
-        Some((entry.bitmap.clone()?, entry.size))
+        Some((entry.bitmap()?, entry.size))
     }
     fn evict(&mut self, mut release: impl FnMut(Arc<RenderImage>)) -> usize {
-        let mut used = 0usize;
-        for e in self.items.values_mut() {
-            if let Some(img) = &e.bitmap {
-                if e.bytes == 0 {
-                    e.bytes = img.as_bytes(0).map_or(0, |b| b.len());
-                }
-                used = used.saturating_add(e.bytes);
-            }
-        }
-        if used > BUDGET {
-            let mut candidates: Vec<(ImageKey, u64)> = self
+        let mut used = self
+            .items
+            .values()
+            .filter_map(|e| e.asset.as_ref())
+            .map(|a| a.data().bytes)
+            .sum::<usize>();
+        let limit = if self.inactive { BUDGET / 4 } else { BUDGET };
+        if used > limit || pool::under_pressure() {
+            let mut candidates: Vec<_> = self
                 .items
-                .iter()
-                .filter(|(k, e)| e.bitmap.is_some() && !self.visible.contains(k))
-                .map(|(k, e)| ((*k).clone(), e.last_access))
+                .iter_mut()
+                .filter(|(k, e)| {
+                    e.asset.as_ref().is_some_and(|a| a.data().bytes > 0)
+                        && !self.visible.contains(k)
+                })
+                .map(|(_, e)| e)
                 .collect();
-            candidates.sort_by_key(|(_, access)| *access);
-            for (k, _) in candidates {
-                if used <= BUDGET {
+            candidates.sort_unstable_by_key(|e| e.last_access);
+            for entry in candidates {
+                if used <= limit && !pool::under_pressure() {
                     break;
                 }
-                if let Some(entry) = self.items.get_mut(&k)
-                    && let Some(img) = entry.bitmap.take()
-                {
-                    used = used.saturating_sub(entry.bytes);
-                    entry.bytes = 0;
-                    release(img);
+                if let Some(asset) = entry.asset.take() {
+                    used = used.saturating_sub(asset.data().bytes);
+                    if let Some(image) = asset.data().bitmap.clone() {
+                        release(image)
+                    }
                 }
             }
         }
         if self.items.len() > 4096 {
             self.items
-                .retain(|k, e| self.visible.contains(k) || e.bitmap.is_some() || e.scene.is_some());
+                .retain(|k, e| self.visible.contains(k) || e.asset.is_some());
         }
         used
     }
+    pub(super) fn suspend(&mut self, w: &mut Window) {
+        self.inactive = true;
+        self.visible.clear();
+        self.evict(|image| {
+            let _ = w.drop_image(image);
+        });
+    }
     pub fn refresh(&mut self, _width: f32, w: &mut Window, cx: &mut Context<Editor>) {
+        self.inactive = false;
         let used = self.evict(|image| {
             let _ = w.drop_image(image);
         });
         // Keep a safety headroom before starting speculative offscreen prefetches,
         // while always allowing visible/overscan images to load.
-        let allow_prefetch = used < (BUDGET * 3) / 4;
+        let allow_prefetch = used < (BUDGET * 3) / 4 && pool::allow_prefetch();
         while self.loading.len() < MAX_CONCURRENT_LOADS {
             let needs_load = |k: &&ImageKey| {
                 !self.loading.iter().any(|l| l.as_ref() == *k)
                     && self
                         .items
                         .get(*k)
-                        .is_none_or(|e| !e.failed && e.bitmap.is_none() && e.scene.is_none())
+                        .is_none_or(|e| !e.failed && e.asset.is_none())
             };
             let next_key = self.visible.iter().find(needs_load).or_else(|| {
                 allow_prefetch
@@ -258,38 +304,9 @@ impl Pictures {
             let key = Arc::new(key.clone());
             self.loading.push(key.clone());
             let target = key.clone();
-            let job = cx.background_executor().spawn(async move {
-                match target.as_ref() {
-                    ImageKey::Local(file) => {
-                        if file
-                            .extension()
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
-                        {
-                            papyrus_media::vector::preview(
-                                file,
-                                DECODE_MAX_WIDTH,
-                                DECODE_MAX_HEIGHT,
-                            )
-                        } else {
-                            papyrus_media::thumbnail(file, DECODE_MAX_WIDTH, DECODE_MAX_HEIGHT)
-                                .map(Preview::Bitmap)
-                        }
-                    }
-                    ImageKey::Diagram(src) => {
-                        let mut img = papyrus_media::rich::render(
-                            papyrus_media::rich::Kind::Mermaid,
-                            src,
-                            [0; 3],
-                        )
-                        .ok_or_else(|| std::io::Error::other("Unsupported diagram"))?;
-                        for p in img.pixels_mut() {
-                            p.0.swap(0, 2);
-                        }
-                        Ok(Preview::Bitmap(img))
-                    }
-                    ImageKey::Remote(url) => load_or_fetch_remote_image(url).map(Preview::Bitmap),
-                }
-            });
+            let job = cx
+                .background_executor()
+                .spawn(async move { pool::load(&target) });
             cx.spawn_in(w, async move |view, cx| {
                 let result = job.await;
                 let _ = cx.update(|w, cx| {
@@ -306,47 +323,18 @@ impl Pictures {
                         cache.clock = cache.clock.wrapping_add(1);
                         let tick = cache.clock;
                         let entry = match result {
-                            Ok(Preview::Native(scene)) => {
-                                let scale = (DECODE_MAX_WIDTH as f32 / scene.width)
-                                    .min(DECODE_MAX_HEIGHT as f32 / scene.height)
-                                    .min(1.0);
-                                Entry {
-                                    size: size(px(scene.width * scale), px(scene.height * scale)),
-                                    scene: Some(Arc::new(scene)),
-                                    bitmap: None,
-                                    bytes: 0,
-                                    last_access: tick,
-                                    failed: false,
-                                }
-                            }
-                            Ok(Preview::Bitmap(img)) => {
-                                let byte_len = img.as_raw().len();
-                                Entry {
-                                    scene: None,
-                                    size: size(px(img.width() as f32), px(img.height() as f32)),
-                                    bytes: byte_len,
-                                    last_access: tick,
-                                    failed: false,
-                                    bitmap: Some(Arc::new(RenderImage::new(vec![
-                                        image::Frame::new(img),
-                                    ]))),
-                                }
-                            }
-                            Err(_) => Entry {
-                                scene: None,
+                            Some(asset) => Entry::loaded(asset, tick),
+                            None => Entry {
+                                asset: None,
                                 size: Default::default(),
-                                bitmap: None,
-                                bytes: 0,
                                 last_access: tick,
                                 failed: true,
                             },
                         };
-                        if let Some(old) = cache
-                            .items
-                            .insert((*key).clone(), entry)
-                            .and_then(|e| e.bitmap)
+                        if let Some(mut old) = cache.items.insert((*key).clone(), entry)
+                            && let Some(img) = old.release()
                         {
-                            let _ = w.drop_image(old);
+                            let _ = w.drop_image(img);
                         }
                         cache.evict(|image| {
                             let _ = w.drop_image(image);
@@ -614,19 +602,11 @@ mod tests {
         for i in 0usize..4 {
             let path = ImageKey::Local(std::path::PathBuf::from(format!("warm_{i}.png")));
             let img = image::RgbaImage::new(1600, 600);
-            let bytes = img.as_raw().len();
             let data = Arc::new(RenderImage::new(vec![image::Frame::new(img)]));
             first_batch.push(Arc::downgrade(&data));
             cache.items.insert(
                 path,
-                Entry {
-                    bitmap: Some(data),
-                    scene: None,
-                    size: dims,
-                    bytes,
-                    last_access: (i + 1) as u64,
-                    failed: false,
-                },
+                Entry::loaded(super::pool::fixture(data, dims), (i + 1) as u64),
             );
         }
         cache.visible.clear();
@@ -641,18 +621,10 @@ mod tests {
         for i in 4usize..38 {
             let path = ImageKey::Local(std::path::PathBuf::from(format!("warm_{i}.png")));
             let img = image::RgbaImage::new(1600, 600);
-            let bytes = img.as_raw().len();
             let data = Arc::new(RenderImage::new(vec![image::Frame::new(img)]));
             cache.items.insert(
                 path,
-                Entry {
-                    bitmap: Some(data),
-                    scene: None,
-                    size: dims,
-                    bytes,
-                    last_access: (i + 1) as u64,
-                    failed: false,
-                },
+                Entry::loaded(super::pool::fixture(data, dims), (i + 1) as u64),
             );
         }
         let used_after = cache.evict(drop);
@@ -661,6 +633,11 @@ mod tests {
         assert!(first_batch.iter().all(|w| w.upgrade().is_none()));
         assert_eq!(cache.items.len(), 38);
         assert!(cache.items.values().all(|e| e.size == dims));
+        let visible = ImageKey::Local("warm_4.png".into());
+        cache.visible.push(visible.clone());
+        cache.inactive = true;
+        assert!(cache.evict(drop) <= BUDGET / 4);
+        assert!(cache.items[&visible].bitmap().is_some());
     }
 
     #[test]
@@ -697,14 +674,13 @@ mod stable_layout {
         let data = image::RgbaImage::new(650, 81);
         e.pictures.items.insert(
             ImageKey::Local("C:/probe.png".into()),
-            Entry {
-                bitmap: Some(Arc::new(RenderImage::new(vec![image::Frame::new(data)]))),
-                scene: None,
-                size: size(px(650.), px(81.)),
-                bytes: 650 * 81 * 4,
-                last_access: 0,
-                failed: false,
-            },
+            Entry::loaded(
+                super::pool::fixture(
+                    Arc::new(RenderImage::new(vec![image::Frame::new(data)])),
+                    size(px(650.), px(81.)),
+                ),
+                0,
+            ),
         );
         e
     }
@@ -735,7 +711,7 @@ mod stable_layout {
             e.pictures
                 .items
                 .values()
-                .any(|entry| entry.bitmap.is_some()),
+                .any(|entry| entry.bitmap().is_some()),
             "lost cached image during {label}"
         );
 

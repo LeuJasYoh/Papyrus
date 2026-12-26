@@ -1,3 +1,6 @@
+mod shaping;
+pub(super) use shaping::ShapeCache;
+mod table;
 use super::*;
 use preview::{PreviewRow, RowDecor};
 
@@ -275,44 +278,14 @@ impl Line {
         w: &Window,
         state: &mut SurfacePaint,
         inline: &[Inline],
+        cache: Option<&mut ShapeCache>,
     ) -> f32 {
         if line.collapsed {
             return 0.;
         }
-        let shape = line.shape(w);
-        // GPUI x_for_index scans from the beginning. Build this lookup once
-        // per paragraph so wrapping a long line does not become quadratic.
-        let glyphs: Vec<_> = shape.runs.iter().flat_map(|r| r.glyphs.iter()).collect();
-        let measure = |i: usize| {
-            f32::from(
-                glyphs
-                    .get(glyphs.partition_point(|g| g.index < i))
-                    .map_or(shape.width, |g| g.position.x),
-            )
-        };
         let wrap_width = (self.width - line.indent_x - line.right_inset_x).max(24.);
-        let mut ranges = vec![];
-        let mut start = 0;
-        for stop in line
-            .text
-            .match_indices("<br>")
-            .filter(|_| self.breaks)
-            .map(|(i, _)| i)
-            .chain(std::iter::once(line.text.len()))
-        {
-            let segment = &line.text[start..stop];
-            let atoms = line
-                .atoms()
-                .into_iter()
-                .chain(inline.iter().map(|i| i.display.clone()))
-                .filter(|a| a.start >= start && a.end <= stop)
-                .map(|a| a.start - start..a.end - start)
-                .collect::<Vec<_>>();
-            for part in papyrus_typeset::wrap(segment, wrap_width, &atoms, |i| measure(start + i)) {
-                ranges.push(start + part.start..start + part.end);
-            }
-            start = stop + 4;
-        }
+        let geometry = shaping::geometry(&line, wrap_width, self.breaks, inline, w, cache);
+        let ranges = &geometry.ranges;
         let row_h = line.line_height.max(10.);
         let (box_pad_top, box_pad_bottom) = match line.decor {
             RowDecor::CodeFence { first, last } => {
@@ -356,16 +329,11 @@ impl Line {
             } else {
                 end
             };
-            let fragment = if range.len() == line.text.len() {
-                shape.clone()
-            } else {
-                w.text_system().shape_line(
-                    line.text[range.clone()].to_string().into(),
-                    line.font_size,
-                    &slice_runs(&line.runs, range.clone()),
-                    None,
-                )
-            };
+            let fragment = geometry
+                .fragments
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| shaping::shape_fragment(&line, range, w));
             let visible_inline = inline
                 .iter()
                 .filter(|i| i.display.start >= range.start && i.display.end <= range.end)
@@ -510,270 +478,6 @@ impl Editor {
         } else {
             prev
         }
-    }
-    fn grid_line(
-        &mut self,
-        i: usize,
-        at: u64,
-        origin: Point<Pixels>,
-        width: f32,
-        state: &mut SurfacePaint,
-        w: &Window,
-    ) -> (u64, f32) {
-        let theme = self.theme();
-        let zoom_f = self.zoom.factor();
-        let font_size = self.effective_font_size_px();
-        let row_h = self.base_row_height();
-        let cell_pad_x = 9. * zoom_f;
-        let cell_pad_y = 5. * zoom_f;
-        let mut run = base(w, &theme, true);
-        if self.grid.0[i].metrics.is_none() {
-            let grid = &self.grid.0[i];
-            let mut natural = vec![60f32 * zoom_f; grid.table.rows[0].len()];
-            let mut minimum = vec![48f32 * zoom_f; natural.len()];
-            // Sample at most 96 rows on initial layout so 500+ row tables do not
-            // stall the first frame with thousands of DirectWrite shape calls.
-            let total_rows = grid.table.rows.len();
-            let sample_indices: Vec<usize> = if total_rows <= 96 {
-                (0..total_rows).collect()
-            } else {
-                let mut indices: Vec<usize> = (0..48).collect();
-                let remaining = total_rows - 48;
-                let step = (remaining / 48).max(1);
-                let mut idx = 48;
-                while idx < total_rows && indices.len() < 96 {
-                    indices.push(idx);
-                    idx += step;
-                }
-                indices
-            };
-            for r in sample_indices {
-                let row = &grid.table.rows[r];
-                run.font.weight = if r == 0 {
-                    FontWeight::BOLD
-                } else {
-                    FontWeight::NORMAL
-                };
-                for (c, cell) in row.iter().enumerate() {
-                    let text = self
-                        .parsed
-                        .as_ref()
-                        .unwrap()
-                        .0
-                        .read(cell.clone())
-                        .unwrap_or_default();
-                    let line = preview::row(
-                        &grid.cells,
-                        &text,
-                        cell.start,
-                        u64::MAX,
-                        &run,
-                        &theme,
-                        font_size,
-                    )
-                    .unwrap_or_else(|| plain(text, &run, font_size, row_h));
-                    let shape = line.shape(w);
-                    natural[c] = natural[c].max(f32::from(shape.width) + cell_pad_x * 2. + 2.);
-                    for atom in line.atoms() {
-                        minimum[c] = minimum[c].max(
-                            f32::from(shape.x_for_index(atom.end) - shape.x_for_index(atom.start))
-                                + cell_pad_x * 2.
-                                + 2.,
-                        );
-                    }
-                }
-            }
-            self.grid.0[i].metrics = Some((natural, minimum));
-        }
-        let grid = &self.grid.0[i];
-        let table = &grid.table;
-        let r = grid.starts.partition_point(|s| *s <= at).saturating_sub(1);
-        let mut next = grid.starts.get(r + 1).copied().unwrap_or(table.source.end);
-        let composing = self
-            .composition
-            .as_ref()
-            .filter(|c| at <= c.original.start && c.original.start < next);
-        let delta = composing.map_or(0, |c| {
-            c.text.len() as i64 - (c.original.end - c.original.start) as i64
-        });
-        next = next.saturating_add_signed(delta);
-        let (natural, minimum) = grid.metrics.as_ref().unwrap();
-        let borrow = (natural.iter().sum::<f32>() - width).clamp(0., MARGIN * 2. - 4.);
-        let mut widths = papyrus_typeset::columns(natural, minimum, width + borrow);
-        // Full-width tables: stretch narrow tables proportionally to fill the writing column
-        // so they span the full writing column width cleanly.
-        let total_w: f32 = widths.iter().sum();
-        if total_w > 0. && total_w < width && !widths.is_empty() {
-            let extra = width - total_w;
-            for w_col in &mut widths {
-                *w_col += extra * (*w_col / total_w);
-            }
-        }
-        let max_scroll = (widths.iter().sum::<f32>() - width - borrow).max(0.);
-        let mut scroll = self
-            .table_scroll
-            .filter(|s| s.0 == table.source.start)
-            .map_or(0., |s| s.1)
-            .min(max_scroll);
-        if self.follow_caret
-            && let Some((_, c)) = grid::cell_at(table, self.caret)
-        {
-            let left = widths[..c].iter().sum::<f32>();
-            scroll = scroll
-                .max(left + widths[c] - width - borrow)
-                .min(left)
-                .max(0.);
-            self.table_scroll = Some((table.source.start, scroll));
-        }
-        let rect = self
-            .rectangle()
-            .filter(|(t, _, _)| t.source == table.source)
-            .map(|(_, a, b)| (a, b));
-        let mut x = origin.x - px(borrow / 2. + scroll);
-        let mut height = 0f32;
-        let first = state.rows.len();
-        let mut spans = vec![];
-        run.font.weight = if r == 0 {
-            FontWeight::BOLD
-        } else {
-            FontWeight::NORMAL
-        };
-        let row_events: Vec<papyrus_markdown::SourceEvent> = if grid.has_inline_math {
-            let row_start = table.rows[r].first().map_or(at, |c| c.start);
-            let row_end = table.rows[r].last().map_or(next, |c| c.end);
-            self.parsed
-                .as_ref()
-                .and_then(|(_, parsed, _)| {
-                    let idx = parsed
-                        .blocks
-                        .partition_point(|b| b.source.end <= table.source.start);
-                    parsed.blocks.get(idx).map(|b| {
-                        let evs = &parsed.events[b.events.clone()];
-                        let lo = evs.partition_point(|ev| ev.source.end < row_start);
-                        evs[lo..]
-                            .iter()
-                            .take_while(|ev| ev.source.start <= row_end)
-                            .filter(|ev| matches!(ev.event, pulldown_cmark::Event::InlineMath(_)))
-                            .cloned()
-                            .collect()
-                    })
-                })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        for (c, range) in table.rows[r].iter().enumerate() {
-            let editing = composing.is_some_and(|ime| {
-                range.start <= ime.original.start && ime.original.end <= range.end
-            });
-            let mut mapped = range.clone();
-            if composing.is_some_and(|ime| ime.original.start < range.start) {
-                mapped.start = mapped.start.saturating_add_signed(delta);
-                mapped.end = mapped.end.saturating_add_signed(delta);
-            } else if editing {
-                mapped.end = mapped.end.saturating_add_signed(delta);
-            }
-            let text = if editing {
-                self.display_read(mapped.clone()).unwrap_or_default()
-            } else {
-                self.parsed
-                    .as_ref()
-                    .unwrap()
-                    .0
-                    .read(range.clone())
-                    .unwrap_or_default()
-            };
-            let caret_in_cell = editing
-                || (range.start <= self.caret
-                    && self.caret <= range.end
-                    && self.pending_edits.is_none());
-            let mut line = if caret_in_cell {
-                plain(text, &run, font_size, row_h)
-            } else {
-                preview::row(
-                    &grid.cells,
-                    &text,
-                    range.start,
-                    u64::MAX,
-                    &run,
-                    &theme,
-                    font_size,
-                )
-                .unwrap_or_else(|| plain(text, &run, font_size, row_h))
-            };
-            line.align = table
-                .alignments
-                .get(c)
-                .copied()
-                .unwrap_or(papyrus_markdown::table::ColumnAlign::Left);
-            let cell_width = (widths[c] - cell_pad_x * 2.).max(24.);
-            let (mut line, inline, active_cell_math) = if !row_events.is_empty() && !caret_in_cell {
-                let cell_events: Vec<_> = row_events
-                    .iter()
-                    .filter(|ev| ev.source.start >= range.start && ev.source.end <= range.end)
-                    .cloned()
-                    .collect();
-                inline_formulas(
-                    line,
-                    &cell_events,
-                    u64::MAX,
-                    self.read_only,
-                    false,
-                    cell_width,
-                    &theme,
-                    w,
-                )
-            } else {
-                (line, vec![], None)
-            };
-            let _ = active_cell_math;
-            if mapped.start != range.start {
-                for (_, pos) in &mut line.boundaries {
-                    *pos = pos.saturating_add_signed(delta);
-                }
-            }
-            let mut inline = inline;
-            if mapped.start != range.start {
-                for obj in &mut inline {
-                    obj.span = obj.span.start.saturating_add_signed(delta)
-                        ..obj.span.end.saturating_add_signed(delta);
-                }
-            }
-            let start = state.rows.len();
-            let layout = Line {
-                breaks: !line.boundaries.is_empty(),
-                next: mapped.end + 1,
-                source: mapped,
-                origin: point(x + px(cell_pad_x), origin.y + px(cell_pad_y)),
-                width: cell_width,
-            };
-            height = height.max(layout.wrap(line, &theme, w, state, &inline) + cell_pad_y * 2.);
-            spans.push((start..state.rows.len(), x));
-            x += px(widths[c]);
-        }
-        let is_last_row = r + 1 == table.rows.len();
-        for (c, (span, x)) in spans.into_iter().enumerate() {
-            let bounds = Bounds::new(point(x, origin.y), size(px(widths[c]), px(height)));
-            for row in &mut state.rows[span] {
-                row.cell = Some(bounds);
-            }
-            let selected = rect.is_some_and(|(a, b)| {
-                (a.0.min(b.0)..=a.0.max(b.0)).contains(&r)
-                    && (a.1.min(b.1)..=a.1.max(b.1)).contains(&c)
-            });
-            state.cells.push(Cell {
-                bounds,
-                selected,
-                header: r == 0,
-                last_row: is_last_row,
-                active: state.selection.is_empty()
-                    && grid::cell_at(table, self.caret) == Some((r, c)),
-            });
-        }
-        if first == state.rows.len() {
-            height = row_h;
-        }
-        (next, height)
     }
 }
 impl Editor {
@@ -1294,7 +998,14 @@ impl Editor {
         } else {
             (line, vec![], None)
         };
-        let mut height = layout.wrap(line, &theme, window, state, &inline);
+        let mut height = layout.wrap(
+            line,
+            &theme,
+            window,
+            state,
+            &inline,
+            self.composition.is_none().then_some(&mut self.shapes),
+        );
         // Live floating math preview card directly below the active editing line.
         let active_math = active_math_block_preview
             .filter(|(_, span)| next >= span.end || (at <= caret && caret <= end))
@@ -1793,7 +1504,7 @@ mod split_tests {
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "release performance measurement"]
     fn bench_large_doc_list_and_table_projection_frames() {
         use std::sync::atomic::AtomicBool;
         use std::time::Instant;

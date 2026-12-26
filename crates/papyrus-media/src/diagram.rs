@@ -1,6 +1,6 @@
 //! Native Mermaid-subset parsing and layout.
 //!
-//! Independent MIT implementation for Papyrus (architecture design M4 item 1).
+//! Independent MIT implementation for Papyrus.
 //! No third-party dependencies, no reference code: the grammar below was
 //! implemented from the public Mermaid language description only.
 //!

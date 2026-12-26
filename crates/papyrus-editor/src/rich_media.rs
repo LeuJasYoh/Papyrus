@@ -64,7 +64,7 @@ enum Draw {
     Path(gpui::Path, Rgba),
 }
 
-/// 大定界符的形状；普通字号文本仍由字体整形绘制。
+/// Scalable delimiter shape. Normal-sized text still uses font shaping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DelimiterGlyph {
     ParenLeft,
@@ -83,7 +83,7 @@ enum DelimiterGlyph {
     CeilRight,
 }
 
-/// 大定界符至少要比基准字号放大这么多倍才改用矢量路径。
+/// Minimum scale factor for replacing a delimiter glyph with a vector path.
 const LARGE_DELIMITER_SCALE: f32 = 1.01;
 
 fn delimiter_glyph(text: &str) -> Option<DelimiterGlyph> {
@@ -172,7 +172,7 @@ fn brace_left_polyline() -> Vec<(f32, f32)> {
     points
 }
 
-/// 单位 em 盒 `[0, 1] × [0, 1]` 内的折线；渲染时按实际宽高与缩放映射到屏幕。
+/// Polyline in a unit em box mapped to the final screen bounds.
 fn delimiter_polylines(glyph: DelimiterGlyph) -> Vec<Vec<(f32, f32)>> {
     match glyph {
         DelimiterGlyph::ParenLeft => vec![paren_left_polyline()],

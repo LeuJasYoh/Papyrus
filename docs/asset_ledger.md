@@ -48,3 +48,7 @@
 ## 数学字体分发说明
 
 KaTeX 字体随 Cargo 依赖 ratex-katex-fonts 0.1.16 嵌入，由 SIL OFL 1.1 单独许可。来源为 [KaTeX](https://github.com/KaTeX/KaTeX)。打包时从锁定的 crate 读取 FONT_NOTICE.txt 与 OFL.txt 并附到第三方声明。字体不计入上面的 28 项自有品牌资产。
+
+## 测试样本
+
+[workspace.md](../assets/fixtures/workspace.md) 来自 Papyrus 原有的工作区示例，采用 MIT 许可。工作区生成器和 Mermaid 布局回归共用这份 Markdown，应用运行时无需加载它。

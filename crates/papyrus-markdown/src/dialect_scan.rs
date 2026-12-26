@@ -122,6 +122,7 @@ pub fn scan_text_extensions(
         // 3. Bare HTTP/HTTPS autolink (never nested inside an existing link).
         if options.enable_auto_link
             && !inside_link
+            && bytes[i] == b'h'
             && (text[i..].starts_with("https://") || text[i..].starts_with("http://"))
         {
             let start = i;
@@ -178,8 +179,9 @@ pub fn scan_text_extensions(
             }
         }
 
-        // Advance by one UTF-8 char.
-        i += text[i..].chars().next().map_or(1, char::len_utf8);
+        // All delimiters are ASCII. Slice the string only after matching one,
+        // even when a backslash skipped the first byte of a multibyte character.
+        i += 1;
     }
 
     matches
@@ -303,6 +305,19 @@ mod tests {
 
         opts.enable_auto_link = false;
         assert!(scan_text_extensions(text, &opts, false).is_empty());
+    }
+
+    #[test]
+    fn escaped_multibyte_characters_preserve_extension_offsets() {
+        let text = r"\中\😀 ==文字==";
+        let options = DialectOptions {
+            enable_highlight: true,
+            enable_auto_link: true,
+            ..Default::default()
+        };
+        let matches = scan_text_extensions(text, &options, false);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(&text[matches[0].inner.clone()], "文字");
     }
 
     #[test]

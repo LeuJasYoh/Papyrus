@@ -1,4 +1,4 @@
-//! Native Markdown-to-PDF export (M4).
+//! Native Markdown-to-PDF export.
 //!
 //! Independent MIT implementation for Papyrus. [`export`] renders a frozen
 //! Markdown string into a multi-page A4 PDF without GPUI, external programs,
@@ -2433,6 +2433,15 @@ mod tests {
     fn export_ok(source: &str, document: Option<&Path>, target: &Path) -> Vec<u8> {
         export(source, document, target).expect("export should succeed");
         fs::read(target).expect("read exported PDF")
+    }
+
+    #[test]
+    fn first_heading_becomes_utf16_document_title() {
+        let temp = TempDir::new("title");
+        let target = temp.path().join("notes.pdf");
+        let bytes = export_ok("Intro\n\n# **中文** 🌱\n\n## Next", None, &target);
+        assert_eq!(validate_pdf(&bytes), 1);
+        assert!(find_last(&bytes, b"/Title <FEFF4E2D65870020D83CDF31>").is_some());
     }
 
     #[test]

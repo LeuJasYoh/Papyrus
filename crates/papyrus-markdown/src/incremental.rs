@@ -7,7 +7,7 @@
 //! full-document parser and spliced into the old result: prefix events keep
 //! their ranges, suffix events and blocks shift by the length delta, and
 //! block/event indices are rebased. When local safety cannot be proven the
-//! whole document is re-parsed in the background instead ([`ReparseStrategy::Full`]).
+//! caller runs a full parse on its chosen thread ([`ReparseStrategy::Full`]).
 //!
 //! # Safety rules
 //!
@@ -81,15 +81,22 @@ impl ParseMode<'_> {
         }
     }
 
-    fn parse_snapshot(
+    fn parse_text(
         self,
         snapshot: &Snapshot,
+        text: &str,
         cancel: &AtomicBool,
     ) -> io::Result<ParsedDocument> {
         match self {
-            Self::Math(true) => crate::parse_with_math(snapshot, cancel),
-            Self::Math(false) => crate::parse(snapshot, cancel),
-            Self::Dialect(d) => crate::parse_with_dialect(snapshot, d, cancel),
+            Self::Math(enabled) => crate::parse_with_options_raw(
+                snapshot,
+                text,
+                crate::parser_options(enabled),
+                u64::from(enabled),
+                None,
+                cancel,
+            ),
+            Self::Dialect(d) => crate::parse_dialect_text(snapshot, text, d, cancel),
         }
     }
 }
@@ -107,6 +114,7 @@ pub fn reparse(
         old,
         old_snapshot,
         new_snapshot,
+        &crate::read_source(new_snapshot, cancel)?,
         cancel,
         ParseMode::Math(false),
     )
@@ -125,6 +133,7 @@ pub fn reparse_with_math(
         old,
         old_snapshot,
         new_snapshot,
+        &crate::read_source(new_snapshot, cancel)?,
         cancel,
         ParseMode::Math(true),
     )
@@ -139,16 +148,74 @@ pub fn reparse_with_dialect(
     dialect: &papyrus_config::DialectOptions,
     cancel: &AtomicBool,
 ) -> io::Result<ReparseOutcome> {
+    let text = crate::read_source(new_snapshot, cancel)?;
+    reparse_dialect_text(old, old_snapshot, new_snapshot, &text, dialect, cancel)
+}
+
+fn reparse_dialect_text(
+    old: &ParsedDocument,
+    old_snapshot: &Snapshot,
+    new_snapshot: &Snapshot,
+    text: &str,
+    dialect: &papyrus_config::DialectOptions,
+    cancel: &AtomicBool,
+) -> io::Result<ReparseOutcome> {
+    let mode = ParseMode::Dialect(dialect);
     if old.options_fingerprint != dialect.options_fingerprint() {
-        return full_fallback(new_snapshot, cancel, ParseMode::Dialect(dialect));
+        return full_fallback(new_snapshot, text, cancel, mode);
     }
-    reparse_document(
-        old,
-        old_snapshot,
-        new_snapshot,
-        cancel,
-        ParseMode::Dialect(dialect),
-    )
+    reparse_document(old, old_snapshot, new_snapshot, text, cancel, mode)
+}
+
+/// Materialize the current snapshot once for parsing, projection and table layout.
+/// A stale or invalid previous result can be discarded. Cancellation must propagate.
+pub fn prepare_preview(
+    previous: Option<(&Snapshot, &ParsedDocument, &crate::Projection)>,
+    snapshot: &Snapshot,
+    dialect: &papyrus_config::DialectOptions,
+    cancel: &AtomicBool,
+) -> io::Result<(ParsedDocument, crate::projection::Projection, String)> {
+    let source = crate::read_source(snapshot, cancel)?;
+    let full = || crate::parse_dialect_text(snapshot, &source, dialect, cancel);
+    let previous = previous.filter(|(before, old, proj)| {
+        !before.is_large()
+            && before.len() < LARGE_THRESHOLD
+            && old.matches(before)
+            && old.options_fingerprint == dialect.options_fingerprint()
+            && proj.options_fingerprint == old.options_fingerprint
+            && proj.version == old.version
+            && proj.content_id == old.content_id
+            && proj.source_len == old.source_len
+            && proj.blocks.len() == old.blocks.len()
+    });
+    if let Some((before, old, projection)) = previous {
+        let text = crate::read_source(before, cancel)?;
+        match reparse_text(
+            old,
+            &text,
+            snapshot,
+            &source,
+            cancel,
+            ParseMode::Dialect(dialect),
+        ) {
+            Ok(result) => {
+                let parsed = result.document;
+                let projection = crate::projection::project_reusing(
+                    &parsed,
+                    &source,
+                    dialect,
+                    cancel,
+                    Some((old, projection, &text)),
+                )?;
+                return Ok((parsed, projection, source));
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
+            Err(_) => {}
+        }
+    }
+    let parsed = full()?;
+    let projection = crate::projection::project_with_dialect(&parsed, &source, dialect, cancel)?;
+    Ok((parsed, projection, source))
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -171,10 +238,11 @@ fn check_cancel(cancel: &AtomicBool) -> io::Result<()> {
 
 fn full_fallback(
     new_snapshot: &Snapshot,
+    new_text: &str,
     cancel: &AtomicBool,
     mode: ParseMode<'_>,
 ) -> io::Result<ReparseOutcome> {
-    let document = mode.parse_snapshot(new_snapshot, cancel)?;
+    let document = mode.parse_text(new_snapshot, new_text, cancel)?;
     Ok(ReparseOutcome {
         document,
         strategy: ReparseStrategy::Full,
@@ -185,10 +253,10 @@ fn reparse_document(
     old: &ParsedDocument,
     old_snapshot: &Snapshot,
     new_snapshot: &Snapshot,
+    new_text: &str,
     cancel: &AtomicBool,
     mode: ParseMode<'_>,
 ) -> io::Result<ReparseOutcome> {
-    let enable_math = mode.enable_math();
     check_cancel(cancel)?;
     if old_snapshot.is_large()
         || old_snapshot.len() >= LARGE_THRESHOLD
@@ -206,8 +274,18 @@ fn reparse_document(
     }
 
     let old_text = old_snapshot.read(0..old_snapshot.len())?;
-    check_cancel(cancel)?;
-    let new_text = new_snapshot.read(0..new_snapshot.len())?;
+    reparse_text(old, &old_text, new_snapshot, new_text, cancel, mode)
+}
+
+fn reparse_text(
+    old: &ParsedDocument,
+    old_text: &str,
+    new_snapshot: &Snapshot,
+    new_text: &str,
+    cancel: &AtomicBool,
+    mode: ParseMode<'_>,
+) -> io::Result<ReparseOutcome> {
+    let enable_math = mode.enable_math();
     check_cancel(cancel)?;
     if old_text.len() as u64 != old.source_len || new_text.len() as u64 != new_snapshot.len() {
         return Err(malformed(
@@ -215,9 +293,8 @@ fn reparse_document(
         ));
     }
 
-    let flags = validate_old(old, &old_text, enable_math, cancel)?;
-    let (changed_start, old_changed_end, new_changed_end) =
-        diff_span(&old_text, &new_text, cancel)?;
+    let flags = validate_old(old, old_text, enable_math, cancel)?;
+    let (changed_start, old_changed_end, new_changed_end) = diff_span(old_text, new_text, cancel)?;
     if changed_start == old_changed_end && changed_start == new_changed_end {
         let mut document = old.clone();
         document.version = new_snapshot.version();
@@ -229,21 +306,21 @@ fn reparse_document(
     }
     // Global definitions can change events anywhere in the document.
     if flags.has_references || flags.has_footnotes {
-        return full_fallback(new_snapshot, cancel, mode);
+        return full_fallback(new_snapshot, new_text, cancel, mode);
     }
 
     let delta = new_text.len() as i64 - old_text.len() as i64;
     let Some(plan) = select_window(
         old,
-        &old_text,
-        &new_text,
+        old_text,
+        new_text,
         changed_start,
         old_changed_end,
         delta,
         cancel,
     )?
     else {
-        return full_fallback(new_snapshot, cancel, mode);
+        return full_fallback(new_snapshot, new_text, cancel, mode);
     };
     let new_window_end = (plan.we as i64 + delta) as u64;
     let window_text = &new_text[plan.ws as usize..new_window_end as usize];
@@ -257,14 +334,14 @@ fn reparse_document(
             || old_window_text.contains("\\]")
             || window_text.contains("\\]");
         if touches_display_math {
-            return full_fallback(new_snapshot, cancel, mode);
+            return full_fallback(new_snapshot, new_text, cancel, mode);
         }
     }
 
     // Re-parse the window with the exact full-document parser so event
     // semantics cannot drift between the two paths.
     let window_document = Document::new(window_text);
-    let window_parsed = mode.parse_snapshot(&window_document.snapshot(), cancel)?;
+    let window_parsed = mode.parse_text(&window_document.snapshot(), window_text, cancel)?;
     check_cancel(cancel)?;
 
     // The isolated parse must have the same single block kind and cover
@@ -274,7 +351,7 @@ fn reparse_document(
         || window_parsed.blocks[0].kind != old.blocks[plan.first].kind
         || window_parsed.blocks[0].source != (0..window_text.len() as u64)
     {
-        return full_fallback(new_snapshot, cancel, mode);
+        return full_fallback(new_snapshot, new_text, cancel, mode);
     }
 
     let document = splice(old, &window_parsed, &plan, delta, new_snapshot, cancel)?;
@@ -450,19 +527,38 @@ fn diff_span(old: &str, new: &str, cancel: &AtomicBool) -> io::Result<(u64, u64,
     let a = old.as_bytes();
     let b = new.as_bytes();
     let limit = a.len().min(b.len());
-    let mut prefix = 0usize;
-    while prefix < limit && a[prefix] == b[prefix] {
-        prefix += 1;
-        if prefix.is_multiple_of(65_536) {
-            check_cancel(cancel)?;
+    // Slice equality uses the platform's optimized byte comparison. Only
+    // inspect individual bytes inside the first differing chunk on each side.
+    const CHUNK: usize = 65536;
+    let mut prefix = 0;
+    while prefix < limit {
+        check_cancel(cancel)?;
+        let end = (prefix + CHUNK).min(limit);
+        let (left, right) = (&a[prefix..end], &b[prefix..end]);
+        if left != right {
+            prefix += left.iter().zip(right).take_while(|(x, y)| x == y).count();
+            break;
         }
+        prefix = end;
     }
-    let mut suffix = 0usize;
-    while suffix < limit - prefix && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix] {
-        suffix += 1;
-        if suffix.is_multiple_of(65_536) {
-            check_cancel(cancel)?;
+    let mut suffix = 0;
+    while suffix < limit - prefix {
+        check_cancel(cancel)?;
+        let end = (suffix + CHUNK).min(limit - prefix);
+        let (left, right) = (
+            &a[a.len() - end..a.len() - suffix],
+            &b[b.len() - end..b.len() - suffix],
+        );
+        if left != right {
+            suffix += left
+                .iter()
+                .zip(right)
+                .rev()
+                .take_while(|(x, y)| x == y)
+                .count();
+            break;
         }
+        suffix = end;
     }
     check_cancel(cancel)?;
     Ok((

@@ -1,4 +1,4 @@
-//! Workspace services for M4 (architecture §5.4): document search, outline and
+//! Workspace services: document search, outline and
 //! single-level directory listing.
 //!
 //! All entry points are pure with respect to the document model: they read a
@@ -250,6 +250,15 @@ fn search_literal_chunked(
 pub fn outline(snapshot: &Snapshot, cancel: &AtomicBool) -> io::Result<Vec<Heading>> {
     check_cancel(cancel)?;
     let parsed = parse(snapshot, cancel)?;
+    outline_from_parse(&parsed, cancel)
+}
+
+/// Extract headings from a complete parse with compatible dialect semantics.
+pub fn outline_from_parse(
+    parsed: &papyrus_markdown::ParsedDocument,
+    cancel: &AtomicBool,
+) -> io::Result<Vec<Heading>> {
+    check_cancel(cancel)?;
     let mut headings = Vec::new();
     let mut current: Option<Heading> = None;
     let mut depth = 0usize;

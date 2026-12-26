@@ -1,6 +1,27 @@
 //! Opt-in native integration check. Only writes inside a fresh temporary directory.
 use super::*;
+use gpui::EntityInputHandler;
 use std::{fs, time::Duration};
+
+/// Request actual window redraws. This records callback intervals, including
+/// compositor pacing and scheduler delays, not GPU execution time.
+fn sample_frames(w: &mut Window, mut samples: Vec<u128>) {
+    let start = std::time::Instant::now();
+    w.on_next_frame(move |w, _| {
+        samples.push(start.elapsed().as_micros());
+        if samples.len() < 64 {
+            sample_frames(w, samples);
+        } else {
+            let samples = &mut samples[4..];
+            samples.sort_unstable();
+            eprintln!(
+                "window_redraw samples=60 p50={} p95={} p99={} us",
+                samples[29], samples[56], samples[59]
+            );
+        }
+    });
+    w.refresh();
+}
 
 pub(super) fn run() {
     let root = std::env::temp_dir().join(format!(
@@ -24,11 +45,16 @@ pub(super) fn run() {
     gpui_platform::application().run(move |cx| {
         papyrus_editor::bind_keys(cx);
         cx.open_window(WindowOptions::default(), move |w, cx| {
-            let app = cx.new(|cx| Papyrus::new(w, cx, Some(path.clone())));
+            let app = cx.new(|cx| Papyrus::new(w, cx, Some(path.clone()), false));
             app.update(cx, |_, cx| {
                 cx.spawn_in(w, async move |view, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1200))
+                        .await;
+                    cx.update(|w, _| sample_frames(w, Vec::with_capacity(64)))
+                        .unwrap();
                     let mut first = 0.;
-                    for (step, ms) in [1200, 900, 600, 600, 600, 600, 2200, 1200, 1200, 1800]
+                    for (step, ms) in [2500, 900, 600, 600, 600, 600, 2200, 1200, 1200, 1800]
                         .into_iter()
                         .enumerate()
                     {
@@ -45,8 +71,30 @@ pub(super) fn run() {
                                         assert!(editor.read(cx).is_preview());
                                         editor.update(cx, |e, c| e.toggle_preview(w, c));
                                         assert!(!editor.read(cx).is_preview());
+                                        editor.update(cx, |e, c| {
+                                            e.replace_and_mark_text_in_range(
+                                                None,
+                                                "zhongwen",
+                                                Some(8..8),
+                                                w,
+                                                c,
+                                            );
+                                            assert!(e.marked_text_range(w, c).is_some());
+                                        });
+                                        app.toggle_menu(MenuGroup::Edit, cx);
+                                        assert_eq!(app.open_menu, Some(MenuGroup::Edit));
                                     }
                                     1 => {
+                                        assert!(editor.read(cx).focus_handle(cx).is_focused(w));
+                                        app.close_menus(cx);
+                                        assert!(app.open_menu.is_none());
+                                        editor.update(cx, |e, c| {
+                                            assert!(e.focus_handle(c).is_focused(w));
+                                            assert!(e.marked_text_range(w, c).is_some());
+                                            e.unmark_text(w, c);
+                                            assert!(!e.document.is_dirty());
+                                            assert_eq!(e.document.prefix(8192).unwrap(), source);
+                                        });
                                         w.dispatch_action(Box::new(papyrus_editor::PageDown), cx);
                                     }
                                     2 | 3 => {

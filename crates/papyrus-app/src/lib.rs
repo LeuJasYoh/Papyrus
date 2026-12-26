@@ -33,7 +33,7 @@ pub fn key_context_str(ctx: KeyContext) -> Option<&'static str> {
 }
 
 /// Button indices for the 3-button unsaved-changes close confirmation dialog.
-/// Shared by `main.rs` and B-layer `simulate_prompt_answer` tests.
+/// Shared by `main.rs` and `simulate_prompt_answer` tests.
 pub mod unsaved_prompt {
     pub const SAVE: usize = 0;
     pub const DISCARD: usize = 1;
@@ -118,104 +118,99 @@ pub fn default_shortcut_for(id: CommandId) -> Option<&'static str> {
 }
 
 #[cfg(test)]
-mod poc_tests {
+mod tests {
     use super::*;
     use gpui::{
         Context, FocusHandle, Focusable, Keystroke, Modifiers, TestAppContext, Window, actions,
         div, prelude::*,
     };
-    use papyrus_commands::{OverlayAnchor, OverlayEntry, OverlayGroup, OverlayId, OverlayManager};
     use std::cell::Cell;
     use std::rc::Rc as StdRc;
 
     actions!(
-        papyrus_poc,
+        papyrus_test,
         [
-            PocZoomIn,
-            PocZoomOut,
-            PocActualSize,
-            PocOrderedList,
-            PocUnorderedList,
-            PocInlineCode,
-            PocStrike,
-            PocOutline,
-            PocArticles,
-            PocFileTree,
+            TestZoomIn,
+            TestZoomOut,
+            TestActualSize,
+            TestOrderedList,
+            TestUnorderedList,
+            TestInlineCode,
+            TestStrike,
+            TestOutline,
+            TestArticles,
+            TestFileTree,
         ]
     );
 
-    struct PocView {
+    struct ShortcutView {
         focus: FocusHandle,
         last_action: StdRc<Cell<&'static str>>,
-        ime_preedit: String,
-        overlays: OverlayManager,
     }
 
-    impl Focusable for PocView {
+    impl Focusable for ShortcutView {
         fn focus_handle(&self, _: &App) -> FocusHandle {
             self.focus.clone()
         }
     }
 
-    impl Render for PocView {
+    impl Render for ShortcutView {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             let last = self.last_action.clone();
             let mut root = div()
                 .key_context("PapyrusEditor")
                 .track_focus(&self.focus)
-                .on_action(move |_: &PocZoomIn, _, _| last.set("zoom_in"));
+                .on_action(move |_: &TestZoomIn, _, _| last.set("zoom_in"));
             let last = self.last_action.clone();
-            root = root.on_action(move |_: &PocZoomOut, _, _| last.set("zoom_out"));
+            root = root.on_action(move |_: &TestZoomOut, _, _| last.set("zoom_out"));
             let last = self.last_action.clone();
-            root = root.on_action(move |_: &PocActualSize, _, _| last.set("actual_size"));
+            root = root.on_action(move |_: &TestActualSize, _, _| last.set("actual_size"));
             let last = self.last_action.clone();
-            root = root.on_action(move |_: &PocOrderedList, _, _| last.set("ordered_list"));
+            root = root.on_action(move |_: &TestOrderedList, _, _| last.set("ordered_list"));
             let last = self.last_action.clone();
-            root = root.on_action(move |_: &PocUnorderedList, _, _| last.set("unordered_list"));
+            root = root.on_action(move |_: &TestUnorderedList, _, _| last.set("unordered_list"));
             let last = self.last_action.clone();
-            root = root.on_action(move |_: &PocInlineCode, _, _| last.set("inline_code"));
+            root = root.on_action(move |_: &TestInlineCode, _, _| last.set("inline_code"));
             let last = self.last_action.clone();
-            root = root.on_action(move |_: &PocStrike, _, _| last.set("strike"));
+            root = root.on_action(move |_: &TestStrike, _, _| last.set("strike"));
             let last = self.last_action.clone();
-            root = root.on_action(move |_: &PocOutline, _, _| last.set("outline"));
+            root = root.on_action(move |_: &TestOutline, _, _| last.set("outline"));
             let last = self.last_action.clone();
-            root = root.on_action(move |_: &PocArticles, _, _| last.set("articles"));
+            root = root.on_action(move |_: &TestArticles, _, _| last.set("articles"));
             let last = self.last_action.clone();
-            root = root.on_action(move |_: &PocFileTree, _, _| last.set("file_tree"));
+            root = root.on_action(move |_: &TestFileTree, _, _| last.set("file_tree"));
             root
         }
     }
 
-    /// PoC 1: Verify `KeyBinding::load(..., use_key_equivalents=true)` binds all
-    /// Shift+punctuation/digit shortcuts cleanly and verify Windows-normalized
-    /// keystrokes (`shift=false` with shifted symbol) match when bound.
+    // Windows can report the shifted symbol with the Shift flag cleared.
     #[gpui::test]
-    fn poc1_shift_punctuation_and_digit_bindings_load_and_dispatch(cx: &mut TestAppContext) {
+    fn shift_punctuation_and_digit_bindings_load_and_dispatch(cx: &mut TestAppContext) {
         let last_action = StdRc::new(Cell::new(""));
         let last_clone = last_action.clone();
 
         cx.update(|cx| {
             let specs: Vec<KeyBinding> = [
-                ("ctrl-shift-=", PocZoomIn.boxed_clone()),
-                ("ctrl-+", PocZoomIn.boxed_clone()),
-                ("ctrl-shift--", PocZoomOut.boxed_clone()),
-                ("ctrl-_", PocZoomOut.boxed_clone()),
-                ("ctrl-shift-0", PocActualSize.boxed_clone()),
-                ("ctrl-)", PocActualSize.boxed_clone()),
-                ("ctrl-shift-1", PocOutline.boxed_clone()),
-                ("ctrl-!", PocOutline.boxed_clone()),
-                ("ctrl-shift-2", PocArticles.boxed_clone()),
-                ("ctrl-@", PocArticles.boxed_clone()),
-                ("ctrl-shift-3", PocFileTree.boxed_clone()),
-                ("ctrl-#", PocFileTree.boxed_clone()),
-                ("ctrl-shift-[", PocOrderedList.boxed_clone()),
-                ("ctrl-{", PocOrderedList.boxed_clone()),
-                ("ctrl-shift-]", PocUnorderedList.boxed_clone()),
-                ("ctrl-}", PocUnorderedList.boxed_clone()),
-                ("ctrl-shift-`", PocInlineCode.boxed_clone()),
-                ("ctrl-~", PocInlineCode.boxed_clone()),
-                ("alt-shift-5", PocStrike.boxed_clone()),
-                ("alt-%", PocStrike.boxed_clone()),
+                ("ctrl-shift-=", TestZoomIn.boxed_clone()),
+                ("ctrl-+", TestZoomIn.boxed_clone()),
+                ("ctrl-shift--", TestZoomOut.boxed_clone()),
+                ("ctrl-_", TestZoomOut.boxed_clone()),
+                ("ctrl-shift-0", TestActualSize.boxed_clone()),
+                ("ctrl-)", TestActualSize.boxed_clone()),
+                ("ctrl-shift-1", TestOutline.boxed_clone()),
+                ("ctrl-!", TestOutline.boxed_clone()),
+                ("ctrl-shift-2", TestArticles.boxed_clone()),
+                ("ctrl-@", TestArticles.boxed_clone()),
+                ("ctrl-shift-3", TestFileTree.boxed_clone()),
+                ("ctrl-#", TestFileTree.boxed_clone()),
+                ("ctrl-shift-[", TestOrderedList.boxed_clone()),
+                ("ctrl-{", TestOrderedList.boxed_clone()),
+                ("ctrl-shift-]", TestUnorderedList.boxed_clone()),
+                ("ctrl-}", TestUnorderedList.boxed_clone()),
+                ("ctrl-shift-`", TestInlineCode.boxed_clone()),
+                ("ctrl-~", TestInlineCode.boxed_clone()),
+                ("alt-shift-5", TestStrike.boxed_clone()),
+                ("alt-%", TestStrike.boxed_clone()),
             ]
             .into_iter()
             .map(|(k, a)| {
@@ -229,17 +224,13 @@ mod poc_tests {
         let (view, cx) = cx.add_window_view(|window, cx| {
             let focus = cx.focus_handle();
             focus.focus(window, cx);
-            PocView {
+            ShortcutView {
                 focus,
                 last_action: last_clone,
-                ime_preedit: String::new(),
-                overlays: OverlayManager::new(),
             }
         });
         let _ = view;
 
-        // Simulate Windows-normalized keystrokes (shift=false, shifted char key)
-        // matching `gpui-pre-windows/src/keyboard.rs:154-156`.
         let win_normalized_cases = [
             (
                 "+",
@@ -341,65 +332,44 @@ mod poc_tests {
         }
     }
 
-    /// PoC 2: In-window self-drawn menu overlay (Route B) preserves editor focus
-    /// and IME preedit text when opening menu and dismissing with Esc.
     #[gpui::test]
-    fn poc2_in_window_menu_preserves_focus_and_ime_preedit(cx: &mut TestAppContext) {
-        let last_action = StdRc::new(Cell::new(""));
-        let (view, cx) = cx.add_window_view(|window, cx| {
-            let focus = cx.focus_handle();
-            focus.focus(window, cx);
-            PocView {
-                focus,
-                last_action,
-                ime_preedit: "zhongwen".to_string(),
-                overlays: OverlayManager::new(),
-            }
-        });
+    fn ime_preedit_stays_out_of_document_until_commit(cx: &mut TestAppContext) {
+        use gpui::EntityInputHandler;
+        use papyrus_core::Document;
+        use papyrus_editor::Editor;
 
-        view.update(cx, |v, cx| {
-            v.overlays.open(OverlayEntry {
-                id: OverlayId::TopMenu,
-                group: OverlayGroup::Menu,
-                anchor: OverlayAnchor::Viewport,
-                dismiss_on_outside_click: true,
-                blocks_background_editing: false,
-            });
-            cx.notify();
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            let editor = Editor::new(Document::new(""), cx);
+            editor.focus_handle(cx).focus(window, cx);
+            editor
+        });
+        cx.update(|window, cx| {
+            editor.update(cx, |e, cx| {
+                e.replace_and_mark_text_in_range(None, "zhongwen", Some(8..8), window, cx);
+                assert_eq!(e.marked_text_range(window, cx), Some(0..8));
+            })
         });
 
         cx.update(|window, cx| {
-            let v = view.read(cx);
-            assert!(v.focus.is_focused(window));
-            assert_eq!(v.ime_preedit, "zhongwen");
-            assert!(v.overlays.is_open(OverlayId::TopMenu));
-        });
-
-        view.update(cx, |v, cx| {
-            assert_eq!(v.overlays.on_escape(), Some(OverlayId::TopMenu));
-            cx.notify();
-        });
-
-        cx.update(|window, cx| {
-            let v = view.read(cx);
-            assert!(v.focus.is_focused(window));
-            assert_eq!(v.ime_preedit, "zhongwen");
-            assert!(!v.overlays.is_open(OverlayId::TopMenu));
+            editor.update(cx, |e, cx| {
+                assert!(e.focus_handle(cx).is_focused(window));
+                assert_eq!(e.marked_text_range(window, cx), Some(0..8));
+                assert!(!e.document.is_dirty());
+                e.replace_text_in_range(None, "中文", window, cx);
+                assert_eq!(e.marked_text_range(window, cx), None);
+                assert_eq!(e.document.read(0..e.document.len()).unwrap(), "中文");
+            })
         });
     }
 
-    /// Increment A B-layer test: 3-button unsaved close prompt (`保存 / 丢弃 / 取消`)
-    /// verified via `simulate_prompt_answer` using shared button constants.
     #[gpui::test]
-    async fn inc_a_unsaved_close_three_button_prompt(cx: &mut TestAppContext) {
+    async fn unsaved_close_three_button_prompt(cx: &mut TestAppContext) {
         let (_, cx) = cx.add_window_view(|window, cx| {
             let focus = cx.focus_handle();
             focus.focus(window, cx);
-            PocView {
+            ShortcutView {
                 focus,
                 last_action: StdRc::new(Cell::new("")),
-                ime_preedit: String::new(),
-                overlays: OverlayManager::new(),
             }
         });
 
@@ -425,7 +395,7 @@ mod poc_tests {
     }
 
     #[test]
-    fn inc_a_cjk_word_count_and_reading_time() {
+    fn cjk_word_count_and_reading_time() {
         let stats = count_words_cjk("你好世界 hello world\n第二行");
         assert_eq!(stats.words, 9); // 4 + 2 + 3
         assert_eq!(stats.lines, 2);

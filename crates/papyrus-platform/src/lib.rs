@@ -1,5 +1,6 @@
 pub mod clipboard;
 pub mod diagnostics;
+pub mod directory_watch;
 pub mod http;
 pub mod spellcheck;
 pub mod trash;

@@ -20,7 +20,9 @@
 
 - `cargo test -p papyrus-editor --locked stable_layout` 覆盖中文拼写、取消、上屏、单元格、后续图片命中位置及后台解析等待。
 - `cargo test -p papyrus-markdown --locked math_input` 检查原文跨度和代码隔离。
-- `cargo test -p papyrus-media --locked rich::tests` 检查扩展绘制能力。`native_math_and_mermaid_export` 检查 HTML、方言选项和 PDF。
+- `cargo test -p papyrus-media --locked rich::tests` 检查公式和图表绘制。`export::tests` 覆盖 HTML 与方言选项，`pdf::tests` 覆盖 PDF 分页、标题和媒体导出。
+- `cargo test -p papyrus-media --locked --test workspace_sample` 从工作区样本中提取 Mermaid 围栏，验证八类图表的布局。
+- `cargo test -p papyrus-app --locked --lib ime_preedit` 检查预编辑与上屏。原生窗口测试还检查菜单打开和关闭期间的焦点、预编辑取消后的原文与修改状态。
 - 真机复测时在图片下方输入拼音，取消后再次输入并选字。固定缩放且未换行时，已加载图片、分隔线和正文应保持原位。再测文首插入、撤销重做、窗口失焦和跨行替换。
 
 [架构](architecture.md) · [路线图](roadmap.md)

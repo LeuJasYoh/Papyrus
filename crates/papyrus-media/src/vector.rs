@@ -5,7 +5,7 @@
 //!
 //! Independent MIT implementation for Papyrus. Parsing and rendering use the
 //! upstream `resvg`/`usvg`/`tiny-skia` stack; this module adds the safety
-//! envelope required by the architecture (M4): input length, node count and
+//! envelope required by the architecture: input length, node count and
 //! depth limits, bounded `<use>` expansion, filter workload caps, and a strict
 //! ban on external resources, nested images and dangerous entities.
 //!

@@ -43,6 +43,17 @@ pwsh -NoProfile -File scripts/check_docs.ps1
 cargo run --locked -p papyrus-app
 ```
 
+## 测试样本
+
+在临时目录生成可直接打开的 Markdown 文件，命令会输出文件路径。前者包含多个文档、本地 SVG 和图表，后者用于检查长表格、代码块和大量段落的滚动表现。
+
+```powershell
+cargo run --locked -p papyrus-media --example workspace
+cargo run --locked -p papyrus-media --example scroll_stress
+```
+
+日常回归使用 `cargo test --workspace --locked`。大文件、性能和原生窗口测试按需运行，详见[性能测量](docs/performance.md)。
+
 ## 文档导航
 
 - [架构设计](docs/architecture.md)

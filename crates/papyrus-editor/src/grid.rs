@@ -4,12 +4,18 @@ use pulldown_cmark::TagEnd;
 
 #[derive(Default)]
 pub(super) struct Grids(pub Vec<Grid>);
+pub(super) struct ColumnMetrics {
+    pub key: (f32, f32, f32, Font),
+    pub natural: Vec<f32>,
+    pub minimum: Vec<f32>,
+}
 pub(super) struct Grid {
+    pub block_index: usize,
     pub table: Table,
     pub cells: Projection,
     // Starts include the delimiter line in the header height.
     pub starts: Vec<u64>,
-    pub metrics: Option<(Vec<f32>, Vec<f32>)>,
+    pub metrics: Option<ColumnMetrics>,
     pub has_inline_math: bool,
 }
 impl Grids {
@@ -33,7 +39,7 @@ impl Grids {
         dialect: &papyrus_config::DialectOptions,
     ) -> Self {
         let mut grids = vec![];
-        for block in &parsed.blocks {
+        for (block_index, block) in parsed.blocks.iter().enumerate() {
             if block.kind != BlockKind::Container(TagEnd::Table) {
                 continue;
             }
@@ -68,6 +74,7 @@ impl Grids {
                     && table.rows[0].len() <= 256
                 {
                     let mut cells = Projection {
+                        options_fingerprint: dialect.options_fingerprint(),
                         version: parsed.version,
                         content_id: parsed.content_id,
                         source_len: parsed.source_len,
@@ -114,28 +121,9 @@ impl Grids {
                                         )
                                     {
                                         if base_offset > 0 {
-                                            projected.source.start += base_offset;
-                                            projected.source.end += base_offset;
-                                            for seg in &mut projected.segments {
-                                                seg.source.start += base_offset;
-                                                seg.source.end += base_offset;
-                                            }
-                                            for link in &mut projected.links {
-                                                link.source.start += base_offset;
-                                                link.source.end += base_offset;
-                                                link.text_source.start += base_offset;
-                                                link.text_source.end += base_offset;
-                                            }
-                                            for inline in &mut projected.inlines {
-                                                inline.source.start += base_offset;
-                                                inline.source.end += base_offset;
-                                                inline.open_delimiter.start += base_offset;
-                                                inline.open_delimiter.end += base_offset;
-                                                inline.close_delimiter.start += base_offset;
-                                                inline.close_delimiter.end += base_offset;
-                                            }
+                                            projected.shift_source(base_offset as i64);
                                         }
-                                        cells.blocks.push(projected);
+                                        cells.blocks.push(Arc::new(projected));
                                     }
                                 }
                             }
@@ -143,6 +131,7 @@ impl Grids {
                         }
                     }
                     grids.push(Grid {
+                        block_index,
                         table,
                         starts,
                         metrics: None,
@@ -499,7 +488,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "release performance measurement"]
     fn bench_1gib_and_30gib_markdown_open_edit_and_windowed_preview() {
         use std::time::Instant;
 

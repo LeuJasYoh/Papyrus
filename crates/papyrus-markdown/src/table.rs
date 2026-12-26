@@ -1,11 +1,11 @@
-//! Pure source-ranged table model for M3.
+//! Pure source-ranged table model.
 //!
 //! This module is an independent MIT implementation. It turns the raw text of
 //! one pulldown-cmark `Table` block into a rectangle of global byte ranges that
 //! can be edited without re-parsing the whole document. It performs no layout,
 //! no rendering and no navigation; the editor drives the cursor and selection.
 //!
-//! Conventions (see architecture §三/§五):
+//! Source range conventions:
 //! * Positions are UTF-8 byte offsets (`u64`); ranges are left-closed, right-open.
 //! * [`Table::rows`] holds the *content* range of every cell: no padding
 //!   whitespace and no `|` delimiters. The header is row `0`; the delimiter line

@@ -1,7 +1,7 @@
 //! Generate a disposable editor stress document without external assets.
 use std::io::{self, Write};
 fn main() -> io::Result<()> {
-    let root = std::env::temp_dir().join(format!("papyrus-m3-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("papyrus-scroll-{}", std::process::id()));
     std::fs::create_dir(&root)?;
     let image = image::RgbImage::from_fn(720, 216, |x, y| {
         let colors = [

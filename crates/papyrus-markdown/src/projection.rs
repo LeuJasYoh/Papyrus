@@ -22,6 +22,7 @@ use papyrus_core::Affinity;
 use pulldown_cmark::{Event, HeadingLevel, LinkType, Tag, TagEnd};
 use std::io;
 use std::ops::Range;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// How a source span relates to its display span inside a block.
@@ -372,24 +373,28 @@ impl ProjectedBlock {
 /// A full document projection bound to one parsed snapshot.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Projection {
+    pub options_fingerprint: u64,
     pub version: u64,
     pub content_id: u64,
     pub source_len: u64,
-    pub blocks: Vec<ProjectedBlock>,
+    pub blocks: Vec<Arc<ProjectedBlock>>,
 }
 
 impl Projection {
     /// Index of the block covering a global source position, if any.
     pub fn block_index_at_source(&self, pos: u64) -> Option<usize> {
+        // Endpoints belong to both adjacent blocks. Keep the left-hand match.
+        let i = self.blocks.partition_point(|b| b.source.end < pos);
         self.blocks
-            .iter()
-            .position(|block| block.contains_source(pos))
+            .get(i)
+            .filter(|b| b.contains_source(pos))
+            .map(|_| i)
     }
 
     /// The block covering a global source position, if any.
     pub fn block_at_source(&self, pos: u64) -> Option<&ProjectedBlock> {
         self.block_index_at_source(pos)
-            .map(|index| &self.blocks[index])
+            .map(|index| self.blocks[index].as_ref())
     }
 }
 
@@ -433,6 +438,91 @@ pub fn project_with_dialect(
     dialect: &papyrus_config::DialectOptions,
     cancel: &AtomicBool,
 ) -> io::Result<Projection> {
+    project_reusing(parsed, source, dialect, cancel, None)
+}
+
+/// Match by source and relative events even after a full parse. In particular,
+/// reference destinations can change while a paragraph stays byte-identical.
+fn reusable_block(
+    previous: (&ParsedDocument, &Projection, &str),
+    index: usize,
+    count: usize,
+    block: &Block,
+    events: &[SourceEvent],
+    source: &str,
+) -> Option<Arc<ProjectedBlock>> {
+    let (old, projection, text) = previous;
+    let from_end = old.blocks.len().checked_sub(count - index);
+    let candidate = if old
+        .blocks
+        .get(index)
+        .is_some_and(|b| b.source.start == block.source.start)
+    {
+        index
+    } else {
+        from_end?
+    };
+    let before = old.blocks.get(candidate)?;
+    let cached = projection.blocks.get(candidate)?;
+    if before.kind != block.kind
+        || cached.kind != block.kind
+        || cached.source != before.source
+        || before.source.end - before.source.start != block.source.end - block.source.start
+        || raw(text, &before.source) != raw(source, &block.source)
+    {
+        return None;
+    }
+    let prior = old.events.get(before.events.clone())?;
+    let delta = block.source.start as i64 - before.source.start as i64;
+    if prior.len() != events.len()
+        || !prior.iter().zip(events).all(|(a, b)| {
+            a.source.start.checked_add_signed(delta) == Some(b.source.start)
+                && a.source.end.checked_add_signed(delta) == Some(b.source.end)
+                && a.event == b.event
+        })
+    {
+        return None;
+    }
+    let mut result = cached.clone();
+    if delta != 0 {
+        Arc::make_mut(&mut result).shift_source(delta);
+    }
+    Some(result)
+}
+
+impl ProjectedBlock {
+    /// Shift global UTF-8 offsets. Display offsets stay local to this block.
+    pub fn shift_source(&mut self, delta: i64) {
+        let shift = |r: &mut Range<u64>| {
+            r.start = r
+                .start
+                .checked_add_signed(delta)
+                .expect("valid source start");
+            r.end = r.end.checked_add_signed(delta).expect("valid source end");
+        };
+        shift(&mut self.source);
+        for segment in &mut self.segments {
+            shift(&mut segment.source);
+        }
+        for link in &mut self.links {
+            shift(&mut link.source);
+            shift(&mut link.text_source);
+        }
+        for span in &mut self.inlines {
+            shift(&mut span.source);
+            shift(&mut span.open_delimiter);
+            shift(&mut span.close_delimiter);
+        }
+    }
+}
+
+pub(crate) fn project_reusing(
+    parsed: &ParsedDocument,
+    source: &str,
+    dialect: &papyrus_config::DialectOptions,
+    cancel: &AtomicBool,
+    previous: Option<(&ParsedDocument, &Projection, &str)>,
+) -> io::Result<Projection> {
     if source.len() as u64 != parsed.source_len {
         return Err(invalid(
             "projection source length does not match the parsed document",
@@ -474,12 +564,26 @@ pub fn project_with_dialect(
         }
         source_cursor = block.source.end;
         event_cursor = block.events.end;
-        blocks.push(project_block(block, events, source, dialect)?);
+        if let Some(cached) = previous.and_then(|prior| {
+            reusable_block(
+                prior,
+                blocks.len(),
+                parsed.blocks.len(),
+                block,
+                events,
+                source,
+            )
+        }) {
+            blocks.push(cached);
+        } else {
+            blocks.push(Arc::new(project_block(block, events, source, dialect)?));
+        }
     }
     if source_cursor != parsed.source_len || event_cursor != parsed.events.len() {
         return Err(malformed("projection blocks do not cover document"));
     }
     Ok(Projection {
+        options_fingerprint: dialect.options_fingerprint(),
         version: parsed.version,
         content_id: parsed.content_id,
         source_len: parsed.source_len,
@@ -681,8 +785,10 @@ impl<'a> BlockBuilder<'a> {
             source,
             dialect,
             src: block.source.start,
-            display: String::new(),
-            segments: Vec::new(),
+            display: String::with_capacity(
+                (block.source.end - block.source.start).min(1024) as usize
+            ),
+            segments: Vec::with_capacity(block.events.len().min(32)),
             styles: Vec::new(),
             links: Vec::new(),
             inlines: Vec::new(),
@@ -1144,15 +1250,19 @@ impl<'a> BlockBuilder<'a> {
     }
 
     fn walk(&mut self, events: &[SourceEvent]) -> io::Result<()> {
-        // Pre-match paired inline HTML tags (`<u>...</u>` and `<mark>...</mark>`)
-        // so unmatched tags safely remain literal source text.
-        // Pre-pass: match balanced inline HTML tags (including `<span style="...">`,
-        // `<font color="...">`, `<b>`, `<i>`, `<u>`, `<mark>`, `<sup>`, `<sub>`,
-        // `<del>`, `<code>`, `<kbd>`, `<a href="...">`).
-        let mut matched_open: Vec<Option<(Vec<Style>, Option<String>)>> = vec![None; events.len()];
-        let mut matched_close: Vec<bool> = vec![false; events.len()];
+        // Only HTML needs per-event matching state. Unpaired tags stay literal.
+        let html_len = if events
+            .iter()
+            .any(|e| matches!(e.event, Event::InlineHtml(_)))
+        {
+            events.len()
+        } else {
+            0
+        };
+        let mut matched_open: Vec<Option<(Vec<Style>, Option<String>)>> = vec![None; html_len];
+        let mut matched_close: Vec<bool> = vec![false; html_len];
         let mut tag_stacks: Vec<(String, usize)> = Vec::new();
-        for (idx, event) in events.iter().enumerate() {
+        for (idx, event) in events[..html_len].iter().enumerate() {
             if let Event::InlineHtml(tag) = &event.event {
                 if let Some(open) = crate::html_block::parse_open_tag(tag) {
                     if !open.self_closing && crate::html_block::is_supported_inline_tag(&open.name)
