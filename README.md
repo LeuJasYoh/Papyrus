@@ -54,6 +54,16 @@ cargo run --locked -p papyrus-media --example scroll_stress
 
 日常回归使用 `cargo test --workspace --locked`。大文件、性能和原生窗口测试按需运行，详见[性能测量](docs/performance.md)。
 
+## TODO · M7.4 渲染完备性
+
+- [ ] 对照 CommonMark 和 GFM 验证嵌套列表、引用、表格与脚注，修复导出时的内容丢失。
+- [ ] 对照 KaTeX 验证数学命令、AMS 环境、mhchem 化学公式和中文混排。
+- [ ] 支持文档级数学宏、公式自动编号和交叉引用。
+- [ ] 扩大 Mermaid 图表测试，完善复杂布局、主题适配和节点内公式渲染。
+- [ ] 为即时预览、HTML 和 PDF 建立视觉回归测试，覆盖中文输入法与多种 DPI。
+
+详见[发展路线图](docs/roadmap.md)。当前支持范围见[渲染兼容表](docs/compatibility.md)。
+
 ## 文档导航
 
 - [架构设计](docs/architecture.md)
