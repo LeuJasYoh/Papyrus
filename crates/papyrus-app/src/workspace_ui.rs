@@ -26,7 +26,7 @@ struct SearchRequest {
     regex: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SidebarTab {
     Files,
     Outline,
