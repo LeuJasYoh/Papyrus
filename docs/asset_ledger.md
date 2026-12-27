@@ -40,8 +40,8 @@
 
 - `preview/` 子目录：仅用于本地预览，**不入台账**，不纳入构建与发行包白名单；`asset-manifest.json` 的 `non_distributable_dirs` 与 `planned_integration.excluded_from_build_and_release` 均明确排除该目录。
 - 未登记的非 `.rs` 文件不得落入 `crates/**`；如需在界面中引用品牌资产，应引用本台账已登记资产（若复制进 `crates/`，须先确保台账覆盖对应文件），并接受 `scripts/check_assets.ps1` 门禁检查。
-- **build.rs 图标嵌入约定**：按 [roadmap.md](roadmap.md) 的发布前置规划，通过 `crates/papyrus-app/build.rs` 将 `papyrus-glyph.ico` 作为 Windows 图标资源（资源 ID=1）嵌入，不重复编译 `RT_MANIFEST`（`gpui-pre` 的 `windows-manifest` 已提供）。
-- **M6 白名单打包约定**：凭本台账内合规图标与资产身份进入 `release-staging` 白名单打包交付；`preview/` 不进入发行包，未登记资产不得打包。
+- **build.rs 图标嵌入约定**：通过 `crates/papyrus-app/build.rs` 将 `papyrus-glyph.ico` 作为 Windows 图标资源（资源 ID=1）嵌入，不重复编译 `RT_MANIFEST`（`gpui-pre` 的 `windows-manifest` 已提供）。
+- **白名单打包约定**：凭本台账内合规图标与资产身份进入 `release-staging` 白名单打包交付；`preview/` 不进入发行包，未登记资产不得打包。
 - 商标使用权与代码 MIT 许可相互独立：依 MIT 许可可使用代码，但使用 Papyrus 品牌标识时不应暗示获得官方背书（详见 `assets/brand/NOTICE.txt`）。
 
 
@@ -51,4 +51,5 @@ KaTeX 字体随 Cargo 依赖 ratex-katex-fonts 0.1.16 嵌入，由 SIL OFL 1.1 �
 
 ## 测试样本
 
-[workspace.md](../assets/fixtures/workspace.md) 来自 Papyrus 原有的工作区示例，采用 MIT 许可。工作区生成器和 Mermaid 布局回归共用这份 Markdown，应用运行时无需加载它。
+- [workspace.md](../assets/fixtures/workspace.md)：工作区示例与回归测试样本（MIT），应用运行时不加载、不进入发行包。
+- `fixtures/mermaid/`：`papyrus-diagram` 布局与路由回归测试用 `.mmd` 样本（仅用于 `cargo test`，不进入发行包）。

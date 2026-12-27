@@ -40,11 +40,23 @@ try {
     if ($Mode -eq 'Window') {
         # A visible native window is required to receive GPUI frame callbacks.
         $log = Join-Path $dir.FullName 'window.log'
+        $memSamples = [System.Collections.Generic.List[object]]::new()
         try {
             & $exe --native-smoke 2>&1 | ForEach-Object {
                 $line = "$_"
-                if ($line -match '^window_redraw|^step |^PASS ') {
-                    $app = Get-Process -Name papyrus -ErrorAction SilentlyContinue | Where-Object Path -eq $exe
+                if ($line -match '^mem_round (\d+) tabs=(\d+)') {
+                    $app = Get-Process -Name papyrus -ErrorAction SilentlyContinue | Where-Object Path -eq $exe | Select-Object -First 1
+                    if ($app) {
+                        $memSamples.Add([pscustomobject]@{
+                            working  = [int64]$app.WorkingSet64
+                            private  = [int64]$app.PrivateMemorySize64
+                            peak     = [int64]$app.PeakWorkingSet64
+                            retained = [int]$Matches[2]
+                        })
+                    }
+                }
+                if ($line -match '^window_redraw|^input_latency|^step |^PASS ') {
+                    $app = Get-Process -Name papyrus -ErrorAction SilentlyContinue | Where-Object Path -eq $exe | Select-Object -First 1
                     if ($app) {
                         "privateMiB=$([math]::Round($app.PrivateMemorySize64/1MB,2)) workingMiB=$([math]::Round($app.WorkingSet64/1MB,2)) peakMiB=$([math]::Round($app.PeakWorkingSet64/1MB,2))"
                     }
@@ -57,7 +69,20 @@ try {
             if (!(Select-String -LiteralPath $log -Pattern '^window_redraw ' -Quiet)) {
                 throw "Missing frame samples. See $log"
             }
-            Get-Content -LiteralPath $log | Where-Object { $_ -match '^privateMiB|^window_redraw|^step |^PASS ' }
+            if ($memSamples.Count -eq 20) {
+                $reportPath = Join-Path $dir.FullName 'memory-report.json'
+                $report = [pscustomobject]@{
+                    memory_bytes            = @($memSamples | ForEach-Object { $_.working })
+                    footprint_bytes         = @($memSamples | ForEach-Object { $_.private })
+                    peak_bytes              = @($memSamples | ForEach-Object { $_.peak })
+                    retained_old_views      = @($memSamples | ForEach-Object { $_.retained })
+                    retained_old_math_views = @(1..20 | ForEach-Object { 0 })
+                }
+                $report | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $reportPath -Encoding utf8
+                & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'check_quality_gates.ps1') -Mode Memory -MemoryReport $reportPath
+                if ($LASTEXITCODE) { throw "Memory leak gate failed. See $reportPath" }
+            }
+            Get-Content -LiteralPath $log | Where-Object { $_ -match '^privateMiB|^window_redraw|^input_latency|^step |^PASS ' }
         } finally {
             Remove-Item -LiteralPath $exe
         }

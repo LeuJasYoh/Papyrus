@@ -41,11 +41,22 @@ pub(super) fn run() {
     source.push_str(
         r"## 混合排版
 
-3. 先读公式 $\eqref{energy}$
-   - [x] 校对中文与 **粗体**
+$$\newcommand{\R}{\mathbb{R}}\DeclareMathOperator{\argmin}{arg\,min}$$
+
+3. 先读公式 $\eqref{energy}$ 与 $\eqref{align2}$
+   - [x] 校对中文与 **粗体** 及 ==高亮==
 4. 复核数据[^unit]
 
-$$x^2+y^2=z^2\label{triangle}$$
+$$\begin{align}
+x &\in \R^n \label{align1} \\
+x^* &= \argmin_x f(x) \label{align2}
+\end{align}$$
+
+```mermaid
+stateDiagram-v2
+[*] --> Ready: $$t = 0$$
+Ready --> [*]: $$\Delta E > 0$$
+```
 
 <details><summary>实验记录</summary>测量完成</details>
 
@@ -71,9 +82,11 @@ $$x^2+y^2=z^2\label{triangle}$$
                     cx.update(|w, _| sample_frames(w, Vec::with_capacity(64)))
                         .unwrap();
                     let mut first = 0.;
-                    for (step, ms) in [2500, 900, 600, 600, 600, 600, 2200, 1200, 1200, 1800]
-                        .into_iter()
-                        .enumerate()
+                    for (step, ms) in [
+                        2500, 900, 600, 600, 600, 600, 600, 600, 2200, 1200, 1200, 1800,
+                    ]
+                    .into_iter()
+                    .enumerate()
                     {
                         cx.background_executor()
                             .timer(Duration::from_millis(ms))
@@ -112,6 +125,23 @@ $$x^2+y^2=z^2\label{triangle}$$
                                             e.unmark_text(w, c);
                                             assert!(!e.document.is_dirty());
                                             assert_eq!(e.document.prefix(8192).unwrap(), source);
+                                            // Real IME commit path: mark -> commit Chinese -> undo cleanly.
+                                            e.replace_and_mark_text_in_range(
+                                                None,
+                                                "shangping",
+                                                Some(9..9),
+                                                w,
+                                                c,
+                                            );
+                                            assert!(e.marked_text_range(w, c).is_some());
+                                            e.replace_text_in_range(None, "中文上屏", w, c);
+                                            assert!(e.marked_text_range(w, c).is_none());
+                                            assert!(
+                                                e.document.prefix(64).unwrap().contains("中文上屏")
+                                            );
+                                            e.undo(w, c);
+                                            assert!(!e.document.is_dirty());
+                                            assert_eq!(e.document.prefix(8192).unwrap(), source);
                                         });
                                         w.dispatch_action(Box::new(papyrus_editor::PageDown), cx);
                                     }
@@ -123,6 +153,10 @@ $$x^2+y^2=z^2\label{triangle}$$
                                             first = anchor;
                                             editor.update(cx, |e, c| e.toggle_preview(w, c));
                                             assert!(editor.read(cx).is_preview());
+                                            // Sweep 100%, 125%, 150%, 200% discrete zoom levels.
+                                            for level in [0i8, 2, 4, 7, 0] {
+                                                app.apply_zoom(ViewZoom::new(level), w, cx);
+                                            }
                                             w.dispatch_action(
                                                 Box::new(papyrus_editor::PageDown),
                                                 cx,
@@ -130,29 +164,63 @@ $$x^2+y^2=z^2\label{triangle}$$
                                         } else {
                                             assert!(anchor > first);
                                             assert_eq!(text(), source);
-                                            app.new_tab(w, cx);
+                                            // Measure live Chinese edit input latency (20 edits in preview mode).
+                                            let mut latencies = Vec::with_capacity(20);
+                                            editor.update(cx, |e, c| {
+                                                for _ in 0..20 {
+                                                    let t0 = std::time::Instant::now();
+                                                    e.replace_text_in_range(None, "字", w, c);
+                                                    latencies.push(t0.elapsed().as_micros());
+                                                }
+                                                while e.document.is_dirty() {
+                                                    e.undo(w, c);
+                                                }
+                                                assert_eq!(
+                                                    e.document.prefix(8192).unwrap(),
+                                                    source
+                                                );
+                                            });
+                                            latencies.sort_unstable();
+                                            eprintln!(
+                                                "input_latency samples=20 p50={} p95={} p99={} us",
+                                                latencies[9], latencies[18], latencies[19]
+                                            );
                                         }
                                     }
                                     4 => {
+                                        // 20-round tab create/close cycle for real memory stability gate.
+                                        for round in 0..20 {
+                                            app.new_tab(w, cx);
+                                            assert_eq!(app.tabs.len(), 1);
+                                            app.close_tab(w, cx);
+                                            assert_eq!(app.tabs.len(), 0);
+                                            eprintln!(
+                                                "mem_round {round} tabs={}",
+                                                app.tabs.len() + 1
+                                            );
+                                        }
+                                        app.new_tab(w, cx);
+                                    }
+                                    5 => {
                                         assert!(text().is_empty());
                                         app.next_tab(w, cx);
                                     }
-                                    5 => {
+                                    6 => {
                                         assert_eq!(text(), source);
                                         app.open_path(path.clone(), w, cx);
                                         assert_eq!(app.tabs.len(), 1);
                                         fs::write(&path, "# 外部修改").unwrap();
                                     }
-                                    6 => {
+                                    7 => {
                                         assert_eq!(text(), "# 外部修改");
                                         editor.update(cx, |e, c| e.undo(w, c));
                                         assert!(editor.read(cx).document.is_dirty());
                                     }
-                                    7 => {
+                                    8 => {
                                         assert_eq!(text(), source);
                                         app.save(SaveMode::Current, w, cx);
                                     }
-                                    8 => {
+                                    9 => {
                                         assert!(!editor.read(cx).document.is_dirty());
                                         assert_eq!(fs::read_to_string(&path).unwrap(), source);
                                         assert!(!app.file.disk_changed().unwrap());
@@ -171,7 +239,7 @@ $$x^2+y^2=z^2\label{triangle}$$
                                         assert!(editor.read(cx).document.is_dirty());
                                         fs::write(&path, "# 新磁盘内容").unwrap();
                                     }
-                                    _ => {
+                                    10 => {
                                         assert_eq!(text(), "# 外部修改");
                                         assert!(editor.read(cx).document.is_dirty());
                                         assert_eq!(
@@ -182,6 +250,7 @@ $$x^2+y^2=z^2\label{triangle}$$
                                         fs::write(result.clone(), "ok").unwrap();
                                         cx.quit();
                                     }
+                                    _ => {}
                                 }
                             })
                             .unwrap()

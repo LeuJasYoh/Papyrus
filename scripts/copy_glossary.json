@@ -1,0 +1,39 @@
+{
+  "version": "1.0.0",
+  "product": "Papyrus",
+  "scope": "Papyrus Windows 原生界面双语文案一致性与术语门禁（对照 crates/papyrus-commands/src/i18n.rs）。",
+  "preferred_zh": {
+    "回收站": ["废纸篓"],
+    "偏好设置": ["首选项"],
+    "文件夹": ["笔记库", "知识库"],
+    "新建": ["新笔记"],
+    "筛选": ["过滤"],
+    "KB": ["KiB"],
+    "MB": ["MiB"]
+  },
+  "exact_preferred_zh": {
+    "确定": ["好"]
+  },
+  "forbidden_zh": [
+    "shell",
+    "diff",
+    "hunk",
+    "argv",
+    "Vault",
+    "vault",
+    "无损",
+    "零延迟",
+    "绝不丢失",
+    "一键"
+  ],
+  "forbidden_en": [
+    "KiB",
+    "MiB",
+    "Vault",
+    "vault",
+    "Trash",
+    "hunk",
+    "argv"
+  ],
+  "allowlist_keys": []
+}
