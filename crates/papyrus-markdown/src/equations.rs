@@ -453,6 +453,19 @@ fn parse_one_macro(
     }
 }
 
+/// If `s` consists solely of valid LaTeX macro definitions (`\newcommand`,
+/// `\renewcommand`, `\providecommand`, `\DeclareMathOperator`, `\def`), returns
+/// their formatted macro names (e.g. `["\\R", "\\argmin"]`) so live preview can
+/// display a quiet macro indicator and exporters can omit empty macro blocks.
+pub fn macro_only_names(s: &str) -> Option<Vec<String>> {
+    let (defs, spans) = extract_macros(s, 0);
+    if is_macro_only(s, &spans) {
+        Some(defs.into_iter().map(|d| format!("\\{}", d.name)).collect())
+    } else {
+        None
+    }
+}
+
 fn is_macro_only(s: &str, spans: &[Range<usize>]) -> bool {
     if spans.is_empty() {
         return false;

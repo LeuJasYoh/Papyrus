@@ -460,11 +460,11 @@ impl Line {
                 RowDecor::Alert { kind } => {
                     use pulldown_cmark::BlockQuoteKind;
                     let color = match kind {
-                        BlockQuoteKind::Note => papyrus_theme::Color::rgb(0x09, 0x69, 0xDA),
-                        BlockQuoteKind::Tip => papyrus_theme::Color::rgb(0x1F, 0x88, 0x3D),
-                        BlockQuoteKind::Important => papyrus_theme::Color::rgb(0x82, 0x50, 0xDF),
-                        BlockQuoteKind::Warning => papyrus_theme::Color::rgb(0x9A, 0x67, 0x00),
-                        BlockQuoteKind::Caution => papyrus_theme::Color::rgb(0xCF, 0x22, 0x2E),
+                        BlockQuoteKind::Note => theme.alert_note,
+                        BlockQuoteKind::Tip => theme.alert_tip,
+                        BlockQuoteKind::Important => theme.alert_important,
+                        BlockQuoteKind::Warning => theme.alert_warning,
+                        BlockQuoteKind::Caution => theme.alert_caution,
                     };
                     state.decorations.push(Decoration::LeftBar {
                         bounds: block_bounds,
@@ -686,20 +686,35 @@ impl Editor {
                 let math_fs = (font_size * 1.25).max(16.);
                 let media = match kind {
                     rich_media::BlockMedia::Math(ref source) => {
-                        let rendered = rich_media::formula(
-                            source,
-                            span.clone(),
-                            origin,
-                            width,
-                            math_fs,
-                            ink,
-                            window,
-                        );
-                        if rendered.is_none() {
-                            block_math_diag =
-                                rich_media::diagnose_formula_span(source, body_start, span.clone());
+                        if let Some(names) = papyrus_markdown::macro_only_names(source) {
+                            Some(rich_media::macro_definition_badge(
+                                &names,
+                                span.clone(),
+                                origin,
+                                width,
+                                font_size,
+                                &theme,
+                                window,
+                            ))
+                        } else {
+                            let rendered = rich_media::formula(
+                                source,
+                                span.clone(),
+                                origin,
+                                width,
+                                math_fs,
+                                ink,
+                                window,
+                            );
+                            if rendered.is_none() {
+                                block_math_diag = rich_media::diagnose_formula_span(
+                                    source,
+                                    body_start,
+                                    span.clone(),
+                                );
+                            }
+                            rendered
                         }
-                        rendered
                     }
                     rich_media::BlockMedia::Mermaid(source) => self
                         .pictures
@@ -849,7 +864,7 @@ impl Editor {
                 runs.push(TextRun {
                     len: (b - a) as usize,
                     underline: Some(UnderlineStyle {
-                        color: Some(rgb(0x4375a6).into()),
+                        color: Some(rgb(theme.link_color.to_u32_rgb()).into()),
                         thickness: px(1.),
                         wavy: false,
                     }),

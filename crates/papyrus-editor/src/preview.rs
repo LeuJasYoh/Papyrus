@@ -681,7 +681,11 @@ pub(super) fn row_with_editing(
                             })
                             .map(|r| r.style),
                     );
-                    if a != segment.source.start
+                    let single_line_summary_sep =
+                        display == "\n" && source_piece.eq_ignore_ascii_case("</summary>");
+                    if single_line_summary_sep && !caret_on_row && !defer_commit {
+                        result.append("  ", a..b, false, run);
+                    } else if a != segment.source.start
                         || b != segment.source.end
                         || display.contains(['\r', '\n'])
                         || (caret_on_row && display == "<br>")
@@ -936,5 +940,21 @@ mod tests {
         .unwrap();
         assert_eq!(img_spec.src, "https://example.com/a.png");
         assert_eq!(img_spec.sizing, super::pictures::ImageSizing::Zoom(0.5));
+    }
+
+    #[test]
+    fn single_line_details_summary_never_leaks_closing_tag_in_preview() {
+        let doc = "<details><summary>实验记录</summary>测量完成</details>\n";
+        let proj = project_text(doc);
+        let theme = papyrus_theme::preset(papyrus_theme::ThemeId::PapyrusTexFl);
+        let line = doc.trim_end();
+        let preview_row = row(&proj, line, 0, doc.len() as u64, &base(), &theme, 16.1).unwrap();
+        assert!(
+            !preview_row.text.contains("</summary>"),
+            "preview leaked closing summary tag: {:?}",
+            preview_row.text
+        );
+        assert!(preview_row.text.contains("▸ 实验记录"));
+        assert!(preview_row.text.contains("测量完成"));
     }
 }

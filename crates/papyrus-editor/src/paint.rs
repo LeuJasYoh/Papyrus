@@ -240,21 +240,18 @@ impl Element for SourceSurface {
                             continue;
                         }
                         let rect = *rect;
-                        let wash = if theme.is_dark {
-                            rgba(0xEF444428)
-                        } else {
-                            rgba(0xDC262618)
-                        };
-                        let line_color = if theme.is_dark {
-                            rgb(0xF87171)
-                        } else {
-                            rgb(0xDC2626)
-                        };
-                        window.paint_quad(fill(rect, wash));
+                        let c = theme.alert_caution;
+                        let wash_alpha: u32 = if theme.is_dark { 0x22 } else { 0x16 };
+                        let wash = (u32::from(c.r) << 24)
+                            | (u32::from(c.g) << 16)
+                            | (u32::from(c.b) << 8)
+                            | wash_alpha;
+                        let line_color = rgb(c.to_u32_rgb());
+                        window.paint_quad(fill(rect, rgba(wash)));
                         window.paint_quad(fill(
                             Bounds::new(
-                                point(rect.origin.x, rect.bottom() - px(2.)),
-                                size(rect.size.width.max(px(4.)), px(2.)),
+                                point(rect.origin.x, rect.bottom() - px(1.5)),
+                                size(rect.size.width.max(px(4.)), px(1.5)),
                             ),
                             line_color,
                         ));

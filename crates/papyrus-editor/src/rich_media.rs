@@ -810,6 +810,42 @@ pub(super) fn diagnose_formula_span(
     })
 }
 
+/// Quiet paper-styled indicator for a display math block that only defines
+/// document-scoped LaTeX macros (e.g. `\newcommand`, `\DeclareMathOperator`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn macro_definition_badge(
+    names: &[String],
+    span: Range<u64>,
+    origin: Point<Pixels>,
+    width: f32,
+    font_size: f32,
+    theme: &papyrus_theme::DocumentTheme,
+    w: &Window,
+) -> Media {
+    let label = format!("文档数学宏：{}", names.join("  "));
+    let fs = (font_size * 0.80).clamp(11.0, 13.5);
+    let ink = rgb(theme.text_muted.to_u32_rgb());
+    let bg = rgb(theme.surface_bg.to_u32_rgb());
+    let border = rgb(theme.border_color.to_u32_rgb());
+    let shaped = shape(w, &label, fs, false, ink);
+    let card_w = (f32::from(shaped.width) + 24.0).clamp(140.0, width.max(140.0));
+    let card_h = (fs * 1.4 + 10.0).max(24.0);
+    let x = origin.x + px(((width - card_w) * 0.5).max(0.0));
+    let y = origin.y + px(4.0);
+    let card_bounds = Bounds::new(point(x, y), size(px(card_w), px(card_h)));
+    let text_origin = point(x + px(12.0), y + px(5.0));
+    Media {
+        bounds: card_bounds,
+        source: span.clone(),
+        hits: vec![(card_bounds, span.start)],
+        shapes: vec![
+            Draw::Rect(card_bounds, border),
+            Draw::Rect(card_bounds.inset(px(1.0)), bg),
+            Draw::Text(Box::new(shaped), text_origin, px(fs * 1.35)),
+        ],
+    }
+}
+
 /// Floating diagnostic banner displayed below an active formula or broken math
 /// reference. Clicking the banner jumps directly to the offending source offset.
 #[allow(clippy::too_many_arguments)]
@@ -826,26 +862,19 @@ pub(super) fn diagnostic_card(
 ) -> Media {
     let text = format!("{prefix}{message}");
     let fs = (font_size * 0.84).clamp(11.0, 14.0);
-    let ink = if theme.is_dark {
-        rgb(0xFCA5A5)
-    } else {
-        rgb(0xB91C1C)
-    };
-    let bg = if theme.is_dark {
-        rgb(0x2F171A)
-    } else {
-        rgb(0xFEF2F2)
-    };
-    let border = if theme.is_dark {
-        rgb(0xDC2626)
-    } else {
-        rgb(0xEF4444)
-    };
+    let accent = rgb(theme.alert_caution.to_u32_rgb());
+    let ink = rgb(theme.text_primary.to_u32_rgb());
+    let bg = rgb(theme.popover_bg.to_u32_rgb());
+    let border = rgb(theme.border_color.to_u32_rgb());
     let shaped = shape(w, &text, fs, false, ink);
-    let card_w = (f32::from(shaped.width) + 24.0).clamp(140.0, width.max(140.0));
+    let card_w = (f32::from(shaped.width) + 28.0).clamp(140.0, width.max(140.0));
     let card_h = (fs * 1.45 + 12.0).max(26.0);
     let card_bounds = Bounds::new(origin, size(px(card_w), px(card_h)));
-    let text_origin = point(origin.x + px(12.0), origin.y + px(6.0));
+    let accent_bar = Bounds::new(
+        point(origin.x + px(1.0), origin.y + px(1.0)),
+        size(px(3.0), px((card_h - 2.0).max(1.0))),
+    );
+    let text_origin = point(origin.x + px(14.0), origin.y + px(6.0));
     Media {
         bounds: card_bounds,
         source: span,
@@ -853,6 +882,7 @@ pub(super) fn diagnostic_card(
         shapes: vec![
             Draw::Rect(card_bounds, border),
             Draw::Rect(card_bounds.inset(px(1.0)), bg),
+            Draw::Rect(accent_bar, accent),
             Draw::Text(Box::new(shaped), text_origin, px(fs * 1.4)),
         ],
     }

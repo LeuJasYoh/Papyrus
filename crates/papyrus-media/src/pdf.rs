@@ -768,6 +768,9 @@ fn inline_run(
                 out.push(Inline::Rich(crate::rich::Kind::Inline, src.to_string()));
             }
             Event::DisplayMath(src) => {
+                if papyrus_markdown::macro_only_names(&src).is_some() {
+                    continue;
+                }
                 budget.text(&src)?;
                 out.push(Inline::Rich(crate::rich::Kind::Display, src.to_string()));
             }

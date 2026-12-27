@@ -7,24 +7,24 @@ use crate::er::ErKey;
 use crate::sequence::FragmentKind;
 use crate::{Color, Point, Primitive, Rect, Shape, Style, Theme};
 
-/// 统一画布外圆角。
-pub const CANVAS_RADIUS: f64 = 14.0;
+/// 统一画布外圆角（贴合 Papyrus 纸面书卷克制风格）。
+pub const CANVAS_RADIUS: f64 = 5.0;
 /// 统一画布 1 px 细腻外描边宽度。
 pub const CANVAS_BORDER_WIDTH: f64 = 1.0;
-/// 统一卡片圆角（与 `shape::outline` 保持一致）。
-pub const CARD_RADIUS: f64 = 10.0;
+/// 统一卡片圆角（克制微圆角，与 `shape::outline` 保持一致）。
+pub const CARD_RADIUS: f64 = 4.0;
 /// 统一卡片描边线宽。
-pub const CARD_STROKE_WIDTH: f64 = 1.15;
+pub const CARD_STROKE_WIDTH: f64 = 1.0;
 /// 统一容器（Subgraph / Namespace / Composite / Fragment）描边线宽。
-pub const CONTAINER_STROKE_WIDTH: f64 = 1.15;
-/// 统一连线圆润转角半径。
-pub const EDGE_CORNER_RADIUS: f64 = 8.0;
-/// 统一标准连线宽度（1.4–1.5 px）。
-pub const EDGE_WIDTH: f64 = 1.45;
+pub const CONTAINER_STROKE_WIDTH: f64 = 1.0;
+/// 统一连线转角半径。
+pub const EDGE_CORNER_RADIUS: f64 = 4.0;
+/// 统一标准连线宽度。
+pub const EDGE_WIDTH: f64 = 1.25;
 /// 统一粗连线宽度。
-pub const EDGE_WIDTH_THICK: f64 = 2.2;
+pub const EDGE_WIDTH_THICK: f64 = 1.9;
 /// 辅助虚线与便签引线宽度。
-pub const EDGE_WIDTH_SUBTLE: f64 = 1.15;
+pub const EDGE_WIDTH_SUBTLE: f64 = 1.0;
 /// 卡片内部分隔线宽度。
 pub const DIVIDER_WIDTH: f64 = 1.0;
 /// 时序图生命线宽度。
@@ -125,21 +125,22 @@ pub struct DiagramTheme {
 impl DiagramTheme {
     pub fn new(theme: Theme) -> Self {
         let dark = theme == Theme::Dark;
+        // Neutral paper-harmonized palette aligned with Papyrus's 5 light/dark
+        // book-typesetting themes (warm/neutral charcoal dark `#262626`, crisp
+        // paper light `#FAFAFA`, zero cool blue cast).
         let neutral = |light_l, dark_l, light_c, dark_c| {
             Color::oklch(
                 if dark { dark_l } else { light_l },
                 if dark { dark_c } else { light_c },
-                if dark { 260.0 } else { 255.0 },
+                255.0,
             )
         };
         let blue = Accent::Blue.hue();
         Self {
             theme,
             dark,
-            canvas_bg: neutral(0.985, 0.195, 0.003, 0.008),
-            canvas_border: neutral(0.895, 0.305, 0.008, 0.012),
-            card_fill: if dark {
-                Color::oklch(0.242, 0.010, 260.0)
+            canvas_bg: if dark {
+                Color::oklch(0.268, 0.001, 255.0)
             } else {
                 Color {
                     r: 1.0,
@@ -148,41 +149,43 @@ impl DiagramTheme {
                     a: 1.0,
                 }
             },
-            card_stroke: neutral(0.790, 0.395, 0.015, 0.016),
-            card_shadow: if dark {
-                Color {
-                    r: 0.0,
-                    g: 0.0,
-                    b: 0.0,
-                    a: 0.28,
-                }
+            canvas_border: neutral(0.920, 0.345, 0.001, 0.002),
+            card_fill: if dark {
+                Color::oklch(0.285, 0.002, 255.0)
             } else {
                 Color {
-                    r: 0.07,
-                    g: 0.10,
-                    b: 0.18,
-                    a: 0.065,
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 1.0,
                 }
             },
-            card_header_fill: neutral(0.955, 0.282, 0.012, 0.016),
-            divider: neutral(0.885, 0.345, 0.010, 0.014),
-            container_fill: neutral(0.958, 0.222, 0.009, 0.010),
-            container_stroke: neutral(0.832, 0.355, 0.014, 0.015),
-            container_header_fill: neutral(0.935, 0.258, 0.014, 0.015),
-            container_title: neutral(0.32, 0.84, 0.018, 0.014),
-            text: neutral(0.21, 0.935, 0.014, 0.008),
-            text_secondary: neutral(0.38, 0.80, 0.014, 0.010),
-            text_muted: neutral(0.51, 0.65, 0.014, 0.012),
-            edge: Color::oklch(if dark { 0.66 } else { 0.51 }, 0.024, 255.0),
-            edge_reply: Color::oklch(if dark { 0.57 } else { 0.59 }, 0.016, 255.0),
+            card_stroke: neutral(0.620, 0.520, 0.003, 0.003),
+            card_shadow: Color::TRANSPARENT,
+            card_header_fill: neutral(0.968, 0.315, 0.002, 0.002),
+            divider: neutral(0.880, 0.390, 0.002, 0.002),
+            container_fill: neutral(0.980, 0.278, 0.001, 0.002),
+            container_stroke: neutral(0.820, 0.415, 0.003, 0.003),
+            container_header_fill: neutral(0.956, 0.305, 0.002, 0.002),
+            container_title: neutral(0.24, 0.84, 0.003, 0.003),
+            text: neutral(0.14, 0.86, 0.002, 0.002),
+            text_secondary: neutral(0.36, 0.76, 0.003, 0.003),
+            text_muted: neutral(0.50, 0.68, 0.003, 0.003),
+            edge: Color::oklch(if dark { 0.62 } else { 0.38 }, 0.004, 255.0),
+            edge_reply: Color::oklch(if dark { 0.54 } else { 0.52 }, 0.003, 255.0),
             edge_label_bg: if dark {
-                Color::oklch(0.248, 0.012, 260.0)
+                Color::oklch(0.268, 0.001, 255.0)
             } else {
-                Color::oklch(0.996, 0.003, 255.0)
+                Color {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 1.0,
+                }
             },
-            edge_label_border: neutral(0.855, 0.365, 0.012, 0.016),
-            edge_label_text: neutral(0.33, 0.86, 0.014, 0.010),
-            lifeline: neutral(0.835, 0.340, 0.010, 0.012),
+            edge_label_border: neutral(0.860, 0.400, 0.002, 0.003),
+            edge_label_text: neutral(0.28, 0.80, 0.003, 0.003),
+            lifeline: neutral(0.815, 0.400, 0.002, 0.002),
             activation_fill: Color::oklch(if dark { 0.66 } else { 0.64 }, 0.095, blue)
                 .with_alpha(if dark { 0.34 } else { 0.22 }),
             actor_fill: Color::oklch(
@@ -248,17 +251,17 @@ impl DiagramTheme {
         )
     }
 
-    /// 语义形状的轻盈点缀填充与描边（低饱和 OKLCH，浅/深独立校准）。
+    /// 语义形状的极克制纸面点缀填充与描边（低饱和书卷调校，保留辨识度而不喧宾夺主）。
     pub fn semantic_tint(self, accent: Accent) -> (Color, Color) {
         let hue = accent.hue();
         let fill = Color::oklch(
-            if self.dark { 0.268 } else { 0.964 },
-            if self.dark { 0.028 } else { 0.020 },
+            if self.dark { 0.288 } else { 0.982 },
+            if self.dark { 0.014 } else { 0.010 },
             hue,
         );
         let stroke = Color::oklch(
-            if self.dark { 0.48 } else { 0.755 },
-            if self.dark { 0.072 } else { 0.068 },
+            if self.dark { 0.52 } else { 0.62 },
+            if self.dark { 0.036 } else { 0.032 },
             hue,
         );
         (fill, stroke)
@@ -695,26 +698,8 @@ impl DiagramTheme {
         )
     }
 
-    /// 为圆角矩形/胶囊卡片绘制极克制的纸面微浮底影。
-    pub fn push_card_shadow(self, primitives: &mut Vec<Primitive>, rect: Rect, shape: Shape) {
-        let radius = match shape {
-            Shape::Rectangle | Shape::Rounded | Shape::Container => {
-                CARD_RADIUS.min(rect.height / 2.0).min(rect.width / 2.0)
-            }
-            Shape::Stadium => rect.width.min(rect.height) / 2.0,
-            _ => return,
-        };
-        primitives.push(Primitive::RoundedRect {
-            rect: Rect {
-                x: rect.x,
-                y: rect.y + 1.5,
-                width: rect.width,
-                height: rect.height,
-            },
-            radius,
-            color: self.card_shadow,
-        });
-    }
+    /// Papyrus 采用平实、克制的纸面书卷风格，不绘制浮雕卡片阴影。
+    pub fn push_card_shadow(self, _primitives: &mut Vec<Primitive>, _rect: Rect, _shape: Shape) {}
 
     /// 在卡片顶部内侧绘制与圆角贴合的表头着色带与分隔细线（不使用 `Shape::Container`）。
     pub fn push_card_header_band(

@@ -30,7 +30,7 @@ pub mod math_input;
 pub mod projection;
 pub mod table;
 
-pub use equations::{MathDiagnostic, MathDiagnosticKind};
+pub use equations::{MathDiagnostic, MathDiagnosticKind, macro_only_names};
 
 pub use projection::{
     InlineSpan, LinkSpan, ProjectedBlock, Projection, Segment, SegmentKind, Style, StyleRun,

@@ -397,6 +397,9 @@ fn sanitize<'a>(
                 );
             }
             Event::DisplayMath(src) => {
+                if papyrus_markdown::macro_only_names(&src).is_some() {
+                    continue;
+                }
                 out.push(
                     embedded_rich(crate::rich::Kind::Display, &src, budget)
                         .unwrap_or_else(|| Event::Text(format!("$${src}$$").into())),

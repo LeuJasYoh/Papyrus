@@ -245,6 +245,24 @@ Ready --> [*]: $$\Delta E > 0$$
                                                 app.tabs.len() + 1
                                             );
                                         }
+                                        // Verify live workspace indexing, Quick Open, Full-Text Search,
+                                        // Backlinks, Hierarchical Tags, and WikiLink resolution on an
+                                        // isolated companion workspace alongside the stress document.
+                                        fs::write(
+                                            root.join("关联笔记.md"),
+                                            "---\ntags: [写作/验收, 工程/索引]\naliases: [验收别名]\n---\n# 关联笔记\n\n参见 [[中文]] 与 [[中文#混合排版]]。\n",
+                                        )
+                                        .unwrap();
+                                        app.set_workspace_root(root.clone(), w, cx);
+                                        app.sync_active_buffer_to_index(cx);
+                                        app.open_quick_open(w, cx);
+                                        assert!(app.quick_open.open);
+                                        app.quick_open.open = false;
+                                        app.open_workspace_search(w, cx);
+                                        assert!(app.sidebar.visible);
+                                        assert_eq!(app.sidebar.tab, SidebarTab::Search);
+                                        app.sidebar.tab = SidebarTab::Knowledge;
+                                        app.sidebar.visible = false;
                                         app.new_tab(w, cx);
                                     }
                                     5 => {

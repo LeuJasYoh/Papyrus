@@ -22,21 +22,26 @@ impl Papyrus {
         let theme = papyrus_theme::preset(self.active_theme);
         let is_dark = theme.is_dark;
 
-        // Calibrated light/dark preferences surface palette.
-        let header_bg = rgb(if is_dark { 0x2C2C2C } else { 0xFFFFFF });
-        let canvas_bg = rgb(if is_dark { 0x252525 } else { 0xF8F8F8 });
-        let input_bg = rgb(if is_dark { 0x2F2F2F } else { 0xFFFFFF });
-        let btn_bg = rgb(if is_dark { 0x333333 } else { 0xFFFFFF });
-        let border = rgb(if is_dark { 0x454545 } else { 0xD4D4D4 });
-        let header_border = rgb(if is_dark { 0x383838 } else { 0xE6E6E6 });
-        let fg = rgb(if is_dark { 0xE2E2E2 } else { 0x222222 });
-        let muted = rgb(if is_dark { 0x8E8E8E } else { 0x8C8C8C });
-        let hover_bg = rgb(if is_dark { 0x363636 } else { 0xEAEAEA });
-        let nav_active_bg = rgb(if is_dark { 0x464646 } else { 0x999999 });
-        let nav_active_fg = rgb(0xFFFFFF);
-        let check_blue = rgb(0x0078D4);
-        let check_fg = rgb(0xFFFFFF);
-        let search_border = rgb(0x4A89DC);
+        // Derive all Preferences surface tokens from the active Papyrus theme
+        // so all 5 themes remain visually unified and quiet.
+        let header_bg = rgb(theme.page_bg.to_u32_rgb());
+        let canvas_bg = rgb(theme.surface_bg.to_u32_rgb());
+        let input_bg = rgb(theme.popover_bg.to_u32_rgb());
+        let btn_bg = rgb(theme.page_bg.to_u32_rgb());
+        let border = rgb(theme.border_color.to_u32_rgb());
+        let header_border = rgb(theme.border_color.to_u32_rgb());
+        let fg = rgb(theme.text_primary.to_u32_rgb());
+        let muted = rgb(theme.text_muted.to_u32_rgb());
+        let hover_bg = rgb(theme.active_item_bg.to_u32_rgb());
+        let nav_active_bg = rgb(theme.active_item_bg.to_u32_rgb());
+        let nav_active_fg = rgb(theme.active_item_fg.to_u32_rgb());
+        let check_blue = rgb(theme.link_color.to_u32_rgb());
+        let check_fg = rgb(if is_dark {
+            theme.page_bg.to_u32_rgb()
+        } else {
+            theme.popover_bg.to_u32_rgb()
+        });
+        let search_border = rgb(theme.link_color.to_u32_rgb());
 
         let cat = self.prefs_panel.category;
         let open_dd = self.prefs_panel.open_dropdown;

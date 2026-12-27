@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="148" viewBox="0 0 640 148">
+  <rect x="0.5" y="0.5" width="639" height="147" rx="4" fill="#FAFAFA" stroke="#D8D8D8" stroke-width="1"/>
+  <text x="24" y="30" font-family="Microsoft YaHei, Segoe UI, sans-serif" font-size="13" font-weight="600" fill="#222222">Papyrus 原生排版与本地知识管线</text>
+  <line x1="24" y1="40" x2="616" y2="40" stroke="#E6E6E6" stroke-width="1"/>
+
+  <rect x="24" y="58" width="128" height="64" rx="3" fill="#FFFFFF" stroke="#8C8C8C" stroke-width="1"/>
+  <text x="88" y="84" text-anchor="middle" font-family="Microsoft YaHei, Segoe UI, sans-serif" font-size="12.5" font-weight="600" fill="#1F1F1F">Markdown 原文</text>
+  <text x="88" y="104" text-anchor="middle" font-family="Microsoft YaHei, Segoe UI, sans-serif" font-size="11" fill="#666666">Rope / 原子保存</text>
+
+  <line x1="152" y1="90" x2="182" y2="90" stroke="#666666" stroke-width="1.2"/>
+  <polygon points="182,90 175,86 175,94" fill="#666666"/>
+
+  <rect x="184" y="58" width="128" height="64" rx="3" fill="#FFFFFF" stroke="#8C8C8C" stroke-width="1"/>
+  <text x="248" y="84" text-anchor="middle" font-family="Microsoft YaHei, Segoe UI, sans-serif" font-size="12.5" font-weight="600" fill="#1F1F1F">增量解析投影</text>
+  <text x="248" y="104" text-anchor="middle" font-family="Microsoft YaHei, Segoe UI, sans-serif" font-size="11" fill="#666666">公式 · 图表 · 表格</text>
+
+  <line x1="312" y1="90" x2="342" y2="90" stroke="#666666" stroke-width="1.2"/>
+  <polygon points="342,90 335,86 335,94" fill="#666666"/>
+
+  <rect x="344" y="58" width="128" height="64" rx="3" fill="#FFFFFF" stroke="#8C8C8C" stroke-width="1"/>
+  <text x="408" y="84" text-anchor="middle" font-family="Microsoft YaHei, Segoe UI, sans-serif" font-size="12.5" font-weight="600" fill="#1F1F1F">工作区索引</text>
+  <text x="408" y="104" text-anchor="middle" font-family="Microsoft YaHei, Segoe UI, sans-serif" font-size="11" fill="#666666">全文 · 双链 · 标签</text>
+
+  <line x1="472" y1="90" x2="502" y2="90" stroke="#666666" stroke-width="1.2"/>
+  <polygon points="502,90 495,86 495,94" fill="#666666"/>
+
+  <rect x="504" y="58" width="112" height="64" rx="3" fill="#FFFFFF" stroke="#8C8C8C" stroke-width="1"/>
+  <text x="560" y="84" text-anchor="middle" font-family="Microsoft YaHei, Segoe UI, sans-serif" font-size="12.5" font-weight="600" fill="#1F1F1F">纸面呈现</text>
+  <text x="560" y="104" text-anchor="middle" font-family="Microsoft YaHei, Segoe UI, sans-serif" font-size="11" fill="#666666">GPUI / HTML / PDF</text>
+</svg>
