@@ -6,8 +6,9 @@ use std::{io, path::Path};
 use windows_sys::Win32::{
     Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT},
     Storage::FileSystem::{
-        FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FindCloseChangeNotification,
-        FindFirstChangeNotificationW, FindNextChangeNotification,
+        FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+        FILE_NOTIFY_CHANGE_SIZE, FindCloseChangeNotification, FindFirstChangeNotificationW,
+        FindNextChangeNotification,
     },
     System::Threading::WaitForSingleObject,
 };
@@ -32,7 +33,10 @@ impl DirectoryWatch {
             FindFirstChangeNotificationW(
                 wide.as_ptr(),
                 1,
-                FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_FILE_NAME,
+                FILE_NOTIFY_CHANGE_DIR_NAME
+                    | FILE_NOTIFY_CHANGE_FILE_NAME
+                    | FILE_NOTIFY_CHANGE_LAST_WRITE
+                    | FILE_NOTIFY_CHANGE_SIZE,
             )
         };
         if handle == INVALID_HANDLE_VALUE {
@@ -97,5 +101,34 @@ fn notices_nested_creation_and_rearms_after_removal() {
             assert!(start.elapsed() < std::time::Duration::from_secs(3));
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn notices_nested_modification_and_rename() {
+    let root = tempfile::tempdir().unwrap();
+    let sub = root.path().join("笔记");
+    std::fs::create_dir(&sub).unwrap();
+    let path = sub.join("原文件.md");
+    std::fs::write(&path, "# 初始内容\n").unwrap();
+    let mut watch = DirectoryWatch::open(root.path()).unwrap();
+    let _ = watch.changed();
+
+    // Modify file content
+    std::fs::write(&path, "# 更新后的中文内容\n新增一段文字").unwrap();
+    let start = std::time::Instant::now();
+    while !watch.changed().unwrap() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // Rename / move file
+    let moved = sub.join("重命名.md");
+    std::fs::rename(&path, &moved).unwrap();
+    let start = std::time::Instant::now();
+    while !watch.changed().unwrap() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }

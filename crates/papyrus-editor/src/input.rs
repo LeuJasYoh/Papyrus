@@ -39,12 +39,20 @@ impl Render for Editor {
             .on_action(cx.listener(|e: &mut Self, _: &SelectRight, w, c| {
                 e.move_horizontal(true, true, w, c)
             }))
-            .on_action(
-                cx.listener(|e: &mut Self, _: &Up, w, c| e.move_vertical(false, false, w, c)),
-            )
-            .on_action(
-                cx.listener(|e: &mut Self, _: &Down, w, c| e.move_vertical(true, false, w, c)),
-            )
+            .on_action(cx.listener(|e: &mut Self, _: &Up, w, c| {
+                if e.single_line {
+                    c.emit(ArrowVertical { up: true });
+                } else {
+                    e.move_vertical(false, false, w, c);
+                }
+            }))
+            .on_action(cx.listener(|e: &mut Self, _: &Down, w, c| {
+                if e.single_line {
+                    c.emit(ArrowVertical { up: false });
+                } else {
+                    e.move_vertical(true, false, w, c);
+                }
+            }))
             .on_action(
                 cx.listener(|e: &mut Self, _: &SelectUp, w, c| e.move_vertical(false, true, w, c)),
             )

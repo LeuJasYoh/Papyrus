@@ -802,7 +802,7 @@ impl Papyrus {
             }
             CommandId::ViewArticles => self.show_sidebar_mode(SidebarTab::Files, true, window, cx),
             CommandId::ViewFileTree => self.show_sidebar_mode(SidebarTab::Files, false, window, cx),
-            CommandId::ViewSearch => self.show_find(window, cx),
+            CommandId::ViewSearch => self.open_workspace_search(window, cx),
             CommandId::ViewSourceMode => window.dispatch_action(Box::new(SourceMode), cx),
             CommandId::ViewStatusBar => window.dispatch_action(Box::new(ToggleStatusBar), cx),
             CommandId::ViewActualSize => window.dispatch_action(Box::new(ActualSize), cx),

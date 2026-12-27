@@ -123,6 +123,20 @@ impl Papyrus {
                                     editor.document.mark_saved(content_id);
                                     cx.notify();
                                 });
+                                if let Some(saved_path) = this.file.path().map(PathBuf::from) {
+                                    this.session_state.record_recent(
+                                        saved_path,
+                                        this.settings.record_recent_files,
+                                    );
+                                    if !this.safe_mode
+                                        && let Ok(paths) = StoragePaths::resolve()
+                                    {
+                                        let _ = SessionStore::from_paths(&paths)
+                                            .save(&this.session_state);
+                                    }
+                                }
+                                this.workspace.synced_active_sig = None;
+                                this.sync_active_buffer_to_index(cx);
                             }
                             this.status = if raw_copy {
                                 "已另存原始字节副本"

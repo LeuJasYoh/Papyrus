@@ -63,6 +63,26 @@ impl Papyrus {
         }
     }
 
+    pub(super) fn open_path_at_range(
+        &mut self,
+        path: PathBuf,
+        range: std::ops::Range<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+        if self.select_path(&canonical, window, cx) {
+            let clamped_end = range.end.min(self.editor.read(cx).document.len());
+            let clamped_start = range.start.min(clamped_end);
+            self.editor
+                .update(cx, |e, c| e.reveal(clamped_start..clamped_end, window, c));
+            cx.notify();
+            return;
+        }
+        self.pending_reveal = Some((canonical.clone(), range));
+        self.open_path(canonical, window, cx);
+    }
+
     pub(super) fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -136,7 +156,30 @@ impl Papyrus {
             editor.read_only = read_only || large;
             editor.preferred_newline = self.file.preferred_newline().into();
         });
-        self.open_workspace_parent();
+        self.open_workspace_parent(window, cx);
+        if let Some(path) = self.file.path().map(PathBuf::from) {
+            self.session_state
+                .record_recent(path.clone(), self.settings.record_recent_files);
+            if !self.safe_mode
+                && let Ok(paths) = StoragePaths::resolve()
+            {
+                let _ = SessionStore::from_paths(&paths).save(&self.session_state);
+            }
+            if let Some((pending_path, range)) = self.pending_reveal.take() {
+                let canon_open = std::fs::canonicalize(&path).unwrap_or(path);
+                let canon_pending = std::fs::canonicalize(&pending_path).unwrap_or(pending_path);
+                if canon_open == canon_pending {
+                    let len = self.editor.read(cx).document.len();
+                    let clamped_end = range.end.min(len);
+                    let clamped_start = range.start.min(clamped_end);
+                    self.editor.update(cx, |editor, cx| {
+                        editor.reveal(clamped_start..clamped_end, window, cx);
+                    });
+                }
+            }
+        }
+        self.workspace.synced_active_sig = None;
+        self.sync_active_buffer_to_index(cx);
         self.poll_tree(cx);
         self.refresh_outline(window, cx);
         self.start_watcher(window, cx);

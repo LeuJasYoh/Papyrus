@@ -1,8 +1,10 @@
+pub(crate) mod index;
 mod tabs;
 mod tree;
 mod watcher;
 use super::*;
 use gpui::AnyElement;
+pub(crate) use index::WorkspaceIndexState;
 use papyrus_workspace::{Entry, Heading};
 use std::{ops::Range, path::Path, time::Duration};
 
@@ -26,6 +28,7 @@ struct SearchRequest {
 pub(super) enum SidebarTab {
     Files,
     Outline,
+    Search,
 }
 
 pub(super) struct Sidebar {
@@ -151,9 +154,16 @@ impl Papyrus {
         })
         .detach();
     }
-    pub(super) fn open_workspace_parent(&mut self) {
-        if self.sidebar.folder.is_none() {
-            self.sidebar.folder = self.file.path().and_then(|p| p.parent()).map(PathBuf::from);
+    pub(super) fn open_workspace_parent(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar.folder.is_none()
+            && let Some(parent) = self.file.path().and_then(|p| p.parent()).map(PathBuf::from)
+        {
+            self.sidebar.folder = Some(parent.clone());
+            self.set_workspace_root(parent, w, cx);
+        } else if self.workspace.root.is_none()
+            && let Some(folder) = self.sidebar.folder.clone()
+        {
+            self.set_workspace_root(folder, w, cx);
         }
     }
     pub(super) fn choose_folder(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -175,8 +185,9 @@ impl Papyrus {
                         if this.sidebar.folder.as_ref() != Some(&path) {
                             this.sidebar.tree.reset();
                             this.sidebar.entries.clear();
-                            this.sidebar.folder = Some(path);
+                            this.sidebar.folder = Some(path.clone());
                         }
+                        this.set_workspace_root(path, w, cx);
                         this.rescan(cx);
                         this.start_watcher(w, cx);
                     }
@@ -326,7 +337,7 @@ impl Papyrus {
             self.sidebar.cancel();
         } else {
             self.sidebar.visible = true;
-            self.open_workspace_parent();
+            self.open_workspace_parent(w, cx);
             if self.sidebar.tab == SidebarTab::Files {
                 self.rescan(cx);
             }
@@ -374,6 +385,7 @@ impl Papyrus {
         let (files, outline) = match active_tab {
             SidebarTab::Files => (self.sidebar.entries.as_slice(), &[][..]),
             SidebarTab::Outline => (&[][..], self.sidebar.headings.as_slice()),
+            SidebarTab::Search => (&[][..], &[][..]),
         };
         let entries = files
             .iter()
@@ -452,6 +464,26 @@ impl Papyrus {
                                 this.sidebar.tab = SidebarTab::Outline;
                                 this.refresh_outline(w, c);
                                 c.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("sidebar-tab-search")
+                            .h_full()
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .text_sm()
+                            .cursor_pointer()
+                            .when(active_tab == SidebarTab::Search, |d| {
+                                d.border_b(px(3.))
+                                    .border_color(fg)
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                            })
+                            .when(active_tab != SidebarTab::Search, |d| d.text_color(muted))
+                            .child("搜索")
+                            .on_click(cx.listener(|this, _, w, c| {
+                                this.open_workspace_search(w, c);
                             })),
                     )
                     .child(div().flex_1())
@@ -654,6 +686,9 @@ impl Papyrus {
                             },
                         )),
                 )
+            })
+            .when(active_tab == SidebarTab::Search, |d| {
+                d.child(self.workspace_search_panel(cx))
             })
             .into_any_element()
     }

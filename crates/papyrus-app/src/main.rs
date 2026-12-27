@@ -18,7 +18,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
-use workspace_ui::{Sidebar, SidebarTab, Tab};
+use workspace_ui::{Sidebar, SidebarTab, Tab, WorkspaceIndexState};
 
 use gpui::{
     Action, App, Bounds, Context, Entity, KeyBinding, PathPromptOptions, PromptLevel, SharedString,
@@ -39,6 +39,8 @@ actions!(
         OpenFile,
         OpenFolder,
         OpenQuickly,
+        QuickOpenUp,
+        QuickOpenDown,
         ReopenClosed,
         OpenPreferences,
         SaveFile,
@@ -126,6 +128,8 @@ struct Papyrus {
     active_slot: usize,
     tab_clock: u64,
     sidebar: Sidebar,
+    workspace: WorkspaceIndexState,
+    pending_reveal: Option<(PathBuf, std::ops::Range<u64>)>,
     watching: bool,
     external_reload: Option<(PathBuf, u64, u64)>,
     settings: AppSettings,
@@ -230,6 +234,7 @@ impl Papyrus {
         let search_drawer = SearchDrawerState::new(window, cx);
         let quick_open = QuickOpenState::new(window, cx);
         let prefs_panel = PreferencesPanelState::new(cx);
+        let workspace = WorkspaceIndexState::new(window, cx);
         let mut this = Self {
             editor,
             file: FileSession::new(),
@@ -244,6 +249,8 @@ impl Papyrus {
             active_slot: 0,
             tab_clock: 0,
             sidebar: Sidebar::new(window, cx),
+            workspace,
+            pending_reveal: None,
             watching: false,
             external_reload: None,
             settings,
@@ -703,6 +710,8 @@ fn main() {
             KeyBinding::new("escape", DismissOverlay, Some("PapyrusMenuOpen")),
             KeyBinding::new("escape", DismissOverlay, Some("SearchPanel")),
             KeyBinding::new("escape", DismissOverlay, Some("QuickOpen")),
+            KeyBinding::new("up", QuickOpenUp, Some("QuickOpen")),
+            KeyBinding::new("down", QuickOpenDown, Some("QuickOpen")),
             KeyBinding::new("escape", DismissOverlay, Some("Preferences")),
             KeyBinding::new("escape", DismissOverlay, Some("AboutModal")),
         ]);

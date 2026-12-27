@@ -55,6 +55,7 @@ impl Papyrus {
         }
     }
     fn leave_tab(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.sync_active_buffer_to_index(cx);
         self.cancel_index();
         self.editor.update(cx, |e, c| e.suspend(w, c));
         self.external_reload = None;
@@ -72,8 +73,10 @@ impl Papyrus {
         {
             self.start_index(w, cx);
         }
+        self.workspace.synced_active_sig = None;
+        self.sync_active_buffer_to_index(cx);
         self.refresh_outline(w, cx);
-        if self.file.path().is_some() || self.sidebar.visible {
+        if self.file.path().is_some() || self.sidebar.visible || self.workspace.root.is_some() {
             self.start_watcher(w, cx);
         }
         cx.notify();
@@ -178,6 +181,10 @@ impl Papyrus {
             self.tabs.remove(self.active_slot)
         };
         let closed = self.swap_active(next);
+        let closed_was_dirty = closed.editor.read(cx).document.is_dirty();
+        if closed_was_dirty && let Some(closed_path) = closed.file.path().map(PathBuf::from) {
+            self.release_closed_tab_overlay(closed_path, cx);
+        }
         closed.editor.update(cx, |e, _| e.evict_caches(w));
         self.activate_tab(w, cx);
     }

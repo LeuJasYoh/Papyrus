@@ -24,10 +24,60 @@ pub struct QuickOpenResult {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextMatch {
+    /// UTF-16 code-unit start offset in the note.
     pub start: u32,
+    /// UTF-16 code-unit length in the note.
     pub length: u32,
+    /// Exact UTF-8 byte start offset in the note.
+    pub byte_start: u32,
+    /// Exact UTF-8 byte length in the note.
+    pub byte_length: u32,
+    /// 1-based line number of the match start.
+    pub line: u32,
     pub snippet: String,
+    /// UTF-16 code-unit start offset of `snippet` in the note.
     pub snippet_start: u32,
+    /// Exact UTF-8 byte start offset of `snippet` in the note.
+    pub snippet_byte_start: u32,
+}
+
+/// Convert UTF-16 [`MatchRange`]s (from [`QuickOpenResult`]) into valid UTF-8
+/// byte ranges inside `text` for direct highlighting.
+pub fn utf16_ranges_to_byte_ranges(
+    text: &str,
+    ranges: &[MatchRange],
+) -> Vec<std::ops::Range<usize>> {
+    if ranges.is_empty() || text.is_empty() {
+        return Vec::new();
+    }
+    let mut utf16_to_byte = Vec::new();
+    let mut u16_pos = 0usize;
+    for (byte_idx, ch) in text.char_indices() {
+        utf16_to_byte.push((u16_pos, byte_idx));
+        u16_pos += ch.len_utf16();
+    }
+    utf16_to_byte.push((u16_pos, text.len()));
+    let lookup = |target: usize| -> usize {
+        match utf16_to_byte.binary_search_by_key(&target, |(u, _)| *u) {
+            Ok(i) => utf16_to_byte[i].1,
+            Err(i) => utf16_to_byte.get(i).map_or(text.len(), |(_, b)| *b),
+        }
+    };
+    let mut out: Vec<std::ops::Range<usize>> = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        let s = lookup(r.start as usize);
+        let e = lookup((r.start + r.length) as usize);
+        if s < e {
+            if let Some(last) = out.last_mut()
+                && last.end >= s
+            {
+                last.end = last.end.max(e);
+            } else {
+                out.push(s..e);
+            }
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -171,6 +221,13 @@ impl SearchIndex {
         self.upsert_with_title(path, text, title);
     }
 
+    /// 仅按路径收录（用于超大文件或跳过正文索引的文件），使其仍可通过快速打开定位。
+    pub fn upsert_path_only(&mut self, path: impl Into<String>) {
+        let path = path.into();
+        let title = file_name(&path);
+        self.upsert_with_title(path, String::new(), title);
+    }
+
     fn upsert_with_title(&mut self, path: String, text: String, title: String) {
         let ascii_fold_safe = text.is_ascii()
             || !text
@@ -208,22 +265,60 @@ impl SearchIndex {
     }
 
     pub fn quick_open(&self, query: &str, limit: usize) -> Vec<QuickOpenResult> {
-        let limit = limit.min(50);
+        self.quick_open_with_recents(query, &[], limit)
+    }
+
+    /// Quick-open fuzzy search that prioritizes recently accessed paths when
+    /// `query` is empty and breaks ties in favor of recent files when matching.
+    pub fn quick_open_with_recents(
+        &self,
+        query: &str,
+        recent_paths: &[String],
+        limit: usize,
+    ) -> Vec<QuickOpenResult> {
+        let limit = limit.min(100);
+        if limit == 0 {
+            return vec![];
+        }
+        let mut recent_rank: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::with_capacity(recent_paths.len());
+        for (idx, path) in recent_paths.iter().enumerate() {
+            recent_rank.entry(path.as_str()).or_insert(idx);
+        }
         if query.trim().is_empty() {
-            return self
-                .notes
-                .iter()
-                .take(limit)
-                .map(|(path, note)| QuickOpenResult {
-                    path: path.clone(),
-                    title: note.title.clone(),
-                    title_matches: vec![],
-                    path_matches: vec![],
-                })
-                .collect();
+            let mut out = Vec::with_capacity(limit.min(self.notes.len()));
+            for path in recent_paths {
+                if out.len() >= limit {
+                    break;
+                }
+                if let Some(note) = self.notes.get(path.as_str())
+                    && !out.iter().any(|item: &QuickOpenResult| item.path == *path)
+                {
+                    out.push(QuickOpenResult {
+                        path: path.clone(),
+                        title: note.title.clone(),
+                        title_matches: vec![],
+                        path_matches: vec![],
+                    });
+                }
+            }
+            for (path, note) in &self.notes {
+                if out.len() >= limit {
+                    break;
+                }
+                if !recent_rank.contains_key(path.as_str()) {
+                    out.push(QuickOpenResult {
+                        path: path.clone(),
+                        title: note.title.clone(),
+                        title_matches: vec![],
+                        path_matches: vec![],
+                    });
+                }
+            }
+            return out;
         }
 
-        let query_chars: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+        let query_chars: Vec<char> = query.trim().chars().flat_map(char::to_lowercase).collect();
         if query_chars.is_empty() {
             return vec![];
         }
@@ -267,8 +362,13 @@ impl SearchIndex {
                 .into_iter()
                 .flatten()
                 .min_by(quick_candidate_order)?;
+                let recency = recent_rank
+                    .get(path.as_str())
+                    .copied()
+                    .unwrap_or(usize::MAX);
                 Some((
                     candidate,
+                    recency,
                     QuickOpenResult {
                         path: path.clone(),
                         title: note.title.clone(),
@@ -279,10 +379,12 @@ impl SearchIndex {
             })
             .collect::<Vec<_>>();
         results.sort_by(|a, b| {
-            quick_candidate_order(&a.0, &b.0).then_with(|| a.1.path.cmp(&b.1.path))
+            quick_candidate_order(&a.0, &b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.path.cmp(&b.2.path))
         });
         results.truncate(limit);
-        results.into_iter().map(|(_, result)| result).collect()
+        results.into_iter().map(|(_, _, result)| result).collect()
     }
 
     pub fn search(&self, query: &str, max_matches_per_note: usize) -> Vec<FullTextResult> {
@@ -632,6 +734,8 @@ fn build_text_matches(
     const CONTEXT_GRAPHEMES: usize = 30;
     let mut last_byte = 0usize;
     let mut last_utf16 = 0usize;
+    let mut last_line_byte = 0usize;
+    let mut last_line = 1u32;
     let mut utf16_at = |byte: usize| -> usize {
         if byte >= last_byte {
             last_utf16 += text[last_byte..byte].encode_utf16().count();
@@ -639,6 +743,22 @@ fn build_text_matches(
             last_utf16
         } else {
             utf16_offset(text, byte)
+        }
+    };
+    let mut line_at = |byte: usize| -> u32 {
+        if byte >= last_line_byte {
+            let newlines = text.as_bytes()[last_line_byte..byte]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count() as u32;
+            last_line += newlines;
+            last_line_byte = byte;
+            last_line
+        } else {
+            1 + text.as_bytes()[..byte]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count() as u32
         }
     };
     let matches = spans
@@ -650,6 +770,7 @@ fn build_text_matches(
             }
             let snippet_start = local_grapheme_back(text, span.start, CONTEXT_GRAPHEMES);
             let snippet_end = local_grapheme_forward(text, span.end, CONTEXT_GRAPHEMES);
+            let line = line_at(span.start);
             let start_utf16 = utf16_at(span.start);
             let end_utf16 = utf16_at(span.end);
             let snippet_start_utf16 =
@@ -657,8 +778,12 @@ fn build_text_matches(
             Some(TextMatch {
                 start: start_utf16 as u32,
                 length: (end_utf16 - start_utf16) as u32,
+                byte_start: span.start as u32,
+                byte_length: (span.end - span.start) as u32,
+                line,
                 snippet: text[snippet_start..snippet_end].to_owned(),
                 snippet_start: snippet_start_utf16 as u32,
+                snippet_byte_start: snippet_start as u32,
             })
         })
         .collect::<Option<Vec<_>>>()?;

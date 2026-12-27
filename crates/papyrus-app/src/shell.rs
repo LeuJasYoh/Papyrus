@@ -101,6 +101,14 @@ impl Render for Papyrus {
             }))
             .on_action(cx.listener(|this, _: &NewWindow, _, c| this.open_new_window(c)))
             .on_action(cx.listener(|this, _: &OpenQuickly, w, c| this.open_quick_open(w, c)))
+            .on_action(
+                cx.listener(|this, _: &QuickOpenUp, _, c| this.move_quick_open_selection(true, c)),
+            )
+            .on_action(
+                cx.listener(|this, _: &QuickOpenDown, _, c| {
+                    this.move_quick_open_selection(false, c)
+                }),
+            )
             .on_action(cx.listener(|this, _: &ReopenClosed, w, c| this.reopen_closed_file(w, c)))
             .on_action(cx.listener(|this, _: &OpenPreferences, w, c| this.open_preferences(w, c)))
             .on_action(cx.listener(|this, _: &OpenFolder, w, c| this.choose_folder_dialog(w, c)))
@@ -114,7 +122,7 @@ impl Render for Papyrus {
             .on_action(cx.listener(|this, _: &ShowFileTree, w, c| {
                 this.show_sidebar_mode(SidebarTab::Files, false, w, c)
             }))
-            .on_action(cx.listener(|this, _: &ShowSearch, w, c| this.show_find(w, c)))
+            .on_action(cx.listener(|this, _: &ShowSearch, w, c| this.open_workspace_search(w, c)))
             .on_action(cx.listener(|this, _: &SourceMode, w, c| this.toggle_source_mode(w, c)))
             .on_action(cx.listener(|this, _: &ToggleStatusBar, _, c| {
                 this.settings.show_status_bar = !this.settings.show_status_bar;

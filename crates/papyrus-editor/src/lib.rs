@@ -196,6 +196,10 @@ struct ScrollbarGeometry {
 
 pub struct Submit;
 impl EventEmitter<Submit> for Editor {}
+pub struct ArrowVertical {
+    pub up: bool,
+}
+impl EventEmitter<ArrowVertical> for Editor {}
 pub struct ZoomChanged(pub papyrus_theme::ViewZoom);
 impl EventEmitter<ZoomChanged> for Editor {}
 pub struct ContextMenuRequested(pub Point<Pixels>);

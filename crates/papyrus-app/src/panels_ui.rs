@@ -12,7 +12,8 @@ use papyrus_config::{SettingsMutation, SettingsReducer, SettingsStore, StoragePa
 use papyrus_core::Document;
 use papyrus_editor::Editor;
 use papyrus_workspace::{
-    quick_open::{QuickOpenCandidate, rank_candidates},
+    index::utf16_ranges_to_byte_ranges,
+    quick_open::fuzzy_score,
     replace::{SearchOptions, find_matches, replace_all_plan},
 };
 use std::ops::Range;
@@ -96,10 +97,21 @@ impl SearchDrawerState {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct QuickOpenItem {
+    pub path: PathBuf,
+    pub title: String,
+    pub subtitle: String,
+    pub title_matches: Vec<Range<usize>>,
+    pub path_matches: Vec<Range<usize>>,
+    pub is_recent: bool,
+}
+
 pub(super) struct QuickOpenState {
     pub open: bool,
     pub input: Entity<Editor>,
-    pub results: Vec<QuickOpenCandidate>,
+    pub results: Vec<QuickOpenItem>,
+    pub selected: usize,
 }
 
 impl QuickOpenState {
@@ -114,11 +126,15 @@ impl QuickOpenState {
             &input,
             window,
             |this, _, _: &papyrus_editor::Submit, w, cx| {
-                if let Some(first) = this.quick_open.results.first().cloned() {
-                    this.quick_open.open = false;
-                    this.open_path(first.path, w, cx);
-                    cx.notify();
-                }
+                this.accept_quick_open(w, cx);
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &input,
+            window,
+            |this, _, ev: &papyrus_editor::ArrowVertical, _, cx| {
+                this.move_quick_open_selection(ev.up, cx);
             },
         )
         .detach();
@@ -132,6 +148,7 @@ impl QuickOpenState {
             open: false,
             input,
             results: Vec::new(),
+            selected: 0,
         }
     }
 }
@@ -413,7 +430,19 @@ impl Papyrus {
                                     this.refresh_drawer_matches(cx);
                                 })),
                         )
-                        .child(div().text_xs().text_color(muted).child(count_text))
+                        .child(
+                            div()
+                                .id("search-count-hint")
+                                .text_xs()
+                                .text_color(muted)
+                                .when(self.editor.read(cx).document.is_large(), |d| {
+                                    d.cursor_pointer().on_click(cx.listener(|this, _, w, cx| {
+                                        this.close_search_drawer(w, cx);
+                                        this.show_find(w, cx);
+                                    }))
+                                })
+                                .child(count_text),
+                        )
                         .child(
                             div()
                                 .id("search-prev")
@@ -488,7 +517,14 @@ impl Papyrus {
 
     pub(super) fn open_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_menus(cx);
+        self.open_workspace_parent(window, cx);
+        self.sync_active_buffer_to_index(cx);
         self.quick_open.open = true;
+        self.quick_open.selected = 0;
+        let theme_id = self.active_theme;
+        self.quick_open.input.update(cx, |e, cx| {
+            e.set_theme(theme_id, cx);
+        });
         self.quick_open
             .input
             .read(cx)
@@ -498,7 +534,33 @@ impl Papyrus {
         cx.notify();
     }
 
+    pub(super) fn move_quick_open_selection(&mut self, up: bool, cx: &mut Context<Self>) {
+        if !self.quick_open.open || self.quick_open.results.is_empty() {
+            return;
+        }
+        let len = self.quick_open.results.len();
+        self.quick_open.selected = if up {
+            (self.quick_open.selected + len - 1) % len
+        } else {
+            (self.quick_open.selected + 1) % len
+        };
+        cx.notify();
+    }
+
+    pub(super) fn accept_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let idx = self
+            .quick_open
+            .selected
+            .min(self.quick_open.results.len().saturating_sub(1));
+        if let Some(item) = self.quick_open.results.get(idx).cloned() {
+            self.quick_open.open = false;
+            self.open_path(item.path, window, cx);
+            cx.notify();
+        }
+    }
+
     pub(super) fn refresh_quick_open(&mut self, cx: &mut Context<Self>) {
+        const QUICK_OPEN_LIMIT: usize = 20;
         let query = self
             .quick_open
             .input
@@ -506,25 +568,84 @@ impl Papyrus {
             .document
             .prefix(256)
             .unwrap_or_default();
-        let mut pool: Vec<(PathBuf, String)> = Vec::new();
+        let trimmed = query.trim();
+
+        // Map recent files into workspace-relative keys for FolderIndex boost.
+        let mut ws_recents: Vec<String> = Vec::new();
+        let mut ws_recent_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut external_recents: Vec<PathBuf> = Vec::new();
         for p in &self.session_state.recent_files {
-            let label = p
+            if let Some(rel) = self.workspace_rel_path(p) {
+                if ws_recent_set.insert(rel.clone()) {
+                    ws_recents.push(rel);
+                }
+            } else {
+                external_recents.push(p.clone());
+            }
+        }
+        // Also prioritize currently open tabs in recency order.
+        if let Some(p) = self.file.path()
+            && let Some(rel) = self.workspace_rel_path(p)
+            && ws_recent_set.insert(rel.clone())
+        {
+            ws_recents.insert(0, rel);
+        }
+
+        let mut results: Vec<QuickOpenItem> = Vec::with_capacity(QUICK_OPEN_LIMIT);
+        let mut seen_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+
+        if let Ok(guard) = self.workspace.index.read() {
+            for hit in guard.quick_open_with_recents(trimmed, &ws_recents, QUICK_OPEN_LIMIT) {
+                if let Some(abs) = self.workspace_abs_path(&hit.path) {
+                    let is_recent = ws_recent_set.contains(&hit.path);
+                    let title_matches = utf16_ranges_to_byte_ranges(&hit.title, &hit.title_matches);
+                    let path_matches = utf16_ranges_to_byte_ranges(&hit.path, &hit.path_matches);
+                    seen_paths.insert(abs.clone());
+                    results.push(QuickOpenItem {
+                        path: abs,
+                        title: hit.title,
+                        subtitle: hit.path,
+                        title_matches,
+                        path_matches,
+                        is_recent,
+                    });
+                }
+            }
+        }
+
+        // Merge recent files outside the active workspace root (or when no folder is open).
+        for p in external_recents {
+            if results.len() >= QUICK_OPEN_LIMIT {
+                break;
+            }
+            if seen_paths.contains(&p) {
+                continue;
+            }
+            let title = p
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| p.display().to_string());
-            pool.push((p.clone(), label));
-        }
-        for (_, entry) in &self.sidebar.entries {
-            if !entry.directory && !pool.iter().any(|(p, _)| p == &entry.path) {
-                let label = entry
-                    .path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| entry.path.display().to_string());
-                pool.push((entry.path.clone(), label));
+            let subtitle = p.display().to_string();
+            if trimmed.is_empty()
+                || fuzzy_score(trimmed, &title).is_some()
+                || fuzzy_score(trimmed, &subtitle).is_some()
+            {
+                seen_paths.insert(p.clone());
+                results.push(QuickOpenItem {
+                    path: p,
+                    title,
+                    subtitle,
+                    title_matches: Vec::new(),
+                    path_matches: Vec::new(),
+                    is_recent: true,
+                });
             }
         }
-        self.quick_open.results = rank_candidates(&query, &pool, 12);
+
+        self.quick_open.results = results;
+        if self.quick_open.selected >= self.quick_open.results.len() {
+            self.quick_open.selected = 0;
+        }
         cx.notify();
     }
 
@@ -533,14 +654,30 @@ impl Papyrus {
             return None;
         }
         let theme = papyrus_theme::preset(self.active_theme);
-        let bg = rgb(theme.page_bg.to_u32_rgb());
+        let bg = rgb(theme.popover_bg.to_u32_rgb());
         let surface = rgb(theme.surface_bg.to_u32_rgb());
         let border = rgb(theme.border_color.to_u32_rgb());
         let fg = rgb(theme.text_primary.to_u32_rgb());
         let muted = rgb(theme.text_muted.to_u32_rgb());
-        let hover_bg = rgb(theme.inline_code_bg.to_u32_rgb());
+        let hover_bg = rgb(theme.active_item_bg.to_u32_rgb());
+        let hover_fg = rgb(theme.active_item_fg.to_u32_rgb());
+        let accent = rgb(theme.link_color.to_u32_rgb());
 
         let results = self.quick_open.results.clone();
+        let selected = self.quick_open.selected;
+        let footer_hint = if self.workspace.scanning {
+            format!(
+                "后台索引中（已收录 {} 篇）…",
+                self.workspace.stats.indexed_files
+            )
+        } else if self.workspace.root.is_some() {
+            format!(
+                "工作区共 {} 篇 · ↑↓ 选择 · Enter 打开",
+                self.workspace.stats.indexed_files
+            )
+        } else {
+            "打开文件夹后自动收录全部文档 · ↑↓ 选择 · Enter 打开".into()
+        };
         Some(
             div()
                 .id("quick-open-backdrop")
@@ -561,8 +698,8 @@ impl Papyrus {
                 .child(
                     div()
                         .id("papyrus-quick-open")
-                        .w(px(420.))
-                        .max_h(px(380.))
+                        .w(px(480.))
+                        .max_h(px(420.))
                         .flex()
                         .flex_col()
                         .rounded_md()
@@ -607,19 +744,51 @@ impl Papyrus {
                                 })
                                 .children(results.into_iter().enumerate().map(|(i, item)| {
                                     let path = item.path.clone();
-                                    let sub = item.path.display().to_string();
+                                    let is_selected = i == selected;
+                                    let title_fg = if is_selected { hover_fg } else { fg };
+                                    let title_el =
+                                        crate::workspace_ui::index::render_highlighted_text(
+                                            &item.title,
+                                            &item.title_matches,
+                                            title_fg,
+                                            accent,
+                                        );
+                                    let sub_el =
+                                        crate::workspace_ui::index::render_highlighted_text(
+                                            &item.subtitle,
+                                            &item.path_matches,
+                                            muted,
+                                            accent,
+                                        );
                                     div()
                                         .id(("qo-item", i))
                                         .px_3()
                                         .py_2()
                                         .flex()
                                         .flex_col()
+                                        .gap(px(2.))
                                         .cursor_pointer()
+                                        .when(is_selected, |d| d.bg(hover_bg))
                                         .hover(move |s| s.bg(hover_bg))
-                                        .child(div().text_sm().child(item.display))
                                         .child(
-                                            div().text_xs().text_color(muted).truncate().child(sub),
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .text_sm()
+                                                .child(div().flex_1().min_w_0().child(title_el))
+                                                .when(item.is_recent, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_xs()
+                                                            .text_color(muted)
+                                                            .child("最近"),
+                                                    )
+                                                }),
                                         )
+                                        .child(div().text_xs().child(sub_el))
                                         .on_mouse_down(
                                             gpui::MouseButton::Left,
                                             cx.listener(move |this, _, w, cx| {
@@ -630,6 +799,17 @@ impl Papyrus {
                                             }),
                                         )
                                 })),
+                        )
+                        .child(
+                            div()
+                                .px_3()
+                                .py(px(5.))
+                                .bg(surface)
+                                .border_t_1()
+                                .border_color(border)
+                                .text_xs()
+                                .text_color(muted)
+                                .child(footer_hint),
                         ),
                 )
                 .into_any_element(),

@@ -3,8 +3,10 @@
 //! with [`papyrus_search::SearchIndex`] (incremental full-text search and quick-open).
 //!
 //! All workspace-relative paths accept either `/` or Windows `\` separators and
-//! are normalized to `/`.
+//! are normalized to `/`. Supports incremental disk sync alongside live unsaved
+//! document overlays so stale disk scans never overwrite newer in-memory edits.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
@@ -14,11 +16,28 @@ use papyrus_links::{
 };
 use papyrus_search::{FullTextResult, QuickOpenResult, SearchIndex};
 
+use crate::scanner::{FileFingerprint, ScanDelta, ScannedContent};
+
+/// Summary counters for the currently indexed workspace.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct WorkspaceIndexStats {
+    pub indexed_files: usize,
+    pub markdown_files: usize,
+    pub dirty_overlays: usize,
+    pub skipped_files: usize,
+    pub error_files: usize,
+}
+
 /// Combined link graph and full-text search index for an open folder.
 #[derive(Default)]
 pub struct FolderIndex {
     graph: KnowledgeIndex,
     search: SearchIndex,
+    fingerprints: HashMap<String, FileFingerprint>,
+    /// Live unsaved buffers keyed by normalized relative path -> monotonic revision.
+    dirty_overlays: HashMap<String, u64>,
+    skipped_files: usize,
+    error_files: usize,
 }
 
 impl FolderIndex {
@@ -37,6 +56,32 @@ impl FolderIndex {
         normalize_note_path(&rel.to_string_lossy())
     }
 
+    pub fn len(&self) -> usize {
+        self.search.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.search.is_empty()
+    }
+
+    pub fn stats(&self) -> WorkspaceIndexStats {
+        WorkspaceIndexStats {
+            indexed_files: self.search.len(),
+            markdown_files: self.graph.len(),
+            dirty_overlays: self.dirty_overlays.len(),
+            skipped_files: self.skipped_files,
+            error_files: self.error_files,
+        }
+    }
+
+    pub fn fingerprints_snapshot(&self) -> HashMap<String, FileFingerprint> {
+        self.fingerprints.clone()
+    }
+
+    pub fn is_dirty_overlay(&self, rel_path: &str) -> bool {
+        normalize_note_path(rel_path).is_some_and(|key| self.dirty_overlays.contains_key(&key))
+    }
+
     /// Insert or update a Markdown note in both the link graph and search index.
     pub fn upsert_markdown(&mut self, rel_path: &str, text: &str) -> Option<String> {
         let key = normalize_note_path(rel_path)?;
@@ -48,22 +93,132 @@ impl FolderIndex {
     /// Insert or update a companion plain-text file (indexed for search only).
     pub fn upsert_plain_text(&mut self, rel_path: &str, text: &str) -> Option<String> {
         let key = normalize_note_path(rel_path)?;
+        self.graph.remove(&key);
         self.search.upsert_plain_text(&key, text);
         Some(key)
     }
 
-    /// Remove a path from both indexes.
+    /// Synchronize an open editor buffer into the index.
+    ///
+    /// - Rejects stale updates whose `revision` is older than a previously
+    ///   recorded dirty overlay for the same path.
+    /// - When `is_dirty` is `true`, pins the path in `dirty_overlays` so
+    ///   subsequent background disk rescans never clobber unsaved edits.
+    /// - When `is_dirty` is `false` (e.g. just saved), clears the dirty pin
+    ///   while keeping the fresh text immediately searchable.
+    pub fn upsert_live_buffer(
+        &mut self,
+        rel_path: &str,
+        text: &str,
+        is_markdown: bool,
+        is_dirty: bool,
+        revision: u64,
+    ) -> Option<String> {
+        let key = normalize_note_path(rel_path)?;
+        if let Some(&prev_rev) = self.dirty_overlays.get(&key)
+            && revision < prev_rev
+        {
+            return Some(key);
+        }
+        if is_markdown {
+            self.graph.upsert(&key, text);
+            self.search.upsert(&key, text);
+        } else {
+            self.graph.remove(&key);
+            self.search.upsert_plain_text(&key, text);
+        }
+        if is_dirty {
+            self.dirty_overlays.insert(key.clone(), revision);
+        } else {
+            self.dirty_overlays.remove(&key);
+        }
+        Some(key)
+    }
+
+    /// Release an in-memory dirty overlay (for example when closing a dirty tab
+    /// without saving) and restore the disk version if provided, or remove the
+    /// entry if the file no longer exists on disk.
+    pub fn release_live_buffer(&mut self, rel_path: &str, disk_fallback: Option<(&str, bool)>) {
+        let Some(key) = normalize_note_path(rel_path) else {
+            return;
+        };
+        self.dirty_overlays.remove(&key);
+        match disk_fallback {
+            Some((text, true)) => {
+                self.graph.upsert(&key, text);
+                self.search.upsert(&key, text);
+            }
+            Some((text, false)) => {
+                self.graph.remove(&key);
+                self.search.upsert_plain_text(&key, text);
+            }
+            None => {
+                self.graph.remove(&key);
+                self.search.remove(&key);
+                self.fingerprints.remove(&key);
+            }
+        }
+    }
+
+    /// Apply an incremental disk scan delta while protecting all live dirty
+    /// overlays from being overwritten by stale disk contents.
+    pub fn apply_disk_delta(&mut self, delta: ScanDelta) {
+        if delta.is_final {
+            self.skipped_files = delta.skipped_files;
+            self.error_files = delta.error_files;
+        } else {
+            self.skipped_files = self.skipped_files.saturating_add(delta.skipped_files);
+            self.error_files = self.error_files.saturating_add(delta.error_files);
+        }
+        for file in delta.upserted {
+            self.fingerprints
+                .insert(file.rel_path.clone(), file.fingerprint);
+            if self.dirty_overlays.contains_key(&file.rel_path) {
+                continue;
+            }
+            match file.content {
+                ScannedContent::Markdown(text) => {
+                    self.graph.upsert(&file.rel_path, &text);
+                    self.search.upsert(&file.rel_path, &text);
+                }
+                ScannedContent::PlainText(text) => {
+                    self.graph.remove(&file.rel_path);
+                    self.search.upsert_plain_text(&file.rel_path, &text);
+                }
+                ScannedContent::PathOnly => {
+                    self.graph.remove(&file.rel_path);
+                    self.search.upsert_path_only(&file.rel_path);
+                }
+            }
+        }
+        for removed in delta.removed {
+            self.fingerprints.remove(&removed);
+            if self.dirty_overlays.contains_key(&removed) {
+                continue;
+            }
+            self.graph.remove(&removed);
+            self.search.remove(&removed);
+        }
+    }
+
+    /// Remove a path from both indexes and clear any dirty pin / fingerprint.
     pub fn remove(&mut self, rel_path: &str) {
         if let Some(key) = normalize_note_path(rel_path) {
             self.graph.remove(&key);
             self.search.remove(&key);
+            self.fingerprints.remove(&key);
+            self.dirty_overlays.remove(&key);
         }
     }
 
-    /// Clear all indexed files.
+    /// Clear all indexed files, fingerprints, and dirty overlays.
     pub fn clear(&mut self) {
         self.graph = KnowledgeIndex::new();
         self.search.clear();
+        self.fingerprints.clear();
+        self.dirty_overlays.clear();
+        self.skipped_files = 0;
+        self.error_files = 0;
     }
 
     pub fn graph(&self) -> &KnowledgeIndex {
@@ -76,6 +231,16 @@ impl FolderIndex {
 
     pub fn quick_open(&self, query: &str, limit: usize) -> Vec<QuickOpenResult> {
         self.search.quick_open(query, limit)
+    }
+
+    pub fn quick_open_with_recents(
+        &self,
+        query: &str,
+        recent_paths: &[String],
+        limit: usize,
+    ) -> Vec<QuickOpenResult> {
+        self.search
+            .quick_open_with_recents(query, recent_paths, limit)
     }
 
     pub fn full_text_search(
@@ -144,6 +309,7 @@ impl FolderIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scanner::ScannedFile;
 
     #[test]
     fn windows_backslash_paths_normalize_across_graph_and_search() {
@@ -171,6 +337,7 @@ mod tests {
         let hits = idx.full_text_search("核心内容", 5, 10, &cancel).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, "notes/plan.md");
+        assert_eq!(hits[0].matches[0].line, 3);
 
         let quick = idx.quick_open("指南", 10);
         assert_eq!(quick.len(), 1);
@@ -178,5 +345,78 @@ mod tests {
 
         // Parent traversal using Windows separators must be rejected.
         assert_eq!(FolderIndex::normalize_rel_path(r"..\outside.md"), None);
+    }
+
+    #[test]
+    fn dirty_overlay_blocks_stale_disk_overwrite_and_stale_revisions() {
+        let mut idx = FolderIndex::new();
+        idx.upsert_live_buffer("notes/a.md", "# 最新未保存内容\n[[目标]]", true, true, 10);
+        assert!(idx.is_dirty_overlay("notes/a.md"));
+
+        // Older live revision must be ignored
+        idx.upsert_live_buffer("notes/a.md", "# 过期版本", true, true, 5);
+        assert_eq!(
+            idx.search_index().text("notes/a.md"),
+            Some("# 最新未保存内容\n[[目标]]")
+        );
+
+        // Stale background disk delta must NOT overwrite dirty in-memory buffer
+        idx.apply_disk_delta(ScanDelta {
+            upserted: vec![ScannedFile {
+                rel_path: "notes/a.md".into(),
+                fingerprint: FileFingerprint {
+                    len: 12,
+                    modified_secs: 100,
+                    modified_nanos: 0,
+                    is_markdown: true,
+                },
+                content: ScannedContent::Markdown("# 磁盘旧内容".into()),
+            }],
+            removed: vec![],
+            skipped_files: 0,
+            error_files: 0,
+            total_discovered: 1,
+            is_final: true,
+        });
+        let cancel = AtomicBool::new(false);
+        assert_eq!(
+            idx.full_text_search("最新未保存内容", 5, 10, &cancel)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            idx.full_text_search("磁盘旧内容", 5, 10, &cancel)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Releasing dirty buffer restores disk content cleanly
+        idx.release_live_buffer("notes/a.md", Some(("# 磁盘旧内容", true)));
+        assert!(!idx.is_dirty_overlay("notes/a.md"));
+        assert_eq!(
+            idx.full_text_search("磁盘旧内容", 5, 10, &cancel)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn quick_open_with_recents_orders_recent_and_matches_cjk() {
+        let mut idx = FolderIndex::new();
+        idx.upsert_markdown("a.md", "# Alpha");
+        idx.upsert_markdown("中文/项目笔记.md", "# 项目笔记");
+        idx.upsert_markdown("z.md", "# Zeta");
+
+        let recents = vec!["z.md".to_string(), "中文/项目笔记.md".to_string()];
+        let empty = idx.quick_open_with_recents("", &recents, 10);
+        assert_eq!(empty[0].path, "z.md");
+        assert_eq!(empty[1].path, "中文/项目笔记.md");
+        assert_eq!(empty[2].path, "a.md");
+
+        let cjk = idx.quick_open_with_recents("项目", &recents, 10);
+        assert_eq!(cjk.len(), 1);
+        assert_eq!(cjk[0].path, "中文/项目笔记.md");
     }
 }

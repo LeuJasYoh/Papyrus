@@ -3,7 +3,11 @@ use super::*;
 
 impl Papyrus {
     pub(crate) fn start_watcher(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.watching || (self.file.path().is_none() && !self.sidebar.visible) {
+        if self.watching
+            || (self.file.path().is_none()
+                && !self.sidebar.visible
+                && self.workspace.root.is_none())
+        {
             return;
         }
         self.watching = true;
@@ -15,13 +19,17 @@ impl Papyrus {
                 let keep_watching = cx
                     .update(|w, cx| {
                         view.update(cx, |this, cx| {
-                            if this.file.path().is_none() && !this.sidebar.visible {
+                            if this.file.path().is_none()
+                                && !this.sidebar.visible
+                                && this.workspace.root.is_none()
+                            {
                                 this.poll_tree(cx);
                                 this.watching = false;
                                 return false;
                             }
                             this.refresh_outline(w, cx);
                             this.poll_tree(cx);
+                            this.poll_workspace_index(cx);
                             this.check_external(w, cx);
                             true
                         })

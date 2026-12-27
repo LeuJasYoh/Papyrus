@@ -28,6 +28,7 @@
 pub mod knowledge;
 pub mod quick_open;
 pub mod replace;
+pub mod scanner;
 
 pub use papyrus_links as links;
 pub use papyrus_search as index;
