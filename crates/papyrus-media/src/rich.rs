@@ -1,10 +1,58 @@
 //! Static rich content shared by live preview and the built-in exporters.
 //! Only pixels leave this module. Generated SVG never reaches an HTML sink.
 use image::RgbaImage;
+use ratex_layout::FallbackGlyphMetrics;
 use ratex_svg::{SvgColorSyntax, SvgOptions, render_to_svg_with_color_syntax};
 use ratex_types::{Color, MathStyle};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 mod mermaid;
+
+fn fallback_metrics_for(source: &str) -> Option<Arc<HashMap<char, FallbackGlyphMetrics>>> {
+    if source.is_ascii() {
+        return None;
+    }
+    static CACHE: OnceLock<Mutex<HashMap<char, FallbackGlyphMetrics>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = HashMap::new();
+    for ch in source.chars() {
+        if ch.is_ascii() || map.contains_key(&ch) {
+            continue;
+        }
+        if matches!(ch, '\u{200d}' | '\u{fe0e}' | '\u{fe0f}') {
+            map.insert(
+                ch,
+                FallbackGlyphMetrics {
+                    width: 0.0,
+                    height: 0.0,
+                    depth: 0.0,
+                },
+            );
+            continue;
+        }
+        let cached = cache.lock().ok().and_then(|g| g.get(&ch).copied());
+        let metrics = cached.or_else(|| {
+            let m = crate::diagram::measure_fallback_glyph_em(ch)?;
+            let fb = FallbackGlyphMetrics {
+                width: m.width,
+                height: m.height,
+                depth: m.depth,
+            };
+            if let Ok(mut guard) = cache.lock() {
+                if guard.len() >= 4096 {
+                    guard.clear();
+                }
+                guard.insert(ch, fb);
+            }
+            Some(fb)
+        });
+        if let Some(fb) = metrics {
+            map.insert(ch, fb);
+        }
+    }
+    (!map.is_empty()).then(|| Arc::new(map))
+}
 
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
 pub enum Kind {
@@ -21,10 +69,17 @@ pub fn fenced(info: &str, dialect: &papyrus_config::DialectOptions) -> Option<Ki
     }
 }
 
+pub(crate) fn math_svg_inline(source: &str, rgb: [u8; 3]) -> Option<String> {
+    math_svg(source, false, rgb)
+}
+
 fn math_svg(source: &str, display: bool, rgb: [u8; 3]) -> Option<String> {
     if source.len() > 8192 || source.matches('{').count() > 256 {
         return None;
     }
+    // Reject pathological non-brace nesting (\sqrt \sqrt ..., \begin{matrix}...)
+    // before entering the parser, protecting even `panic = "abort"` release builds.
+    crate::math::check_nesting_depth(source).ok()?;
     let nodes = ratex_parser::parse(source).ok()?;
     let [r, g, b] = rgb.map(|v| f32::from(v) / 255.);
     let options = ratex_layout::LayoutOptions {
@@ -36,9 +91,22 @@ fn math_svg(source: &str, display: bool, rgb: [u8; 3]) -> Option<String> {
         color: Color { r, g, b, a: 1. },
         ..Default::default()
     };
-    let root = ratex_layout::layout(&nodes, &options);
+    let root = if let Some(fallback) = fallback_metrics_for(source) {
+        ratex_layout::layout_with_fallback_metrics(&nodes, &options, fallback)
+    } else {
+        ratex_layout::layout(&nodes, &options)
+    };
     ratex_layout::validate_layout(&root).ok()?;
     let list = ratex_layout::to_display_list(&root);
+    if !list.width.is_finite()
+        || !list.height.is_finite()
+        || !list.depth.is_finite()
+        || list.width.abs() > 4096.0
+        || list.height.abs() > 4096.0
+        || list.depth.abs() > 4096.0
+    {
+        return None;
+    }
     if list.items.is_empty() || list.items.len() > 4096 {
         return None;
     }

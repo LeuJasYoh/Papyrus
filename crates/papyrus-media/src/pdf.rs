@@ -216,6 +216,26 @@ pub fn export_with_options(
     pdf.finish_and_commit(&title, target)
 }
 
+/// Lay out `source` into paginated A4 SVG page bodies (one entry per PDF page)
+/// without rasterizing to JPEG. Useful for deterministic page-by-page parity
+/// and visual regression checks.
+pub fn layout_page_svgs(
+    source: &str,
+    document: Option<&Path>,
+    dialect: &papyrus_config::DialectOptions,
+) -> io::Result<Vec<String>> {
+    if source.len() > MAX_SOURCE_BYTES {
+        return Err(invalid_input("markdown source exceeds the size limit"));
+    }
+    let blocks = parse_with_options(source, dialect)?;
+    let fontdb = system_fontdb();
+    let mut measurer = Measurer::new(fontdb);
+    let doc_dir = document
+        .and_then(|doc| doc.parent())
+        .and_then(|dir| fs::canonicalize(dir).ok());
+    paginate(&blocks, &mut measurer, doc_dir)
+}
+
 fn paginate(
     blocks: &[Block],
     measurer: &mut Measurer,
@@ -258,6 +278,7 @@ struct Style {
     italic: bool,
     code: bool,
     strike: bool,
+    highlight: bool,
     script: Option<Script>,
 }
 
@@ -798,30 +819,33 @@ fn expect_end(events: &mut Events<'_>, matches: impl Fn(&TagEnd) -> bool) -> io:
     }
 }
 
-/// Intraword scripts (H~2~O, x^2^) are plain text in pulldown-cmark.
-/// Only scan ordinary Markdown text, never code, URLs, math or HTML.
+/// Intraword scripts (H~2~O, x^2^) and highlights (==mark==) are plain text
+/// in pulldown-cmark. Only scan ordinary Markdown text, never code, URLs, math or HTML.
 fn push_markdown_text(out: &mut Vec<Inline>, text: &str, budget: &mut Budget) -> io::Result<()> {
     use papyrus_markdown::dialect_scan::{InlineExtKind, scan_text_extensions};
     let mut start = 0;
     if (budget.dialect.enable_subscript && text.contains('~'))
         || (budget.dialect.enable_superscript && text.contains('^'))
+        || (budget.dialect.enable_highlight && text.contains("=="))
     {
         for item in scan_text_extensions(text, &budget.dialect, true) {
-            let script = match item.kind {
-                InlineExtKind::Subscript => Script::Sub,
-                InlineExtKind::Superscript => Script::Super,
+            let style = match item.kind {
+                InlineExtKind::Subscript => Style {
+                    script: Some(Script::Sub),
+                    ..Style::default()
+                },
+                InlineExtKind::Superscript => Style {
+                    script: Some(Script::Super),
+                    ..Style::default()
+                },
+                InlineExtKind::Highlight => Style {
+                    highlight: true,
+                    ..Style::default()
+                },
                 _ => continue,
             };
             push_text(out, &text[start..item.full.start], Style::default(), budget)?;
-            push_text(
-                out,
-                &text[item.inner],
-                Style {
-                    script: Some(script),
-                    ..Style::default()
-                },
-                budget,
-            )?;
+            push_text(out, &text[item.inner], style, budget)?;
             start = item.full.end;
         }
     }
@@ -1368,6 +1392,7 @@ impl Paginator {
                 || spec.italic != base.italic
                 || spec.mono != base.mono
                 || style.strike
+                || style.highlight
                 || style.script.is_some();
             if styled {
                 svg.push_str("<tspan");
@@ -1400,6 +1425,9 @@ impl Paginator {
                 }
                 if style.strike {
                     svg.push_str(" text-decoration=\"line-through\"");
+                }
+                if style.highlight {
+                    svg.push_str(" fill=\"#854D0E\"");
                 }
                 svg.push('>');
             }
@@ -1482,7 +1510,9 @@ fn layout_blocks(
                         other => other.clone(),
                     })
                     .collect();
-                let lines = wrap_pieces(&tokenize(&inlines), base, flow.width, ctx.measurer)?;
+                let heading_pieces =
+                    tokenize_with_inline_math(&inlines, ctx, base, flow.width, line_height * 1.4)?;
+                let lines = wrap_pieces(&heading_pieces, base, flow.width, ctx.measurer)?;
                 let reserve = match blocks.get(index + 1) {
                     Some(Block::Paragraph(items)) => {
                         pending = match items.as_slice() {
@@ -1574,7 +1604,8 @@ fn layout_blocks(
                     } else {
                         "\u{2022}".to_string()
                     };
-                    paginator.ensure_space(BODY_LH)?;
+                    let item_min_space = first_item_min_height(item).min(CONTENT_H);
+                    paginator.ensure_space(item_min_space)?;
                     let marker_line = Line {
                         pieces: vec![(marker, Style::default())],
                         formulas: vec![],
@@ -1652,16 +1683,28 @@ fn layout_paragraph(
     flush_paragraph_run(paginator, ctx, flow, &run, base)
 }
 
-fn flush_paragraph_run(
-    paginator: &mut Paginator,
-    ctx: &mut LayoutCtx<'_>,
-    flow: Flow,
-    run: &[Inline],
-    base: FontSpec,
-) -> io::Result<()> {
-    if run.is_empty() {
-        return Ok(());
+fn first_item_min_height(item: &[Block]) -> f32 {
+    match item.first() {
+        Some(Block::Heading { level, .. }) => {
+            HEADING_SIZES[usize::from(level.saturating_sub(1)).min(5)] * 1.35 + 6.0
+        }
+        Some(Block::Code(_)) => CODE_LH + 4.0,
+        Some(Block::Table { .. }) => TABLE_LH * 2.0 + 4.0,
+        Some(Block::List { items, .. }) => items
+            .first()
+            .map_or(BODY_LH, |inner| first_item_min_height(inner)),
+        Some(Block::Quote(inner)) => first_item_min_height(inner),
+        _ => BODY_LH,
     }
+}
+
+fn tokenize_with_inline_math(
+    run: &[Inline],
+    ctx: &mut LayoutCtx<'_>,
+    base: FontSpec,
+    max_width: f32,
+    max_height: f32,
+) -> io::Result<Vec<Piece>> {
     let mut pieces = Vec::new();
     let mut start = 0;
     for (i, item) in run.iter().enumerate() {
@@ -1671,8 +1714,8 @@ fn flush_paragraph_run(
         {
             pieces.extend(tokenize(&run[start..i]));
             let scale = (base.size / 48.)
-                .min(flow.width / image.width() as f32)
-                .min((CONTENT_H - 8.) / image.height() as f32);
+                .min(max_width / image.width() as f32)
+                .min(max_height / image.height() as f32);
             pieces.push(Piece::Formula(std::sync::Arc::new(FormulaImage {
                 width: image.width() as f32 * scale,
                 height: image.height() as f32 * scale,
@@ -1683,6 +1726,20 @@ fn flush_paragraph_run(
         }
     }
     pieces.extend(tokenize(&run[start..]));
+    Ok(pieces)
+}
+
+fn flush_paragraph_run(
+    paginator: &mut Paginator,
+    ctx: &mut LayoutCtx<'_>,
+    flow: Flow,
+    run: &[Inline],
+    base: FontSpec,
+) -> io::Result<()> {
+    if run.is_empty() {
+        return Ok(());
+    }
+    let pieces = tokenize_with_inline_math(run, ctx, base, flow.width, CONTENT_H - 8.)?;
     let lines = wrap_pieces(&pieces, base, flow.width, ctx.measurer)?;
     for line in &lines {
         draw_line(paginator, flow, line, base, BODY_LH)?;
@@ -2034,52 +2091,75 @@ fn layout_table(
     // Measure the widest hard line using the same weight as the drawing pass.
     // Include both cell insets so fitting a word does not force a hard split.
     let header_base = FontSpec { bold: true, ..base };
+    let mut header_pieces: Vec<Vec<Piece>> = Vec::with_capacity(header.len());
+    for cell in header {
+        header_pieces.push(tokenize_with_inline_math(
+            cell,
+            ctx,
+            header_base,
+            flow.width,
+            TABLE_LH * 1.4,
+        )?);
+    }
+    let mut row_pieces: Vec<Vec<Vec<Piece>>> = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut cells: Vec<Vec<Piece>> = Vec::with_capacity(cols);
+        for col in 0..cols {
+            let empty: Vec<Inline> = Vec::new();
+            let cell = row.get(col).unwrap_or(&empty);
+            cells.push(tokenize_with_inline_math(
+                cell,
+                ctx,
+                base,
+                flow.width,
+                TABLE_LH * 1.4,
+            )?);
+        }
+        row_pieces.push(cells);
+    }
+
     let mut widths = vec![24.0f32; cols];
     let mut measure_cell =
-        |cell: &[Inline], col: usize, font: FontSpec, measurer: &mut Measurer| -> io::Result<()> {
+        |pieces: &[Piece], col: usize, font: FontSpec, measurer: &mut Measurer| -> io::Result<()> {
             let mut width = 0.0;
-            for piece in tokenize(cell) {
+            for piece in pieces {
                 match piece {
                     Piece::Text { text, style } => {
-                        width += measurer.width(&text, font.with_style(style))?;
+                        width += measurer.width(text, font.with_style(*style))?;
+                        widths[col] =
+                            widths[col].max((width * WIDTH_SAFETY).ceil() + 2.0 * CELL_PAD);
+                    }
+                    Piece::Formula(img) => {
+                        width += img.width;
                         widths[col] =
                             widths[col].max((width * WIDTH_SAFETY).ceil() + 2.0 * CELL_PAD);
                     }
                     Piece::Break => width = 0.0,
-                    Piece::Formula(_) => unreachable!("table tokenization uses math source"),
                 }
             }
             Ok(())
         };
-    for (col, cell) in header.iter().enumerate() {
-        measure_cell(cell, col, header_base, ctx.measurer)?;
+    for (col, pieces) in header_pieces.iter().enumerate() {
+        measure_cell(pieces, col, header_base, ctx.measurer)?;
     }
-    for row in rows {
-        for (col, cell) in row.iter().enumerate() {
-            measure_cell(cell, col, base, ctx.measurer)?;
+    for row in &row_pieces {
+        for (col, pieces) in row.iter().enumerate() {
+            measure_cell(pieces, col, base, ctx.measurer)?;
         }
     }
     fit_columns(&mut widths, flow.width);
 
-    let wrap_cell = |cell: &[Inline],
-                     col: usize,
-                     font: FontSpec,
-                     measurer: &mut Measurer|
-     -> io::Result<Vec<Line>> {
+    let mut header_lines: Vec<Vec<Line>> = Vec::with_capacity(header_pieces.len());
+    for (col, pieces) in header_pieces.iter().enumerate() {
         let inner = (widths[col] - 2.0 * CELL_PAD).max(8.0);
-        wrap_pieces(&tokenize(cell), font, inner, measurer)
-    };
-    let mut header_lines: Vec<Vec<Line>> = Vec::new();
-    for (col, cell) in header.iter().enumerate() {
-        header_lines.push(wrap_cell(cell, col, header_base, ctx.measurer)?);
+        header_lines.push(wrap_pieces(pieces, header_base, inner, ctx.measurer)?);
     }
-    let mut row_lines: Vec<Vec<Vec<Line>>> = Vec::new();
-    for row in rows {
-        let mut cells: Vec<Vec<Line>> = Vec::new();
-        for col in 0..cols {
-            let empty: Vec<Inline> = Vec::new();
-            let cell = row.get(col).unwrap_or(&empty);
-            cells.push(wrap_cell(cell, col, base, ctx.measurer)?);
+    let mut row_lines: Vec<Vec<Vec<Line>>> = Vec::with_capacity(row_pieces.len());
+    for row in &row_pieces {
+        let mut cells: Vec<Vec<Line>> = Vec::with_capacity(cols);
+        for (col, pieces) in row.iter().enumerate() {
+            let inner = (widths[col] - 2.0 * CELL_PAD).max(8.0);
+            cells.push(wrap_pieces(pieces, base, inner, ctx.measurer)?);
         }
         row_lines.push(cells);
     }

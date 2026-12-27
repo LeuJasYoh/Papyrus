@@ -1,5 +1,5 @@
 use super::*;
-use papyrus_media::diagram::{self, Item};
+use papyrus_media::diagram::{self, Marker, Primitive};
 use papyrus_typeset::math::{self, MathDraw};
 use pulldown_cmark::{CodeBlockKind, Event, Tag, TagEnd};
 use std::collections::HashMap;
@@ -8,6 +8,7 @@ use std::sync::{Mutex, OnceLock};
 const MAX_MATH_CACHE_ENTRIES: usize = 1024;
 const MAX_DIAGRAM_CACHE_ENTRIES: usize = 256;
 type MathLayoutMap = HashMap<(String, u32), Arc<math::MathLayout>>;
+type DiagramLayoutMap = HashMap<(String, bool), Arc<diagram::LaidOutDiagram>>;
 
 fn cached_math_layout(
     source: &str,
@@ -33,20 +34,26 @@ fn cached_math_layout(
     Some(computed)
 }
 
-fn cached_diagram_layout(source: &str) -> Option<Arc<diagram::Diagram>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Arc<diagram::Diagram>>>> = OnceLock::new();
+fn cached_diagram_layout(source: &str, dark: bool) -> Option<Arc<diagram::LaidOutDiagram>> {
+    static CACHE: OnceLock<Mutex<DiagramLayoutMap>> = OnceLock::new();
     let mutex = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (source.to_string(), dark);
     if let Ok(guard) = mutex.lock()
-        && let Some(hit) = guard.get(source)
+        && let Some(hit) = guard.get(&key)
     {
         return Some(hit.clone());
     }
-    let computed = Arc::new(diagram::layout(source)?);
+    let theme = if dark {
+        diagram::Theme::Dark
+    } else {
+        diagram::Theme::Light
+    };
+    let computed = Arc::new(diagram::layout_with_theme(source, theme)?);
     if let Ok(mut guard) = mutex.lock() {
         if guard.len() >= MAX_DIAGRAM_CACHE_ENTRIES {
             guard.clear();
         }
-        guard.insert(source.to_string(), computed.clone());
+        guard.insert(key, computed.clone());
     }
     Some(computed)
 }
@@ -315,6 +322,7 @@ fn native_formula(
     if source.len() > 8192 || source.matches('{').count() > 256 {
         return None;
     }
+    papyrus_media::math::check_nesting_depth(source).ok()?;
     let layout = mathglyph::layout(source, display).ok()?;
     if layout.width <= 0. || layout.total_height() <= 0. || layout.items().len() > 4096 {
         return None;
@@ -496,50 +504,43 @@ pub(super) fn formula_at(
         shapes,
     })
 }
-/// Vertical space reserved for the title above the separator in class/ER
-/// boxes that carry members or attributes (matches `papyrus_media::diagram`).
-const HEADER_BAND_HEIGHT: f32 = 32.0;
-/// Tolerance, in model pixels, when matching a header separator to its box.
-const HEADER_MATCH_TOLERANCE: f32 = 0.05;
-/// Whether an `Item::Rect` carries a class/ER table header: an arrowless
-/// horizontal `Item::Line` runs from `(x, y + 32)` to `(x + w, y + 32)`.
-///
-/// Pure geometry, so it can be tested against `diagram::layout` output without
-/// a GPUI window. `Item::Rect::label` stays the title; this only decides where
-/// the renderer centres it.
-fn rect_has_header(items: &[Item], x: f32, y: f32, w: f32) -> bool {
-    let separator_y = y + HEADER_BAND_HEIGHT;
-    let right = x + w;
-    let near = |a: f32, b: f32| (a - b).abs() <= HEADER_MATCH_TOLERANCE;
-    items.iter().any(|item| match item {
-        Item::Line {
-            x1,
-            y1,
-            x2,
-            y2,
-            arrow: false,
-        } => near(*y1, separator_y) && near(*y2, separator_y) && near(*x1, x) && near(*x2, right),
-        _ => false,
-    })
-}
-
-/// Model-space y of the label centre for a rect: the middle of the 32 px
-/// header band when the box has one, otherwise the middle of the whole box.
-fn rect_title_center_y(items: &[Item], x: f32, y: f32, w: f32, h: f32) -> f32 {
-    if rect_has_header(items, x, y, w) {
-        y + HEADER_BAND_HEIGHT / 2.0
-    } else {
-        y + h / 2.0
+fn diagram_rgba(color: diagram::Color) -> Rgba {
+    Rgba {
+        r: color.r.clamp(0.0, 1.0) as f32,
+        g: color.g.clamp(0.0, 1.0) as f32,
+        b: color.b.clamp(0.0, 1.0) as f32,
+        a: color.a.clamp(0.0, 1.0) as f32,
     }
 }
+
+fn push_arrowhead(
+    path: &mut PathBuilder,
+    from: (f32, f32),
+    to: (f32, f32),
+    p: &impl Fn(f32, f32) -> Point<Pixels>,
+) {
+    let dx = to.0 - from.0;
+    let dy = to.1 - from.1;
+    let length = (dx * dx + dy * dy).sqrt();
+    if length > 1e-3 {
+        let ux = dx / length;
+        let uy = dy / length;
+        let tip = p(to.0, to.1);
+        path.move_to(p(to.0 - 8. * ux + 3.5 * uy, to.1 - 8. * uy - 3.5 * ux));
+        path.line_to(tip);
+        path.line_to(p(to.0 - 8. * ux - 3.5 * uy, to.1 - 8. * uy + 3.5 * ux));
+    }
+}
+
 pub(super) fn mermaid(
     source: &str,
     span: Range<u64>,
     origin: Point<Pixels>,
     width: f32,
+    dark: bool,
     w: &Window,
 ) -> Option<Media> {
-    let diagram = cached_diagram_layout(source)?;
+    let diagram = cached_diagram_layout(source, dark)?;
     if !(diagram.width > 0.
         && diagram.height > 0.
         && diagram.width.is_finite()
@@ -553,123 +554,154 @@ pub(super) fn mermaid(
         size(px(diagram.width * factor), px(diagram.height * factor)),
     );
     let mut shapes = vec![];
-    let p = |x, y| point_at(origin, factor, x, y);
-    let colors = [0x58849f, 0x8aaf93, 0xd1a064, 0xc78282, 0x9383b4, 0x8c999e];
-    let mut sector = 0;
-    let header_centers: Vec<Option<f32>> = diagram
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            Item::Rect { x, y, w, h, .. } => {
-                if rect_has_header(&diagram.items, *x, *y, *w) {
-                    Some(Some(rect_title_center_y(&diagram.items, *x, *y, *w, *h)))
-                } else {
-                    Some(None)
-                }
-            }
-            _ => None,
-        })
-        .collect();
-    let mut rect_index = 0;
-    for item in &diagram.items {
-        match item {
-            Item::Rect {
-                x,
-                y,
-                w: width,
-                h,
-                label,
-            } => {
-                let x = *x;
-                let y = *y;
-                let width = *width;
-                let h = *h;
-                let b = Bounds::new(p(x, y), size(px(width * factor), px(h * factor)));
-                shapes.push(Draw::Rect(b, rgb(0x8c9da8)));
-                shapes.push(Draw::Rect(b.inset(px(1.)), rgb(0xf0f5f6)));
-                let lines = label.lines().collect::<Vec<_>>();
-                let font_size = (14. * factor).max(5.);
-                let center_y = match header_centers.get(rect_index).copied().flatten() {
-                    Some(center) => p(x, center).y,
-                    None => b.center().y,
-                };
-                rect_index += 1;
-                for (i, text) in lines.iter().enumerate() {
-                    let line = shape(w, text, font_size, false, rgb(0x242a34));
-                    let pos = point(
-                        b.center().x - line.width / 2.,
-                        center_y - px(lines.len() as f32 * font_size * 0.6)
-                            + px(i as f32 * font_size * 1.2),
+    let p = |x: f32, y: f32| point_at(origin, factor, x, y);
+
+    for primitive in &diagram.items {
+        match primitive {
+            Primitive::RoundedRect { rect, color, .. }
+            | Primitive::LabelBackground { rect, color, .. } => {
+                if color.a > 0.001 {
+                    let b = Bounds::new(
+                        p(rect.x as f32, rect.y as f32),
+                        size(
+                            px((rect.width as f32 * factor).max(1.)),
+                            px((rect.height as f32 * factor).max(1.)),
+                        ),
                     );
-                    shapes.push(Draw::Text(Box::new(line), pos, px(font_size * 1.2)));
+                    shapes.push(Draw::Rect(b, diagram_rgba(*color)));
                 }
             }
-            Item::Line {
-                x1,
-                y1,
-                x2,
-                y2,
-                arrow,
+            Primitive::GraphShape {
+                rect,
+                outline,
+                details,
+                fill,
+                stroke,
+                stroke_width,
+                ..
             } => {
-                let (x1, y1, x2, y2, arrow) = (*x1, *y1, *x2, *y2, *arrow);
-                let a = p(x1, y1);
-                let b = p(x2, y2);
-                let mut path = PathBuilder::stroke(px(1.4));
-                path.move_to(a);
-                path.line_to(b);
-                if arrow {
-                    let dx = x2 - x1;
-                    let dy = y2 - y1;
-                    let length = (dx * dx + dy * dy).sqrt();
-                    if length > 0. {
-                        let ux = dx / length;
-                        let uy = dy / length;
-                        path.move_to(p(x2 - 9. * ux + 4. * uy, y2 - 9. * uy - 4. * ux));
-                        path.line_to(b);
-                        path.line_to(p(x2 - 9. * ux - 4. * uy, y2 - 9. * uy + 4. * ux));
+                if fill.a > 0.001 {
+                    if outline.len() >= 3 {
+                        let mut fill_path = PathBuilder::fill();
+                        fill_path.move_to(p(outline[0].x as f32, outline[0].y as f32));
+                        for pt in &outline[1..] {
+                            fill_path.line_to(p(pt.x as f32, pt.y as f32));
+                        }
+                        fill_path.close();
+                        if let Ok(built) = fill_path.build() {
+                            shapes.push(Draw::Path(built, diagram_rgba(*fill)));
+                        }
+                    } else {
+                        let b = Bounds::new(
+                            p(rect.x as f32, rect.y as f32),
+                            size(
+                                px((rect.width as f32 * factor).max(1.)),
+                                px((rect.height as f32 * factor).max(1.)),
+                            ),
+                        );
+                        shapes.push(Draw::Rect(b, diagram_rgba(*fill)));
                     }
                 }
-                if let Ok(path) = path.build() {
-                    shapes.push(Draw::Path(path, rgb(0x536978)));
+                if stroke.a > 0.001 && *stroke_width > 0.0 {
+                    let sw = ((*stroke_width as f32) * factor).max(0.75);
+                    if outline.len() >= 2 {
+                        let mut stroke_path = PathBuilder::stroke(px(sw));
+                        stroke_path.move_to(p(outline[0].x as f32, outline[0].y as f32));
+                        for pt in &outline[1..] {
+                            stroke_path.line_to(p(pt.x as f32, pt.y as f32));
+                        }
+                        stroke_path.close();
+                        if let Ok(built) = stroke_path.build() {
+                            shapes.push(Draw::Path(built, diagram_rgba(*stroke)));
+                        }
+                    }
+                    for segment in details {
+                        if segment.len() >= 2 {
+                            let mut detail_path = PathBuilder::stroke(px(sw));
+                            detail_path.move_to(p(segment[0].x as f32, segment[0].y as f32));
+                            for pt in &segment[1..] {
+                                detail_path.line_to(p(pt.x as f32, pt.y as f32));
+                            }
+                            if let Ok(built) = detail_path.build() {
+                                shapes.push(Draw::Path(built, diagram_rgba(*stroke)));
+                            }
+                        }
+                    }
                 }
             }
-            Item::Text { x, y, text } => {
-                shapes.push(Draw::Text(
-                    Box::new(shape(w, text, 14. * factor, false, rgb(0x242a34))),
-                    p(*x, *y),
-                    px(18. * factor),
-                ));
+            Primitive::Line {
+                from,
+                to,
+                width: stroke_width,
+                color,
+            } => {
+                if color.a > 0.001 {
+                    let sw = ((*stroke_width as f32) * factor).max(0.75);
+                    let mut path = PathBuilder::stroke(px(sw));
+                    path.move_to(p(from.x as f32, from.y as f32));
+                    path.line_to(p(to.x as f32, to.y as f32));
+                    if let Ok(built) = path.build() {
+                        shapes.push(Draw::Path(built, diagram_rgba(*color)));
+                    }
+                }
             }
-            Item::Sector {
-                cx,
-                cy,
-                r,
+            Primitive::GraphPath {
+                points,
                 start,
                 end,
-                label,
+                color,
+                width: stroke_width,
+                ..
             } => {
-                let (cx, cy, r, start, end) = (*cx, *cy, *r, *start, *end);
-                let mut path = PathBuilder::fill();
-                path.move_to(p(cx, cy));
-                let count = (((end - start).abs() * 20.).ceil() as usize).clamp(2, 150);
-                for i in 0..=count {
-                    let theta = start + (end - start) * i as f32 / count as f32;
-                    path.line_to(p(cx + r * theta.cos(), cy + r * theta.sin()));
+                if color.a > 0.001 && points.len() >= 2 {
+                    let sw = ((*stroke_width as f32) * factor).max(0.75);
+                    let mut path = PathBuilder::stroke(px(sw));
+                    path.move_to(p(points[0].x as f32, points[0].y as f32));
+                    for pt in &points[1..] {
+                        path.line_to(p(pt.x as f32, pt.y as f32));
+                    }
+                    if *end != Marker::None {
+                        let prev = points[points.len() - 2];
+                        let last = points[points.len() - 1];
+                        push_arrowhead(
+                            &mut path,
+                            (prev.x as f32, prev.y as f32),
+                            (last.x as f32, last.y as f32),
+                            &p,
+                        );
+                    }
+                    if *start != Marker::None {
+                        let next = points[1];
+                        let first = points[0];
+                        push_arrowhead(
+                            &mut path,
+                            (next.x as f32, next.y as f32),
+                            (first.x as f32, first.y as f32),
+                            &p,
+                        );
+                    }
+                    if let Ok(built) = path.build() {
+                        shapes.push(Draw::Path(built, diagram_rgba(*color)));
+                    }
                 }
-                path.close();
-                if let Ok(path) = path.build() {
-                    shapes.push(Draw::Path(path, rgb(colors[sector % colors.len()])));
+            }
+            Primitive::Text(span) => {
+                if span.color.a > 0.001 && !span.text.is_empty() {
+                    let font_size = ((span.font_size as f32) * factor).max(5.);
+                    let line = shape(
+                        w,
+                        &span.text,
+                        font_size,
+                        span.font_weight >= 600,
+                        diagram_rgba(span.color),
+                    );
+                    let top_y = span.baseline.y as f32 - span.font_size as f32 * 0.85;
+                    shapes.push(Draw::Text(
+                        Box::new(line),
+                        p(span.baseline.x as f32, top_y),
+                        px(font_size * 1.25),
+                    ));
                 }
-                sector += 1;
-                let theta = (start + end) * 0.5;
-                let text = shape(w, label, 12. * factor, false, rgb(0x242a34));
-                let pos = p(cx + r * 0.65 * theta.cos(), cy + r * 0.65 * theta.sin());
-                let x = pos.x - text.width / 2.;
-                shapes.push(Draw::Text(
-                    Box::new(text),
-                    point(x, pos.y - px(6. * factor)),
-                    px(16. * factor),
-                ));
             }
         }
     }
@@ -742,11 +774,11 @@ pub(super) fn block_media_with_options(
 mod tests {
     use super::{
         BlockMedia, DelimiterGlyph, block_media, delimiter_glyph, delimiter_polylines,
-        large_delimiter, rect_has_header, rect_title_center_y,
+        large_delimiter,
     };
     use papyrus_core::Document;
     use papyrus_markdown::{BlockKind, ParsedDocument};
-    use papyrus_media::diagram::{self, Item};
+    use papyrus_media::diagram::{self, Primitive};
     use papyrus_typeset::math::{self, MathDraw};
     use pulldown_cmark::{Event, TagEnd};
     use std::sync::atomic::AtomicBool;
@@ -766,61 +798,6 @@ mod tests {
             .events
             .iter()
             .any(|e| matches!(&e.event, Event::DisplayMath(_)))
-    }
-
-    const GEOMETRY_EPSILON: f32 = 1e-3;
-
-    fn close(actual: f32, expected: f32) -> bool {
-        (actual - expected).abs() <= GEOMETRY_EPSILON
-    }
-
-    /// Bounds of the `Item::Rect` carrying `label`, which stays the box title.
-    fn rect_bounds(items: &[Item], label: &str) -> (f32, f32, f32, f32) {
-        items
-            .iter()
-            .find_map(|item| match item {
-                Item::Rect {
-                    x,
-                    y,
-                    w,
-                    h,
-                    label: rect_label,
-                } if rect_label == label => Some((*x, *y, *w, *h)),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("missing rect {label}"))
-    }
-
-    fn assert_header(items: &[Item], label: &str) {
-        let (x, y, w, h) = rect_bounds(items, label);
-        assert!(
-            rect_has_header(items, x, y, w),
-            "{label} must have a header separator"
-        );
-        let center = rect_title_center_y(items, x, y, w, h);
-        assert!(
-            close(center, y + 16.0),
-            "{label} title centre {center} should sit in the 32 px header band at {}",
-            y + 16.0
-        );
-        assert!(
-            center < y + h / 2.0,
-            "{label} title must move above the whole-box midpoint"
-        );
-    }
-
-    fn assert_no_header(items: &[Item], label: &str) {
-        let (x, y, w, h) = rect_bounds(items, label);
-        assert!(
-            !rect_has_header(items, x, y, w),
-            "{label} must not be treated as a class/ER table"
-        );
-        let center = rect_title_center_y(items, x, y, w, h);
-        assert!(
-            close(center, y + h / 2.0),
-            "{label} title centre {center} should stay at the whole-box midpoint {}",
-            y + h / 2.0
-        );
     }
 
     #[test]
@@ -979,189 +956,62 @@ mod tests {
     }
 
     #[test]
-    fn class_box_with_members_centres_title_in_header_band() {
-        let source = "classDiagram\nclass Animal {\n+int age\n+bark()\n}\n";
-        let diagram = diagram::layout(source).expect("class with members must lay out");
-        assert_header(&diagram.items, "Animal");
-        // The title stays in Rect.label and the members stay Item::Text rows.
-        let (_, y, _, h) = rect_bounds(&diagram.items, "Animal");
-        assert!(close(h, 32.0 + 2.0 * 20.0 + 10.0));
-        for member in ["+int age", "+bark()"] {
-            assert!(
-                diagram
-                    .items
-                    .iter()
-                    .any(|i| matches!(i, Item::Text { text, .. } if text == member)),
-                "missing member row {member}"
-            );
-        }
-        // The title line centred on the band (y + 16) ends above the separator
-        // at y + 32, and the first member row starts below it at y + 36.
-        let title_bottom = y + 16.0 + 14.0 * 1.2 / 2.0;
-        assert!(title_bottom < y + 32.0, "title must clear the separator");
-        let first_member_y = diagram
-            .items
-            .iter()
-            .find_map(|i| match i {
-                Item::Text { y: ty, text, .. } if text == "+int age" => Some(*ty),
-                _ => None,
-            })
-            .unwrap();
-        assert!(close(first_member_y, y + 32.0 + 4.0));
-        assert!(
-            title_bottom < first_member_y,
-            "title must clear the first row"
-        );
-    }
-
-    #[test]
-    fn class_box_without_members_keeps_whole_box_centring() {
-        let diagram =
-            diagram::layout("classDiagram\nclass Dog\n").expect("bare class must lay out");
-        assert_no_header(&diagram.items, "Dog");
-        let (x, y, w, h) = rect_bounds(&diagram.items, "Dog");
-        assert!(close(h, 36.0));
-        assert!(close(
-            rect_title_center_y(&diagram.items, x, y, w, h),
-            y + 18.0
-        ));
-    }
-
-    #[test]
-    fn er_entity_with_attributes_centres_title_in_header_band() {
-        let source = "erDiagram\nCUSTOMER {\nstring name PK\nstring email\n}\n";
-        let diagram = diagram::layout(source).expect("entity with attributes must lay out");
-        assert_header(&diagram.items, "CUSTOMER");
-        let (_, y, _, h) = rect_bounds(&diagram.items, "CUSTOMER");
-        assert!(close(h, 32.0 + 2.0 * 20.0 + 10.0));
-        let first_row_y = diagram
-            .items
-            .iter()
-            .find_map(|i| match i {
-                Item::Text { y: ty, text, .. } if text == "string name [PK]" => Some(*ty),
-                _ => None,
-            })
-            .expect("the first attribute row must still be emitted below the title");
-        assert!(close(first_row_y, y + 32.0 + 4.0));
-        let title_bottom = y + 16.0 + 14.0 * 1.2 / 2.0;
-        assert!(title_bottom < y + 32.0, "title must clear the separator");
-        assert!(title_bottom < first_row_y, "title must clear the first row");
-    }
-
-    #[test]
-    fn er_bare_entity_keeps_whole_box_centring() {
-        let diagram = diagram::layout("erDiagram\nCUSTOMER\n").expect("bare entity must lay out");
-        assert_no_header(&diagram.items, "CUSTOMER");
-        let (x, y, w, h) = rect_bounds(&diagram.items, "CUSTOMER");
-        assert!(close(h, 36.0));
-        assert!(close(
-            rect_title_center_y(&diagram.items, x, y, w, h),
-            y + 18.0
-        ));
-    }
-
-    #[test]
-    fn flowchart_and_mindmap_boxes_have_no_header_band() {
-        let flow =
-            diagram::layout("flowchart TD\n  A[Rectangle] --> B{Diamond}\n  B --> C((Circle))\n")
-                .expect("flowchart must lay out");
-        for label in ["Rectangle", "Diamond", "Circle"] {
-            assert_no_header(&flow.items, label);
-        }
-        let (_, _, rect_w, rect_h) = rect_bounds(&flow.items, "Rectangle");
-        let (_, _, diamond_w, diamond_h) = rect_bounds(&flow.items, "Diamond");
-        let (_, _, circle_w, circle_h) = rect_bounds(&flow.items, "Circle");
-        assert!(close(rect_h, 36.0), "flowchart box height {rect_h}");
-        assert!(
-            close(diamond_h, 60.0),
-            "flowchart diamond height {diamond_h}"
-        );
-        assert!(close(circle_w, circle_h), "flowchart circle must be square");
-        assert!(
-            rect_w > 0.0 && diamond_w > 0.0,
-            "flowchart shapes must have width"
-        );
-
-        let mind = diagram::layout("mindmap\nroot((Root))\n  Child A\n    Leaf\n  Child B\n")
-            .expect("mindmap must lay out");
-        for label in ["Root", "Child A", "Leaf", "Child B"] {
-            assert_no_header(&mind.items, label);
-        }
-    }
-
-    #[test]
-    fn other_diagram_kinds_have_no_header_band() {
-        // sequenceDiagram participants/notes, gantt bars/milestones and gitGraph
-        // commits are plain labelled boxes: their Rects never own a separator.
-        let sources = [
-            "sequenceDiagram\nparticipant A as Alice\nactor B\nA->>B: hello\nB-->>A: reply\nA->A: think\nNote over A: note\nNote right of A: right\nNote left of A: left",
-            "gantt\ntitle Plan\ndateFormat YYYY-MM-DD\nsection Build\nTask A :a1, 2024-01-01, 2024-01-10\nTask B :after a1, 3d\nMilestone :milestone, m1, 2024-01-20, 2024-01-20",
-            "gitGraph\ncommit\ncommit id: \"base\"\nbranch dev\ncheckout dev\ncommit\ncommit\ncheckout main\nmerge dev\ncommit",
+    fn native_diagram_scene_covers_class_er_and_extended_kinds() {
+        let cases = [
+            (
+                "classDiagram\nclass Animal {\n+int age\n+bark()\n}\n",
+                &["Animal", "age", "bark"][..],
+            ),
+            (
+                "erDiagram\nCUSTOMER {\nstring name PK\nstring email\n}\n",
+                &["CUSTOMER", "name", "email"][..],
+            ),
+            (
+                "flowchart TD\n  A[Rectangle] --> B{Diamond}\n  B --> C((Circle))\n",
+                &["Rectangle", "Diamond", "Circle"][..],
+            ),
+            (
+                "mindmap\nroot((Root))\n  Child A\n    Leaf\n  Child B\n",
+                &["Root", "Child A", "Leaf", "Child B"][..],
+            ),
+            (
+                "sequenceDiagram\nparticipant A as Alice\nactor B\nA->>B: hello\nB-->>A: reply",
+                &["Alice", "hello", "reply"][..],
+            ),
+            (
+                "gantt\ntitle Plan\ndateFormat YYYY-MM-DD\nsection Build\nTask A :a1, 2024-01-01, 2024-01-10",
+                &["Plan", "Task A"][..],
+            ),
+            (
+                "pie title Pets\n\"Dogs\" : 60\n\"Cats\" : 40",
+                &["Pets", "Dogs", "Cats"][..],
+            ),
+            (
+                "timeline\n2025 : Alpha\n2026 : Release",
+                &["2025", "Alpha", "2026"][..],
+            ),
         ];
-        for source in sources {
-            let diagram = diagram::layout(source).expect("diagram must lay out");
-            let mut rects = 0;
-            for item in &diagram.items {
-                if let Item::Rect { x, y, w, h, label } = item {
-                    rects += 1;
-                    assert!(
-                        !rect_has_header(&diagram.items, *x, *y, *w),
-                        "{label:?} in {source:?} must not have a header separator"
-                    );
-                    assert!(
-                        close(
-                            rect_title_center_y(&diagram.items, *x, *y, *w, *h),
-                            *y + *h / 2.0
-                        ),
-                        "{label:?} in {source:?} must stay whole-box centred"
-                    );
-                }
-            }
-            assert!(rects > 0, "sample must contain a rect: {source:?}");
-        }
-        // pie only emits sectors and text.
-        let pie = diagram::layout("pie title Pets\n\"Dogs\" : 60\n\"Cats\" : 40").unwrap();
-        assert!(
-            pie.items
+        for (source, expected_texts) in cases {
+            let laid_out =
+                diagram::layout(source).unwrap_or_else(|| panic!("layout failed: {source}"));
+            assert!(laid_out.width > 0.0 && laid_out.height > 0.0);
+            assert!(!laid_out.items.is_empty());
+            let rendered_text: String = laid_out
+                .items
                 .iter()
-                .all(|item| !matches!(item, Item::Rect { .. }))
-        );
-    }
-
-    #[test]
-    fn header_detection_requires_arrowless_separator_within_tolerance() {
-        let rect = Item::Rect {
-            x: 10.0,
-            y: 20.0,
-            w: 120.0,
-            h: 62.0,
-            label: "Box".into(),
-        };
-        let line = |x1, y1, x2, y2, arrow| Item::Line {
-            x1,
-            y1,
-            x2,
-            y2,
-            arrow,
-        };
-        // Tiny floating-point drift around (10, 52) -> (130, 52) still matches.
-        let drifted = vec![rect.clone(), line(10.02, 51.98, 129.97, 52.03, false)];
-        assert!(rect_has_header(&drifted, 10.0, 20.0, 120.0));
-        // Arrowed lines are graph edges, never a header separator.
-        let arrowed = vec![rect.clone(), line(10.0, 52.0, 130.0, 52.0, true)];
-        assert!(!rect_has_header(&arrowed, 10.0, 20.0, 120.0));
-        // The separator must stay close to y + 32 and span the full box width.
-        let shifted = vec![rect.clone(), line(10.0, 52.5, 130.0, 52.5, false)];
-        assert!(!rect_has_header(&shifted, 10.0, 20.0, 120.0));
-        let short = vec![rect.clone(), line(10.0, 52.0, 129.0, 52.0, false)];
-        assert!(!rect_has_header(&short, 10.0, 20.0, 120.0));
-        // With no separator the title stays at the whole-box midpoint.
-        let bare = std::slice::from_ref(&rect);
-        assert!(!rect_has_header(bare, 10.0, 20.0, 120.0));
-        assert!(close(
-            rect_title_center_y(bare, 10.0, 20.0, 120.0, 62.0),
-            51.0
-        ));
+                .filter_map(|p| match p {
+                    Primitive::Text(span) => Some(span.text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            for needle in expected_texts {
+                assert!(
+                    rendered_text.contains(needle),
+                    "missing {needle:?} in rendered scene for {source:?}: {rendered_text:?}"
+                );
+            }
+        }
     }
 
     fn measure_math(text: &str, size: f32) -> f32 {

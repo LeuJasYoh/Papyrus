@@ -14,6 +14,7 @@
 
 pub mod diagram;
 pub mod export;
+pub mod math;
 pub mod pdf;
 pub mod rich;
 pub mod vector;

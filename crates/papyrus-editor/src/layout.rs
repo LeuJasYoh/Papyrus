@@ -671,7 +671,14 @@ impl Editor {
                             )
                         })
                         .or_else(|| {
-                            rich_media::mermaid(&source, span.clone(), origin, width, window)
+                            rich_media::mermaid(
+                                &source,
+                                span.clone(),
+                                origin,
+                                width,
+                                theme.is_dark,
+                                window,
+                            )
                         }),
                 };
                 if let Some(media) = media {
