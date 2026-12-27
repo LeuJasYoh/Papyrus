@@ -27,7 +27,7 @@ fn preview_display(source: &str, dialect: &DialectOptions) -> String {
     let (_, proj, _) = prepare_preview(None, &snap, dialect, &cancel).unwrap();
     proj.blocks
         .iter()
-        .map(|b| b.display.as_str())
+        .map(|b| b.display())
         .collect::<Vec<_>>()
         .join("\n")
 }

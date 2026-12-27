@@ -572,7 +572,7 @@ fn parse_blocks(
                         let projected =
                             papyrus_markdown::html_block::project_html_block(&block, &raw);
                         let mut inlines = Vec::new();
-                        for line in projected.display.lines().filter(|s| !s.trim().is_empty()) {
+                        for line in projected.display().lines().filter(|s| !s.trim().is_empty()) {
                             if !inlines.is_empty() {
                                 inlines.push(Inline::Break);
                             }

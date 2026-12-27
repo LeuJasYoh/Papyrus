@@ -189,25 +189,21 @@ pub fn prepare_preview(
             && proj.blocks.len() == old.blocks.len()
     });
     if let Some((before, old, projection)) = previous {
-        let text = crate::read_source(before, cancel)?;
-        match reparse_text(
-            old,
-            &text,
-            snapshot,
-            &source,
-            cancel,
-            ParseMode::Dialect(dialect),
-        ) {
-            Ok(result) => {
-                let parsed = result.document;
-                let projection = crate::projection::project_reusing(
+        match try_fast_preview_reparse(before, old, projection, snapshot, &source, dialect, cancel)
+        {
+            Ok(Some((parsed, proj))) => return Ok((parsed, proj, source)),
+            Ok(None) => {
+                // Full-parse fallback still reuses unchanged projected blocks when safe.
+                let parsed = full()?;
+                let old_text = crate::read_source(before, cancel)?;
+                let proj = crate::projection::project_reusing(
                     &parsed,
                     &source,
                     dialect,
                     cancel,
-                    Some((old, projection, &text)),
+                    Some((old, projection, &old_text)),
                 )?;
-                return Ok((parsed, projection, source));
+                return Ok((parsed, proj, source));
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
             Err(_) => {}
@@ -216,6 +212,105 @@ pub fn prepare_preview(
     let parsed = full()?;
     let projection = crate::projection::project_with_dialect(&parsed, &source, dialect, cancel)?;
     Ok((parsed, projection, source))
+}
+
+/// Fast incremental path for `prepare_preview` that diffs `before` directly
+/// against `new_text` without allocating a full copy of the old snapshot, and
+/// splices both `ParsedDocument` and `Projection` in one coordinated pass.
+fn try_fast_preview_reparse(
+    before: &Snapshot,
+    old: &ParsedDocument,
+    prior: &crate::Projection,
+    new_snapshot: &Snapshot,
+    new_text: &str,
+    dialect: &papyrus_config::DialectOptions,
+    cancel: &AtomicBool,
+) -> io::Result<Option<(ParsedDocument, crate::Projection)>> {
+    check_cancel(cancel)?;
+    if before.len() != old.source_len || new_text.len() as u64 != new_snapshot.len() {
+        return Ok(None);
+    }
+    let Some((changed_start, old_changed_end, new_changed_end)) =
+        before.diff_with_str(new_text, cancel)?
+    else {
+        return Ok(None);
+    };
+    if changed_start == old_changed_end && changed_start == new_changed_end {
+        let mut document = old.clone();
+        document.version = new_snapshot.version();
+        document.content_id = new_snapshot.content_id();
+        let mut proj = prior.clone();
+        proj.version = new_snapshot.version();
+        proj.content_id = new_snapshot.content_id();
+        return Ok(Some((document, proj)));
+    }
+    if !old.references.is_empty() || old.has_footnotes {
+        return Ok(None);
+    }
+
+    let delta = new_text.len() as i64 - old.source_len as i64;
+    let Some(plan) = select_window_from_snapshot(
+        old,
+        before,
+        new_text,
+        changed_start,
+        old_changed_end,
+        delta,
+        cancel,
+    )?
+    else {
+        return Ok(None);
+    };
+    let new_window_end = (plan.we as i64 + delta) as u64;
+    let window_text = &new_text[plan.ws as usize..new_window_end as usize];
+    let old_window_text = before.read(plan.ws..plan.we)?;
+    let touches_display_math = old.blocks[plan.first].kind == BlockKind::DisplayMath
+        || old_window_text.contains("$$")
+        || window_text.contains("$$")
+        || old_window_text.contains("\\[")
+        || window_text.contains("\\[")
+        || old_window_text.contains("\\]")
+        || window_text.contains("\\]");
+    if touches_display_math
+        || crate::equations::window_requires_full_reparse(
+            &old_window_text,
+            window_text,
+            old.has_doc_macros,
+            old.has_eq_labels,
+        )
+    {
+        return Ok(None);
+    }
+
+    let mode = ParseMode::Dialect(dialect);
+    let window_document = Document::new(window_text);
+    let window_parsed = mode.parse_text(&window_document.snapshot(), window_text, cancel)?;
+    check_cancel(cancel)?;
+    if !window_parsed.references.is_empty()
+        || window_parsed.has_footnotes
+        || window_parsed.blocks.len() != 1
+        || window_parsed.blocks[0].kind != old.blocks[plan.first].kind
+        || window_parsed.blocks[0].source != (0..window_text.len() as u64)
+    {
+        return Ok(None);
+    }
+
+    let replaced_count = window_parsed.blocks.len();
+    let parsed = splice(old, &window_parsed, &plan, delta, new_snapshot, cancel)?;
+    let projection = crate::projection::project_window_splice(
+        &parsed,
+        new_text,
+        dialect,
+        prior,
+        crate::projection::WindowSplice {
+            first: plan.first,
+            last_exclusive: plan.last_exclusive,
+            replaced_count,
+            delta,
+        },
+        cancel,
+    )?;
+    Ok(Some((parsed, projection)))
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -339,7 +434,8 @@ fn reparse_text(
             && crate::equations::window_requires_full_reparse(
                 old_window_text,
                 window_text,
-                new_text,
+                old.has_doc_macros,
+                old.has_eq_labels,
             );
         if touches_display_math || needs_doc_math {
             return full_fallback(new_snapshot, new_text, cancel, mode);
@@ -355,6 +451,7 @@ fn reparse_text(
     // The isolated parse must have the same single block kind and cover
     // the entire selected window. Any unexpected structure takes the full path.
     if !window_parsed.references.is_empty()
+        || window_parsed.has_footnotes
         || window_parsed.blocks.len() != 1
         || window_parsed.blocks[0].kind != old.blocks[plan.first].kind
         || window_parsed.blocks[0].source != (0..window_text.len() as u64)
@@ -394,8 +491,10 @@ fn validate_old(
     };
     let mut source_cursor = 0u64;
     let mut event_cursor = 0usize;
-    for block in &old.blocks {
-        check_cancel(cancel)?;
+    for (block_idx, block) in old.blocks.iter().enumerate() {
+        if block_idx.is_multiple_of(4096) {
+            check_cancel(cancel)?;
+        }
         if block.source.start != source_cursor
             || block.source.start > block.source.end
             || block.source.end > old.source_len
@@ -594,9 +693,13 @@ fn select_window(
     delta: i64,
     cancel: &AtomicBool,
 ) -> io::Result<Option<WindowPlan>> {
-    for (index, block) in old.blocks.iter().enumerate() {
-        check_cancel(cancel)?;
-        if block.source.start > changed_start || block.source.end < changed_end {
+    check_cancel(cancel)?;
+    let start_idx = old.blocks.partition_point(|b| b.source.end < changed_start);
+    for (offset, block) in old.blocks[start_idx..].iter().enumerate() {
+        if block.source.start > changed_start {
+            break;
+        }
+        if block.source.end < changed_end {
             continue;
         }
         if !matches!(
@@ -622,25 +725,12 @@ fn select_window(
         let Some(after) = new_text.get(ws as usize..new_we as usize) else {
             continue;
         };
-        let Some(old_shape) = simple_line_shape(before) else {
-            continue;
-        };
-        if simple_line_shape(after) != Some(old_shape) {
-            continue;
-        }
-
-        // Complete blank lines isolate the selection on either side.
-        // They lie outside the changed window and therefore remain identical.
         let prefix = &old_text[..ws as usize];
         let suffix = &old_text[we as usize..];
-        if ws != 0 && !(prefix.ends_with("\n\n") || prefix.ends_with("\r\n\r\n")) {
+        if !isolated_block_eligible(before, after, ws, we, old.source_len, prefix, suffix) {
             continue;
         }
-        if we != old.source_len
-            && (old_shape.1.is_empty() || !(suffix.starts_with('\n') || suffix.starts_with("\r\n")))
-        {
-            continue;
-        }
+        let index = start_idx + offset;
         return Ok(Some(WindowPlan {
             first: index,
             last_exclusive: index + 1,
@@ -651,43 +741,126 @@ fn select_window(
     Ok(None)
 }
 
-/// Return the unchanged heading prefix and line ending of a simple line.
-/// Excluding Markdown punctuation and ASCII whitespace at either edge avoids
-/// changes to block recognition, link definitions, delimiters and indentation.
-fn simple_line_shape(text: &str) -> Option<(&str, &str)> {
-    let (line, ending) = if let Some(line) = text.strip_suffix("\r\n") {
-        (line, "\r\n")
-    } else if let Some(line) = text.strip_suffix('\n') {
-        (line, "\n")
-    } else {
-        (text, "")
-    };
-    let hashes = line.bytes().take_while(|&b| b == b'#').count();
-    let (prefix, body) = if hashes > 0 {
-        if hashes > 6 || line.as_bytes().get(hashes) != Some(&b' ') {
-            return None;
+/// Binary-search variant of [`select_window`] that reads only the touched
+/// block from `old_snapshot` and uses `new_text` for the identical prefix and
+/// suffix boundaries.
+fn select_window_from_snapshot(
+    old: &ParsedDocument,
+    old_snapshot: &Snapshot,
+    new_text: &str,
+    changed_start: u64,
+    changed_end: u64,
+    delta: i64,
+    cancel: &AtomicBool,
+) -> io::Result<Option<WindowPlan>> {
+    check_cancel(cancel)?;
+    let start_idx = old.blocks.partition_point(|b| b.source.end < changed_start);
+    for (offset, block) in old.blocks[start_idx..].iter().enumerate() {
+        if block.source.start > changed_start {
+            break;
         }
-        (&line[..hashes + 1], &line[hashes + 1..])
-    } else {
-        ("", line)
-    };
-    let first = body.chars().next()?;
-    if first.is_whitespace() || first.is_ascii_digit() || body.ends_with(' ') {
-        return None;
+        if block.source.end < changed_end {
+            continue;
+        }
+        if !matches!(
+            block.kind,
+            BlockKind::Container(TagEnd::Paragraph | TagEnd::Heading(_))
+        ) {
+            continue;
+        }
+
+        let ws = block.source.start;
+        let we = block.source.end;
+        let new_we = (we as i64 + delta) as u64;
+        if new_we < ws
+            || new_we > new_text.len() as u64
+            || we - ws > MAX_REPARSE_WINDOW
+            || new_we - ws > MAX_REPARSE_WINDOW
+        {
+            continue;
+        }
+        let Some(after) = new_text.get(ws as usize..new_we as usize) else {
+            continue;
+        };
+        let Ok(before) = old_snapshot.read(ws..we) else {
+            continue;
+        };
+        // `ws <= changed_start` and `we >= changed_end`, so `new_text[..ws]`
+        // and `new_text[new_we..]` are byte-identical to `old_text[..ws]` and
+        // `old_text[we..]`.
+        let prefix = &new_text[..ws as usize];
+        let suffix = &new_text[new_we as usize..];
+        if !isolated_block_eligible(&before, after, ws, we, old.source_len, prefix, suffix) {
+            continue;
+        }
+        let index = start_idx + offset;
+        return Ok(Some(WindowPlan {
+            first: index,
+            last_exclusive: index + 1,
+            ws,
+            we,
+        }));
     }
-    if body.contains("$$") {
-        return None;
-    }
-    if !body.chars().all(|ch| {
-        if ch.is_ascii() {
-            ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '.' | ',' | '!' | '?' | ';' | '$')
+    Ok(None)
+}
+
+/// Checks whether an edited top-level paragraph or heading remains strictly
+/// isolated from neighbouring blocks so an isolated full-parser pass produces
+/// byte-for-byte identical events to a whole-document parse.
+fn isolated_block_eligible(
+    before: &str,
+    after: &str,
+    ws: u64,
+    we: u64,
+    old_source_len: u64,
+    prefix: &str,
+    suffix: &str,
+) -> bool {
+    fn split_ending(text: &str) -> (&str, &'static str) {
+        if let Some(body) = text.strip_suffix("\r\n") {
+            (body, "\r\n")
+        } else if let Some(body) = text.strip_suffix('\n') {
+            (body, "\n")
         } else {
-            !ch.is_control() && !ch.is_whitespace()
+            (text, "")
         }
-    }) {
-        return None;
     }
-    Some((prefix, ending))
+    let (_, before_end) = split_ending(before);
+    let (after_body, after_end) = split_ending(after);
+
+    if after_body.is_empty() {
+        return false;
+    }
+    // Complete blank line isolation before the block.
+    if ws != 0 && !(prefix.ends_with("\n\n") || prefix.ends_with("\r\n\r\n")) {
+        return false;
+    }
+    // Complete blank line isolation after the block (preserving the separator).
+    if we != old_source_len
+        && (before_end.is_empty()
+            || after_end != before_end
+            || !(suffix.starts_with('\n') || suffix.starts_with("\r\n")))
+    {
+        return false;
+    }
+    // Leading space/tab could be absorbed into a preceding loose list across
+    // a blank line or become an indented code block.
+    if matches!(after_body.as_bytes().first(), Some(b' ' | b'\t')) {
+        return false;
+    }
+    // Reject YAML/TOML front-matter openers at byte offset 0.
+    if ws == 0 && (after_body.starts_with("---") || after_body.starts_with("+++")) {
+        return false;
+    }
+    // Footnote syntax requires whole-document definition resolution.
+    if after_body.contains("[^") {
+        return false;
+    }
+    // Any internal blank or whitespace-only line splits or alters block structure.
+    if after_body.split('\n').any(|line| line.trim().is_empty()) {
+        return false;
+    }
+    true
 }
 
 fn shift_pos(position: u64, delta: i64) -> io::Result<u64> {
@@ -809,6 +982,9 @@ fn splice(
         block_ids,
         references,
         math_diagnostics: old.math_diagnostics.clone(),
+        has_footnotes: old.has_footnotes || window.has_footnotes,
+        has_doc_macros: old.has_doc_macros,
+        has_eq_labels: old.has_eq_labels,
     })
 }
 
@@ -852,9 +1028,11 @@ fn merge_gaps(
     let mut result: Vec<Block> = Vec::with_capacity(blocks.len());
     let mut source_cursor = 0u64;
     let mut event_cursor = 0usize;
-    for block in blocks {
+    for (block_idx, block) in blocks.into_iter().enumerate() {
         let block_end = block.source.end;
-        check_cancel(cancel)?;
+        if block_idx.is_multiple_of(4096) {
+            check_cancel(cancel)?;
+        }
         if block.source.start != source_cursor
             || block.source.start > block.source.end
             || block.source.end > source_len
@@ -996,6 +1174,53 @@ mod tests {
         let text = "alpha\n\nbeta\n\ngamma\n";
         let (outcome, _) = run_case(text, 7..8, "B", false);
         assert_eq!(outcome.strategy, ReparseStrategy::Window { source: 7..12 });
+    }
+
+    #[test]
+    fn rich_paragraph_and_multiline_edits_hit_window_and_match_full() {
+        let text = concat!(
+            "# 标题\n\n",
+            "Writing **bold** and [link](file.md) with `code` and 中文。\n\n",
+            "第二段 *斜体* 第一行\n第二段 ~~删除~~ 第二行\n\n",
+            "尾段\n",
+        );
+        let at = text.find("Writing").unwrap() as u64 + 3;
+        let (outcome, _) = run_case(text, at..at, "字", true);
+        assert!(matches!(outcome.strategy, ReparseStrategy::Window { .. }));
+
+        let at2 = text.find("斜体").unwrap() as u64;
+        let (outcome2, _) = run_case(text, at2..at2 + 6, "强调", true);
+        assert!(matches!(outcome2.strategy, ReparseStrategy::Window { .. }));
+    }
+
+    #[test]
+    fn adversarial_block_boundary_edits_always_match_full() {
+        // Indenting a paragraph after a list across a blank line can fold it into the list.
+        let after_list = "- item\n\npara\n";
+        let at = after_list.find("para").unwrap() as u64;
+        let (outcome, _) = run_case(after_list, at..at, "  ", false);
+        assert_eq!(outcome.strategy, ReparseStrategy::Full);
+
+        // Turning a paragraph into a Setext heading must fall back to Full.
+        let setext = "hello\n\nworld\n";
+        let (outcome, _) = run_case(setext, 5..5, "\n---", false);
+        assert_eq!(outcome.strategy, ReparseStrategy::Full);
+
+        // Inserting an HTML block opener that spans blank lines must fall back to Full.
+        let html_open = "first\n\nsecond\n\nthird\n";
+        let at = html_open.find("second").unwrap() as u64;
+        let (outcome, _) = run_case(html_open, at..at, "<!-- ", false);
+        assert_eq!(outcome.strategy, ReparseStrategy::Full);
+
+        // Turning offset-0 paragraph into YAML front-matter must fall back to Full.
+        let front = "intro\n\nbody\n---\n";
+        let (outcome, _) = run_case(front, 0..5, "---", false);
+        assert_eq!(outcome.strategy, ReparseStrategy::Full);
+
+        // Inserting a footnote reference into a paragraph must fall back to Full.
+        let fn_ref = "para\n\nnext\n";
+        let (outcome, _) = run_case(fn_ref, 4..4, "[^1]", false);
+        assert_eq!(outcome.strategy, ReparseStrategy::Full);
     }
 
     #[test]

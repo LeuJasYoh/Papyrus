@@ -130,16 +130,18 @@ impl Pictures {
             self.prefetch.len() >= MAX_PREFETCH_KEYS
         };
         for block in &projection.blocks {
-            for link in &block.links {
-                if link.is_image && enqueue(&link.destination) {
-                    return;
+            if block.has_links() {
+                for dest in block.image_destinations() {
+                    if enqueue(dest) {
+                        return;
+                    }
                 }
             }
-            if block.kind
-                == papyrus_markdown::BlockKind::Container(pulldown_cmark::TagEnd::HtmlBlock)
-                || block.display.contains("<img")
+            if block.has_html_img()
+                || block.kind
+                    == papyrus_markdown::BlockKind::Container(pulldown_cmark::TagEnd::HtmlBlock)
             {
-                for line in block.display.lines() {
+                for line in block.display().lines() {
                     if let Some(spec) = preview::parse_standalone_html_img(line)
                         && enqueue(&spec.src)
                     {
@@ -585,7 +587,7 @@ mod tests {
         )
         .unwrap();
         let projected = papyrus_markdown::project(&parsed, &text).unwrap();
-        let image = &projected.blocks[0].links[0];
+        let image = projected.blocks[0].links().next().unwrap();
         assert!(image.is_image && image.destination.ends_with(".png"));
         let path = folder.join(&image.destination);
         let pixels = papyrus_media::thumbnail(&path, 100, 100).unwrap();

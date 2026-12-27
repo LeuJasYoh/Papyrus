@@ -390,7 +390,10 @@ mod tests {
         assert_eq!(grid.starts[1], text.find("| **").unwrap() as u64);
         let a = &grid.table.rows[1][0];
         assert_eq!(&text[a.start as usize..a.end as usize], "**中文**");
-        assert_eq!(grid.cells.block_at_source(a.start).unwrap().display, "中文");
+        assert_eq!(
+            grid.cells.block_at_source(a.start).unwrap().display(),
+            "中文"
+        );
         let b = grid.table.rows[1][1].clone();
         assert!(b.is_empty());
         assert_eq!(grid.table.locate(b.start), Some((1, 1)));

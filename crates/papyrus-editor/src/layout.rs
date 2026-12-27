@@ -733,14 +733,13 @@ impl Editor {
                 })
                 .and_then(|block| {
                     let link = block
-                        .links
-                        .iter()
+                        .links()
                         .find(|l| l.is_image && l.source.start >= at && l.source.end <= end)?;
                     let before = &text[..(link.source.start - at) as usize];
                     let after = &text[(link.source.end - at) as usize..];
                     (before.trim().is_empty() && after.trim().is_empty()).then(|| {
                         (
-                            link.destination.as_str(),
+                            link.destination,
                             pictures::ImageSizing::Auto,
                             link.source.start + 2,
                         )
@@ -749,9 +748,9 @@ impl Editor {
             let candidate = standalone_md_img.or_else(|| {
                 html_img
                     .as_ref()
-                    .map(|spec| (spec.src.as_str(), spec.sizing, at + 4))
+                    .map(|spec| (spec.src.clone(), spec.sizing, at + 4))
             });
-            if let Some((dest, sizing, hit_pos)) = candidate
+            if let Some((ref dest, sizing, hit_pos)) = candidate
                 && let Some(pic) = self.pictures.place_sized(
                     self.path.as_deref(),
                     dest,
@@ -1036,12 +1035,7 @@ impl Editor {
                     .get(p.blocks.partition_point(|b| b.source.end <= at))
             })
         {
-            let link_lo = block.links.partition_point(|l| l.source.start < at);
-            for link in block.links[link_lo..]
-                .iter()
-                .take_while(|l| l.source.start < end)
-                .filter(|l| l.is_image)
-            {
+            for link in block.image_links_in(at..end) {
                 if let Some(pic) = self.pictures.place(
                     self.path.as_deref(),
                     &link.destination,

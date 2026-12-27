@@ -798,19 +798,21 @@ impl Content {
                 let start = range.start as usize;
                 let end = range.end as usize;
                 let mut output = Vec::with_capacity(end - start);
-                let start_char = rope.byte_to_char(start);
-                let mut offset = rope.char_to_byte(start_char);
-                for ch in rope.chars_at(start_char) {
-                    if offset >= end {
+                if start == end {
+                    return Ok(output);
+                }
+                let (chunks, mut chunk_start, _, _) = rope.chunks_at_byte(start);
+                for chunk in chunks {
+                    let chunk_end = chunk_start + chunk.len();
+                    let lo = start.saturating_sub(chunk_start);
+                    let hi = (end - chunk_start).min(chunk.len());
+                    if lo < hi {
+                        output.extend_from_slice(&chunk.as_bytes()[lo..hi]);
+                    }
+                    chunk_start = chunk_end;
+                    if chunk_start >= end {
                         break;
                     }
-                    let mut buf = [0; 4];
-                    let bytes = ch.encode_utf8(&mut buf).as_bytes();
-                    let next = offset + bytes.len();
-                    output.extend_from_slice(
-                        &bytes[start.max(offset) - offset..end.min(next) - offset],
-                    );
-                    offset = next;
                 }
                 Ok(output)
             }
@@ -825,7 +827,10 @@ impl Content {
         if pos == 0 || pos == self.len() {
             return Ok(true);
         }
-        Ok(self.read_bytes(pos..pos + 1)?[0] & 0xc0 != 0x80)
+        match self {
+            Self::Rope(rope) => Ok(rope.byte(pos as usize) & 0xc0 != 0x80),
+            Self::Large(_) => Ok(self.read_bytes(pos..pos + 1)?[0] & 0xc0 != 0x80),
+        }
     }
 
     fn aligned_floor(&self, pos: u64) -> io::Result<u64> {
@@ -842,7 +847,12 @@ impl Content {
             return Ok(false);
         }
         if pos > 0 && pos < self.len() {
-            return Ok(self.read_bytes(pos - 1..pos + 1)? != b"\r\n");
+            return match self {
+                Self::Rope(rope) => {
+                    Ok(!(rope.byte(pos as usize - 1) == b'\r' && rope.byte(pos as usize) == b'\n'))
+                }
+                Self::Large(_) => Ok(self.read_bytes(pos - 1..pos + 1)? != b"\r\n"),
+            };
         }
         Ok(true)
     }
@@ -896,7 +906,89 @@ impl Snapshot {
         {
             return Err(invalid("range splits a character or exceeds the document"));
         }
+        if let Content::Rope(rope) = &self.content {
+            let start = range.start as usize;
+            let end = range.end as usize;
+            let mut out = String::with_capacity(end - start);
+            if start < end {
+                for chunk in rope.byte_slice(start..end).chunks() {
+                    out.push_str(chunk);
+                }
+            }
+            return Ok(out);
+        }
         String::from_utf8(self.content.read_bytes(range)?).map_err(|_| malformed())
+    }
+
+    /// Computes `(changed_start, self_changed_end, other_changed_end)` against
+    /// `other_text` without allocating a full copy of `self` when backed by a
+    /// `Rope`. Returns `Ok(None)` for large disk-backed snapshots.
+    pub fn diff_with_str(
+        &self,
+        other_text: &str,
+        cancel: &AtomicBool,
+    ) -> io::Result<Option<(u64, u64, u64)>> {
+        let Content::Rope(rope) = &self.content else {
+            return Ok(None);
+        };
+        let a_len = rope.len_bytes();
+        let b = other_text.as_bytes();
+        let limit = a_len.min(b.len());
+        let mut prefix = 0usize;
+        let mut scanned = 0usize;
+        for chunk in rope.chunks() {
+            if prefix >= limit {
+                break;
+            }
+            let cb = chunk.as_bytes();
+            let take = cb.len().min(limit - prefix);
+            let left = &cb[..take];
+            let right = &b[prefix..prefix + take];
+            if left != right {
+                prefix += left.iter().zip(right).take_while(|(x, y)| x == y).count();
+                break;
+            }
+            prefix += take;
+            scanned += take;
+            if scanned >= 65536 {
+                check_cancel(cancel)?;
+                scanned = 0;
+            }
+        }
+        let max_suffix = limit - prefix;
+        let mut suffix = 0usize;
+        scanned = 0;
+        let (mut rev_chunks, _, _, _) = rope.chunks_at_byte(a_len);
+        while suffix < max_suffix {
+            let Some(chunk) = rev_chunks.prev() else {
+                break;
+            };
+            let cb = chunk.as_bytes();
+            let take = cb.len().min(max_suffix - suffix);
+            let left = &cb[cb.len() - take..];
+            let right = &b[b.len() - suffix - take..b.len() - suffix];
+            if left != right {
+                suffix += left
+                    .iter()
+                    .zip(right)
+                    .rev()
+                    .take_while(|(x, y)| x == y)
+                    .count();
+                break;
+            }
+            suffix += take;
+            scanned += take;
+            if scanned >= 65536 {
+                check_cancel(cancel)?;
+                scanned = 0;
+            }
+        }
+        check_cancel(cancel)?;
+        Ok(Some((
+            prefix as u64,
+            (a_len - suffix) as u64,
+            (b.len() - suffix) as u64,
+        )))
     }
 
     /// Trim partial characters at either edge of a bounded view window.

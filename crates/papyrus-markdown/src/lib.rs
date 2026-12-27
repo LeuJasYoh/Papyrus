@@ -88,6 +88,9 @@ pub struct ParsedDocument {
     pub block_ids: Vec<BlockId>,
     pub references: Vec<ReferenceDefinition>,
     pub math_diagnostics: Vec<MathDiagnostic>,
+    pub(crate) has_footnotes: bool,
+    pub(crate) has_doc_macros: bool,
+    pub(crate) has_eq_labels: bool,
 }
 
 impl PartialEq for ParsedDocument {
@@ -293,6 +296,8 @@ fn parse_dialect_text(
         cancel,
     )?;
     if equations::document_needs_pass(text) {
+        parsed.has_doc_macros = equations::doc_has_macros(text);
+        parsed.has_eq_labels = equations::doc_has_eq_labels(text);
         let mut equations = equations::Equations::default();
         for (idx, e) in parsed.events.iter().enumerate() {
             check_cancel(cancel)?;
@@ -472,16 +477,25 @@ fn parse_with_options_raw(
     let mut blocks = Vec::new();
     let mut open: Option<OpenBlock> = None;
     let mut stack: Vec<TagEnd> = Vec::new();
+    let mut has_footnotes = false;
 
     let join = dialect.is_some_and(|d| d.enable_subscript || d.enable_superscript);
     for (event, range) in math_input::literal_runs(text, parser.by_ref(), join) {
-        check_cancel(cancel)?;
+        if events.len().is_multiple_of(4096) {
+            check_cancel(cancel)?;
+        }
         validate_range(&range, text)?;
         let event = if let Some(d) = dialect {
             math_input::adapt(text, d, event, range.clone())
         } else {
             event
         };
+        if matches!(
+            &event,
+            Event::Start(pulldown_cmark::Tag::FootnoteDefinition(_)) | Event::FootnoteReference(_)
+        ) {
+            has_footnotes = true;
+        }
         let start = range.start as u64;
         let end = range.end as u64;
         let index = events.len();
@@ -577,6 +591,9 @@ fn parse_with_options_raw(
         block_ids,
         references,
         math_diagnostics: Vec::new(),
+        has_footnotes,
+        has_doc_macros: false,
+        has_eq_labels: false,
     })
 }
 

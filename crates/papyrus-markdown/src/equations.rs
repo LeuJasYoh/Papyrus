@@ -108,12 +108,40 @@ pub(crate) fn document_needs_pass(text: &str) -> bool {
     .any(|needle| text.contains(needle))
 }
 
+/// Fast pre-filter: whether a document contains document-level macro definitions.
+pub(crate) fn doc_has_macros(text: &str) -> bool {
+    [
+        r"\newcommand",
+        r"\renewcommand",
+        r"\providecommand",
+        r"\DeclareMathOperator",
+        r"\def\",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
+/// Fast pre-filter: whether a document contains equation labels or numbered environments.
+pub(crate) fn doc_has_eq_labels(text: &str) -> bool {
+    [
+        r"\label{",
+        r"\begin{equation",
+        r"\begin{align",
+        r"\begin{gather",
+        r"\begin{eqnarray",
+        r"\begin{multline",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
 /// Fast pre-filter for incremental reparsing: whether an edit window requires
 /// falling back to a full-document pass so numbering or macros stay consistent.
 pub(crate) fn window_requires_full_reparse(
     old_window: &str,
     new_window: &str,
-    full_new_text: &str,
+    doc_macros: bool,
+    doc_labels: bool,
 ) -> bool {
     let touches_macro_or_eq = |s: &str| {
         [
@@ -135,24 +163,10 @@ pub(crate) fn window_requires_full_reparse(
     if touches_macro_or_eq(old_window) || touches_macro_or_eq(new_window) {
         return true;
     }
-    if (new_window.contains(r"\eqref{") || new_window.contains(r"\ref{"))
-        && (full_new_text.contains(r"\label{")
-            || full_new_text.contains(r"\begin{equation")
-            || full_new_text.contains(r"\begin{align")
-            || full_new_text.contains(r"\begin{gather"))
-    {
+    if doc_labels && (new_window.contains(r"\eqref{") || new_window.contains(r"\ref{")) {
         return true;
     }
-    let doc_has_macros = [
-        r"\newcommand",
-        r"\renewcommand",
-        r"\providecommand",
-        r"\DeclareMathOperator",
-        r"\def\",
-    ]
-    .iter()
-    .any(|needle| full_new_text.contains(needle));
-    doc_has_macros
+    doc_macros
         && (new_window.contains('$') || new_window.contains(r"\(") || new_window.contains(r"\["))
 }
 

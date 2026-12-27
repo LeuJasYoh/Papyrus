@@ -764,14 +764,13 @@ mod tests {
         let doc = Document::new(md);
         let parsed = parse(&doc.snapshot(), &AtomicBool::new(false)).unwrap();
         let block = project_html_block(&parsed.blocks[0], md);
-        assert!(block.display.contains("记录\n测量完成"));
+        assert!(block.display().contains("记录\n测量完成"));
         let split = block
-            .segments
-            .iter()
+            .segments()
             .find(|seg| &md[seg.source.start as usize..seg.source.end as usize] == "</summary>")
             .unwrap();
         assert_eq!(
-            &block.display[split.display.start as usize..split.display.end as usize],
+            &block.display()[split.display.start as usize..split.display.end as usize],
             "\n"
         );
     }
@@ -790,20 +789,21 @@ mod tests {
         assert_eq!(html_blocks.len(), 3);
 
         let p0 = project_html_block(html_blocks[0], md);
-        assert!(p0.display.contains("▸ 标题"));
-        assert!(p0.display.contains("重点"));
+        assert!(p0.display().contains("▸ 标题"));
+        assert!(p0.display().contains("重点"));
         assert!(
-            p0.styles
+            p0.styles()
                 .iter()
                 .any(|s| s.style == Style::ForegroundColor(0xDC2626))
         );
 
         let p1 = project_html_block(html_blocks[1], md);
-        assert!(p1.display.trim().is_empty());
+        assert!(p1.display().trim().is_empty());
 
         let p2 = project_html_block(html_blocks[2], md);
-        assert_eq!(p2.links.len(), 1);
-        assert!(p2.links[0].is_image);
-        assert_eq!(p2.links[0].destination, "a.png");
+        let p2_links: Vec<_> = p2.links().collect();
+        assert_eq!(p2_links.len(), 1);
+        assert!(p2_links[0].is_image);
+        assert_eq!(p2_links[0].destination, "a.png");
     }
 }

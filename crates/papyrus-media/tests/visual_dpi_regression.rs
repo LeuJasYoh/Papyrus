@@ -102,7 +102,7 @@ fn preview_html_and_pdf_preserve_full_content_and_embedded_media() {
     let preview_text: String = proj
         .blocks
         .iter()
-        .map(|b| b.display.as_str())
+        .map(|b| b.display())
         .collect::<Vec<_>>()
         .join("\n");
     for needle in [

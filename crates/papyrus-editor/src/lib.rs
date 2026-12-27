@@ -648,7 +648,7 @@ impl Editor {
                 if block.source.start >= range.end {
                     break;
                 }
-                for link in &block.links {
+                for link in block.links() {
                     if !link.text_source.is_empty()
                         && range.start <= link.text_source.start
                         && range.end >= link.text_source.end

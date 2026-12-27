@@ -22,8 +22,8 @@ use papyrus_core::Affinity;
 use pulldown_cmark::{Event, HeadingLevel, LinkType, Tag, TagEnd};
 use std::io;
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// How a source span relates to its display span inside a block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,20 +127,108 @@ pub struct InlineSpan {
     pub depth: usize,
 }
 
-/// A projected top-level block: display text plus its local source map.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LocalSegment {
+    kind: SegmentKind,
+    rel_source: Range<u32>,
+    display: Range<u32>,
+}
+
+impl LocalSegment {
+    #[inline]
+    fn to_global(&self, base: u64) -> Segment {
+        Segment {
+            kind: self.kind,
+            source: (base + self.rel_source.start as u64)..(base + self.rel_source.end as u64),
+            display: self.display.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
+struct LocalLinkSpan {
+    link_type: LinkType,
+    destination: String,
+    title: String,
+    reference: String,
+    rel_source: Range<u32>,
+    rel_text_source: Range<u32>,
+    display: Range<u32>,
+    is_image: bool,
+}
+
+impl LocalLinkSpan {
+    #[inline]
+    fn to_global(&self, base: u64) -> LinkSpan {
+        LinkSpan {
+            link_type: self.link_type,
+            destination: self.destination.clone(),
+            title: self.title.clone(),
+            reference: self.reference.clone(),
+            source: (base + self.rel_source.start as u64)..(base + self.rel_source.end as u64),
+            text_source: (base + self.rel_text_source.start as u64)
+                ..(base + self.rel_text_source.end as u64),
+            display: self.display.clone(),
+            is_image: self.is_image,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LocalInlineSpan {
+    style: Style,
+    rel_source: Range<u32>,
+    display: Range<u32>,
+    rel_open: Range<u32>,
+    rel_close: Range<u32>,
+    depth: usize,
+}
+
+impl LocalInlineSpan {
+    #[inline]
+    fn to_global(&self, base: u64) -> InlineSpan {
+        InlineSpan {
+            style: self.style,
+            source: (base + self.rel_source.start as u64)..(base + self.rel_source.end as u64),
+            display: self.display.clone(),
+            open_delimiter: (base + self.rel_open.start as u64)..(base + self.rel_open.end as u64),
+            close_delimiter: (base + self.rel_close.start as u64)
+                ..(base + self.rel_close.end as u64),
+            depth: self.depth,
+        }
+    }
+}
+
+/// Offset-independent payload of a projected block, shared across incremental
+/// edits via `Arc` so shifting suffix blocks after an edit is O(1) with zero
+/// String or Vec allocations.
+#[derive(Debug, Clone, PartialEq)]
+struct ProjectedBlockBody {
+    display: String,
+    segments: Vec<LocalSegment>,
+    styles: Vec<StyleRun>,
+    /// Monotonic prefix maximum of `styles[..=i].display.end` for O(log S) clipping.
+    style_prefix_max_end: Vec<u32>,
+    links: Vec<LocalLinkSpan>,
+    inlines: Vec<LocalInlineSpan>,
+    has_html_img: bool,
+}
+
+/// A projected top-level block: display text plus its local source map.
+#[derive(Debug, Clone)]
 pub struct ProjectedBlock {
     pub kind: BlockKind,
     /// Global source range covered by this block (tiles the document).
     pub source: Range<u64>,
-    /// The rendered display text for this block.
-    pub display: String,
-    pub segments: Vec<Segment>,
-    pub styles: Vec<StyleRun>,
-    /// Monotonic prefix maximum of `styles[..=i].display.end` for O(log S) clipping.
-    style_prefix_max_end: Vec<u32>,
-    pub links: Vec<LinkSpan>,
-    pub inlines: Vec<InlineSpan>,
+    body: Arc<ProjectedBlockBody>,
+}
+
+impl PartialEq for ProjectedBlock {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.source == other.source
+            && (Arc::ptr_eq(&self.body, &other.body) || *self.body == *other.body)
+    }
 }
 
 impl ProjectedBlock {
@@ -153,6 +241,7 @@ impl ProjectedBlock {
         links: Vec<LinkSpan>,
         inlines: Vec<InlineSpan>,
     ) -> Self {
+        let base = source.start;
         styles.sort_by_key(|run| (run.display.start, run.display.end));
         let mut style_prefix_max_end = Vec::with_capacity(styles.len());
         let mut running_max = 0u32;
@@ -160,44 +249,200 @@ impl ProjectedBlock {
             running_max = running_max.max(run.display.end);
             style_prefix_max_end.push(running_max);
         }
+        let local_segments = segments
+            .into_iter()
+            .map(|s| LocalSegment {
+                kind: s.kind,
+                rel_source: (s.source.start.saturating_sub(base) as u32)
+                    ..(s.source.end.saturating_sub(base) as u32),
+                display: s.display,
+            })
+            .collect();
+        let local_links = links
+            .into_iter()
+            .map(|l| LocalLinkSpan {
+                link_type: l.link_type,
+                destination: l.destination,
+                title: l.title,
+                reference: l.reference,
+                rel_source: (l.source.start.saturating_sub(base) as u32)
+                    ..(l.source.end.saturating_sub(base) as u32),
+                rel_text_source: (l.text_source.start.saturating_sub(base) as u32)
+                    ..(l.text_source.end.saturating_sub(base) as u32),
+                display: l.display,
+                is_image: l.is_image,
+            })
+            .collect();
+        let local_inlines = inlines
+            .into_iter()
+            .map(|i| LocalInlineSpan {
+                style: i.style,
+                rel_source: (i.source.start.saturating_sub(base) as u32)
+                    ..(i.source.end.saturating_sub(base) as u32),
+                display: i.display,
+                rel_open: (i.open_delimiter.start.saturating_sub(base) as u32)
+                    ..(i.open_delimiter.end.saturating_sub(base) as u32),
+                rel_close: (i.close_delimiter.start.saturating_sub(base) as u32)
+                    ..(i.close_delimiter.end.saturating_sub(base) as u32),
+                depth: i.depth,
+            })
+            .collect();
+        let has_html_img = display.contains("<img");
         Self {
             kind,
             source,
-            display,
-            segments,
-            styles,
-            style_prefix_max_end,
-            links,
-            inlines,
+            body: Arc::new(ProjectedBlockBody {
+                display,
+                segments: local_segments,
+                styles,
+                style_prefix_max_end,
+                links: local_links,
+                inlines: local_inlines,
+                has_html_img,
+            }),
         }
     }
 
-    /// Returns a slice of `self.styles` containing every `StyleRun` that may
+    #[inline]
+    pub fn display(&self) -> &str {
+        &self.body.display
+    }
+
+    #[inline]
+    pub fn styles(&self) -> &[StyleRun] {
+        &self.body.styles
+    }
+
+    #[inline]
+    pub fn has_html_img(&self) -> bool {
+        self.body.has_html_img
+    }
+
+    #[inline]
+    pub fn has_links(&self) -> bool {
+        !self.body.links.is_empty()
+    }
+
+    #[inline]
+    pub fn segment_count(&self) -> usize {
+        self.body.segments.len()
+    }
+
+    pub fn segments(&self) -> impl ExactSizeIterator<Item = Segment> + DoubleEndedIterator + '_ {
+        let base = self.source.start;
+        self.body.segments.iter().map(move |s| s.to_global(base))
+    }
+
+    /// Segments whose global source range overlaps `range` (plus boundary matches
+    /// where `seg.source.end >= range.start` and `seg.source.start < range.end`),
+    /// found in O(log S) time.
+    pub fn segments_overlapping(
+        &self,
+        range: Range<u64>,
+    ) -> impl ExactSizeIterator<Item = Segment> + DoubleEndedIterator + '_ {
+        let base = self.source.start;
+        let rel_start = range.start.saturating_sub(base).min(u32::MAX as u64) as u32;
+        let rel_end = range.end.saturating_sub(base).min(u32::MAX as u64) as u32;
+        let begin = self
+            .body
+            .segments
+            .partition_point(|s| s.rel_source.end < rel_start);
+        let mut end = begin;
+        while end < self.body.segments.len() && self.body.segments[end].rel_source.start < rel_end {
+            end += 1;
+        }
+        self.body.segments[begin..end]
+            .iter()
+            .map(move |s| s.to_global(base))
+    }
+
+    /// Global source start of the first non-hidden segment (or `self.source.start`).
+    pub fn first_visible_source(&self) -> u64 {
+        self.body
+            .segments
+            .iter()
+            .find(|s| s.kind != SegmentKind::Hidden)
+            .map_or(self.source.start, |s| {
+                self.source.start + s.rel_source.start as u64
+            })
+    }
+
+    /// Global source end of the last non-hidden segment (or `self.source.end`).
+    pub fn last_visible_source(&self) -> u64 {
+        self.body
+            .segments
+            .iter()
+            .rev()
+            .find(|s| s.kind != SegmentKind::Hidden)
+            .map_or(self.source.end, |s| {
+                self.source.start + s.rel_source.end as u64
+            })
+    }
+
+    pub fn links(&self) -> impl ExactSizeIterator<Item = LinkSpan> + '_ {
+        let base = self.source.start;
+        self.body.links.iter().map(move |l| l.to_global(base))
+    }
+
+    /// Image links whose global source start falls in `range`, found in O(log L) time.
+    pub fn image_links_in(&self, range: Range<u64>) -> impl Iterator<Item = LinkSpan> + '_ {
+        let base = self.source.start;
+        let rel_start = range.start.saturating_sub(base).min(u32::MAX as u64) as u32;
+        let rel_end = range.end.saturating_sub(base).min(u32::MAX as u64) as u32;
+        let lo = self
+            .body
+            .links
+            .partition_point(|l| l.rel_source.start < rel_start);
+        self.body.links[lo..]
+            .iter()
+            .take_while(move |l| l.rel_source.start < rel_end)
+            .filter(|l| l.is_image)
+            .map(move |l| l.to_global(base))
+    }
+
+    /// Destination URLs of all image links in this block without allocating `LinkSpan`s.
+    pub fn image_destinations(&self) -> impl Iterator<Item = &str> + '_ {
+        self.body
+            .links
+            .iter()
+            .filter(|l| l.is_image)
+            .map(|l| l.destination.as_str())
+    }
+
+    pub fn inlines(&self) -> impl ExactSizeIterator<Item = InlineSpan> + '_ {
+        let base = self.source.start;
+        self.body.inlines.iter().map(move |i| i.to_global(base))
+    }
+
+    /// Returns a slice of `self.styles()` containing every `StyleRun` that may
     /// overlap `range` (found in O(log S) time). Callers should still check
     /// `run.display.start < range.end && run.display.end > range.start` on the
     /// returned small slice.
     pub fn styles_overlapping(&self, range: Range<u32>) -> &[StyleRun] {
-        if self.styles.is_empty() || range.start >= range.end {
+        if self.body.styles.is_empty() || range.start >= range.end {
             return &[];
         }
         let start = self
+            .body
             .style_prefix_max_end
             .partition_point(|&max_end| max_end <= range.start);
-        if start >= self.styles.len() {
+        if start >= self.body.styles.len() {
             return &[];
         }
         let end = self
+            .body
             .styles
             .partition_point(|run| run.display.start < range.end);
         if start >= end {
             &[]
         } else {
-            &self.styles[start..end]
+            &self.body.styles[start..end]
         }
     }
+
     /// Block-local display length in bytes.
     pub fn display_len(&self) -> u32 {
-        self.display.len() as u32
+        self.body.display.len() as u32
     }
 
     /// Whether a global source position falls inside this block.
@@ -217,16 +462,17 @@ impl ProjectedBlock {
         if pos == self.source.end {
             return Some(self.display_len());
         }
+        let rel = (pos - self.source.start) as u32;
         let mut prev_display_end = 0u32;
-        for seg in &self.segments {
-            if pos < seg.source.start {
+        for seg in &self.body.segments {
+            if rel < seg.rel_source.start {
                 return Some(prev_display_end);
             }
-            if pos < seg.source.end {
+            if rel < seg.rel_source.end {
                 return Some(match seg.kind {
                     SegmentKind::Text => {
-                        let mut display = seg.display.start + (pos - seg.source.start) as u32;
-                        while !self.display.is_char_boundary(display as usize) {
+                        let mut display = seg.display.start + (rel - seg.rel_source.start);
+                        while !self.body.display.is_char_boundary(display as usize) {
                             if affinity == Affinity::Left {
                                 display -= 1;
                             } else {
@@ -260,8 +506,9 @@ impl ProjectedBlock {
         if pos > len {
             return None;
         }
+        let base = self.source.start;
         let mut pos = pos;
-        while !self.display.is_char_boundary(pos as usize) {
+        while !self.body.display.is_char_boundary(pos as usize) {
             if affinity == Affinity::Left {
                 pos -= 1;
             } else {
@@ -270,49 +517,49 @@ impl ProjectedBlock {
         }
         if pos == len {
             return Some(if affinity == Affinity::Left {
-                self.segments
+                self.body
+                    .segments
                     .iter()
                     .rev()
                     .find(|segment| !segment.display.is_empty())
-                    .map_or(self.source.start, |segment| segment.source.end)
+                    .map_or(self.source.start, |segment| {
+                        base + segment.rel_source.end as u64
+                    })
             } else {
                 self.source.end
             });
         }
-        // `left` is the source edge of the leftmost segment ending at `pos`;
-        // `right` the source edge of the rightmost segment starting at `pos`.
-        // Hidden markers have zero display width, so several segments share a
-        // display boundary; affinity picks which visible side the cursor joins.
         let mut left: Option<u64> = None;
         let mut right: Option<u64> = None;
-        for seg in &self.segments {
+        for seg in &self.body.segments {
             if pos < seg.display.start {
                 break;
             }
             if pos < seg.display.end {
                 if pos == seg.display.start {
-                    // Boundary at the start of a visible (non-zero-width) span.
                     return Some(match affinity {
-                        Affinity::Left => left.unwrap_or(seg.source.start),
-                        Affinity::Right => seg.source.start,
+                        Affinity::Left => left.unwrap_or(base + seg.rel_source.start as u64),
+                        Affinity::Right => base + seg.rel_source.start as u64,
                     });
                 }
                 return Some(match seg.kind {
-                    SegmentKind::Text => seg.source.start + (pos - seg.display.start) as u64,
+                    SegmentKind::Text => {
+                        base + seg.rel_source.start as u64 + (pos - seg.display.start) as u64
+                    }
                     _ => {
                         if affinity == Affinity::Left {
-                            seg.source.start
+                            base + seg.rel_source.start as u64
                         } else {
-                            seg.source.end
+                            base + seg.rel_source.end as u64
                         }
                     }
                 });
             }
             if pos == seg.display.end && left.is_none() {
-                left = Some(seg.source.end);
+                left = Some(base + seg.rel_source.end as u64);
             }
             if pos == seg.display.start {
-                right = Some(seg.source.start);
+                right = Some(base + seg.rel_source.start as u64);
             }
         }
         Some(match affinity {
@@ -325,22 +572,33 @@ impl ProjectedBlock {
     ///
     /// Revealing only this span's delimiters implements "expand the innermost
     /// delimiter" for nested formatting while preserving the other styles.
-    pub fn innermost_expansion(&self, source_pos: u64) -> Option<&InlineSpan> {
-        self.inlines
+    pub fn innermost_expansion(&self, source_pos: u64) -> Option<InlineSpan> {
+        if source_pos < self.source.start || source_pos > self.source.end {
+            return None;
+        }
+        let base = self.source.start;
+        let rel = (source_pos - base) as u32;
+        self.body
+            .inlines
             .iter()
-            .filter(|span| span.source.start <= source_pos && source_pos <= span.source.end)
+            .filter(|span| span.rel_source.start <= rel && rel <= span.rel_source.end)
             .max_by(|a, b| {
                 a.depth.cmp(&b.depth).then_with(|| {
-                    (b.source.end - b.source.start).cmp(&(a.source.end - a.source.start))
+                    (b.rel_source.end - b.rel_source.start)
+                        .cmp(&(a.rel_source.end - a.rel_source.start))
                 })
             })
+            .map(|span| span.to_global(base))
     }
 
     /// The link/image whose visible display range contains a display offset.
-    pub fn link_at_display(&self, pos: u32) -> Option<&LinkSpan> {
-        self.links
+    pub fn link_at_display(&self, pos: u32) -> Option<LinkSpan> {
+        let base = self.source.start;
+        self.body
+            .links
             .iter()
             .find(|link| link.display.start <= pos && pos < link.display.end)
+            .map(|link| link.to_global(base))
     }
 
     /// Source range to delete for a block-local display selection.
@@ -360,10 +618,11 @@ impl ProjectedBlock {
         if display.is_empty() {
             return start..start;
         }
-        for link in &self.links {
+        let base = self.source.start;
+        for link in &self.body.links {
             if link.display.start >= display.start && link.display.end <= display.end {
-                result.start = result.start.min(link.source.start);
-                result.end = result.end.max(link.source.end);
+                result.start = result.start.min(base + link.rel_source.start as u64);
+                result.end = result.end.max(base + link.rel_source.end as u64);
             }
         }
         result
@@ -483,37 +742,104 @@ fn reusable_block(
     {
         return None;
     }
-    let mut result = cached.clone();
-    if delta != 0 {
-        Arc::make_mut(&mut result).shift_source(delta);
+    if delta == 0 {
+        return Some(cached.clone());
     }
-    Some(result)
+    Some(Arc::new(cached.shifted(delta)))
 }
 
 impl ProjectedBlock {
-    /// Shift global UTF-8 offsets. Display offsets stay local to this block.
+    /// Shift global UTF-8 offsets in O(1) time. All body spans are block-relative.
+    #[inline]
     pub fn shift_source(&mut self, delta: i64) {
-        let shift = |r: &mut Range<u64>| {
-            r.start = r
-                .start
-                .checked_add_signed(delta)
-                .expect("valid source start");
-            r.end = r.end.checked_add_signed(delta).expect("valid source end");
+        self.source.start = self
+            .source
+            .start
+            .checked_add_signed(delta)
+            .expect("valid source start");
+        self.source.end = self
+            .source
+            .end
+            .checked_add_signed(delta)
+            .expect("valid source end");
+    }
+
+    /// Return a shifted shallow copy sharing the offset-independent body via `Arc`.
+    #[inline]
+    pub fn shifted(&self, delta: i64) -> Self {
+        let mut copy = Self {
+            kind: self.kind,
+            source: self.source.clone(),
+            body: Arc::clone(&self.body),
         };
-        shift(&mut self.source);
-        for segment in &mut self.segments {
-            shift(&mut segment.source);
+        copy.shift_source(delta);
+        copy
+    }
+}
+
+pub(crate) struct WindowSplice {
+    pub first: usize,
+    pub last_exclusive: usize,
+    pub replaced_count: usize,
+    pub delta: i64,
+}
+
+/// Fast path when incremental reparsing replaced a single local block window
+/// `[first..last_exclusive)` with `replaced_count` new blocks and shifted the
+/// suffix by `delta` bytes. Untouched prefix blocks keep identical `Arc`s and
+/// untouched suffix blocks share their `ProjectedBlockBody` via O(1) shift.
+pub(crate) fn project_window_splice(
+    parsed: &ParsedDocument,
+    source: &str,
+    dialect: &papyrus_config::DialectOptions,
+    prior: &Projection,
+    splice: WindowSplice,
+    cancel: &AtomicBool,
+) -> io::Result<Projection> {
+    if source.len() as u64 != parsed.source_len {
+        return Err(invalid(
+            "projection source length does not match the parsed document",
+        ));
+    }
+    let suffix_len = prior.blocks.len().saturating_sub(splice.last_exclusive);
+    if splice.first + splice.replaced_count + suffix_len != parsed.blocks.len() {
+        return project_reusing(parsed, source, dialect, cancel, None);
+    }
+    let mut blocks = Vec::with_capacity(parsed.blocks.len());
+    blocks.extend_from_slice(&prior.blocks[..splice.first]);
+    for block in &parsed.blocks[splice.first..splice.first + splice.replaced_count] {
+        if cancel.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "markdown projection canceled",
+            ));
         }
-        for link in &mut self.links {
-            shift(&mut link.source);
-            shift(&mut link.text_source);
-        }
-        for span in &mut self.inlines {
-            shift(&mut span.source);
-            shift(&mut span.open_delimiter);
-            shift(&mut span.close_delimiter);
+        let events = parsed
+            .events
+            .get(block.events.clone())
+            .ok_or_else(|| malformed("invalid block event range"))?;
+        blocks.push(Arc::new(project_block(block, events, source, dialect)?));
+    }
+    if splice.delta == 0 {
+        blocks.extend_from_slice(&prior.blocks[splice.last_exclusive..]);
+    } else {
+        for (i, cached) in prior.blocks[splice.last_exclusive..].iter().enumerate() {
+            if i.is_multiple_of(4096) && cancel.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "markdown projection canceled",
+                ));
+            }
+            blocks.push(Arc::new(cached.shifted(splice.delta)));
         }
     }
+    Ok(Projection {
+        options_fingerprint: dialect.options_fingerprint(),
+        version: parsed.version,
+        content_id: parsed.content_id,
+        source_len: parsed.source_len,
+        blocks,
+    })
 }
 
 pub(crate) fn project_reusing(
@@ -531,8 +857,8 @@ pub(crate) fn project_reusing(
     let mut blocks = Vec::with_capacity(parsed.blocks.len());
     let mut source_cursor = 0;
     let mut event_cursor = 0;
-    for block in &parsed.blocks {
-        if cancel.load(Ordering::Acquire) {
+    for (idx, block) in parsed.blocks.iter().enumerate() {
+        if idx.is_multiple_of(4096) && cancel.load(Ordering::Acquire) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "markdown projection canceled",
@@ -681,23 +1007,78 @@ fn project_block(
 }
 
 /// Verbatim source projection for unsupported or gap blocks: one equal-length
-/// text segment, no styles, nothing dropped.
+/// text segment, no styles, nothing dropped. Common single-newline gaps share a
+/// process-wide interned body to eliminate per-block heap allocations.
 fn raw_block(block: &Block, source: &str) -> ProjectedBlock {
+    static LF_BODY: OnceLock<Arc<ProjectedBlockBody>> = OnceLock::new();
+    static CRLF_BODY: OnceLock<Arc<ProjectedBlockBody>> = OnceLock::new();
     let text = raw(source, &block.source);
+    if text == "\n" {
+        let body = LF_BODY
+            .get_or_init(|| {
+                Arc::new(ProjectedBlockBody {
+                    display: "\n".to_owned(),
+                    segments: vec![LocalSegment {
+                        kind: SegmentKind::Text,
+                        rel_source: 0..1,
+                        display: 0..1,
+                    }],
+                    styles: Vec::new(),
+                    style_prefix_max_end: Vec::new(),
+                    links: Vec::new(),
+                    inlines: Vec::new(),
+                    has_html_img: false,
+                })
+            })
+            .clone();
+        return ProjectedBlock {
+            kind: block.kind,
+            source: block.source.clone(),
+            body,
+        };
+    }
+    if text == "\r\n" {
+        let body = CRLF_BODY
+            .get_or_init(|| {
+                Arc::new(ProjectedBlockBody {
+                    display: "\r\n".to_owned(),
+                    segments: vec![LocalSegment {
+                        kind: SegmentKind::Text,
+                        rel_source: 0..2,
+                        display: 0..2,
+                    }],
+                    styles: Vec::new(),
+                    style_prefix_max_end: Vec::new(),
+                    links: Vec::new(),
+                    inlines: Vec::new(),
+                    has_html_img: false,
+                })
+            })
+            .clone();
+        return ProjectedBlock {
+            kind: block.kind,
+            source: block.source.clone(),
+            body,
+        };
+    }
     let len = text.len() as u32;
+    let has_html_img = text.contains("<img");
     ProjectedBlock {
         kind: block.kind,
         source: block.source.clone(),
-        display: text.to_owned(),
-        segments: vec![Segment {
-            kind: SegmentKind::Text,
-            source: block.source.clone(),
-            display: 0..len,
-        }],
-        styles: Vec::new(),
-        style_prefix_max_end: Vec::new(),
-        links: Vec::new(),
-        inlines: Vec::new(),
+        body: Arc::new(ProjectedBlockBody {
+            display: text.to_owned(),
+            segments: vec![LocalSegment {
+                kind: SegmentKind::Text,
+                rel_source: 0..len,
+                display: 0..len,
+            }],
+            styles: Vec::new(),
+            style_prefix_max_end: Vec::new(),
+            links: Vec::new(),
+            inlines: Vec::new(),
+            has_html_img,
+        }),
     }
 }
 
@@ -1456,7 +1837,7 @@ mod tests {
 
             let mut src = block.source.start;
             let mut disp = 0u32;
-            for seg in &block.segments {
+            for seg in block.segments() {
                 assert_eq!(seg.source.start, src, "segments tile the block source");
                 assert_eq!(seg.display.start, disp, "segments tile the block display");
                 assert!(seg.source.start <= seg.source.end);
@@ -1478,11 +1859,11 @@ mod tests {
             }
             assert_eq!(src, block.source.end);
             assert_eq!(disp, block.display_len());
-            assert_eq!(block.display.len() as u32, disp);
+            assert_eq!(block.display().len() as u32, disp);
 
             // Round-trip every display character boundary back into the source.
             let mut boundaries: Vec<u32> = block
-                .display
+                .display()
                 .char_indices()
                 .map(|(i, _)| i as u32)
                 .collect();
@@ -1504,7 +1885,7 @@ mod tests {
         projection
             .blocks
             .iter()
-            .find(|b| b.display == display)
+            .find(|b| b.display() == display)
             .unwrap_or_else(|| panic!("no block with display {display:?}"))
     }
 
@@ -1574,10 +1955,12 @@ mod tests {
                         .iter()
                         .map(AsRef::as_ref)
                         .chain(cell.iter())
-                        .any(|block| block.styles.iter().any(|run| run.style == expected
-                            && block.display
-                                [run.display.start as usize..run.display.end as usize]
-                                .contains("中文"))),
+                        .any(
+                            |block| block.styles().iter().any(|run| run.style == expected
+                                && block.display()
+                                    [run.display.start as usize..run.display.end as usize]
+                                    .contains("中文"))
+                        ),
                     "{text:?}: missing {expected:?}"
                 );
             }
@@ -1593,10 +1976,11 @@ mod tests {
         assert_eq!(projection.blocks.len(), 1);
         let block = &projection.blocks[0];
         assert_eq!(block.kind, BlockKind::SourceGap);
-        assert_eq!(block.display, " \r\n\t\n");
-        assert_eq!(block.segments.len(), 1);
-        assert_eq!(block.segments[0].kind, SegmentKind::Text);
-        assert!(block.styles.is_empty());
+        assert_eq!(block.display(), " \r\n\t\n");
+        let segs: Vec<_> = block.segments().collect();
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].kind, SegmentKind::Text);
+        assert!(block.styles().is_empty());
     }
 
     #[test]
@@ -1609,14 +1993,15 @@ mod tests {
             BlockKind::Container(TagEnd::Heading(HeadingLevel::H1))
         );
         // "# " is hidden, "Title" is equal-length text.
-        assert_eq!(block.segments[0].kind, SegmentKind::Hidden);
-        assert_eq!(block.segments[0].source, 0..2);
+        let segs: Vec<_> = block.segments().collect();
+        assert_eq!(segs[0].kind, SegmentKind::Hidden);
+        assert_eq!(segs[0].source, 0..2);
         assert_eq!(&text[0..2], "# ");
-        assert_eq!(block.segments[1].kind, SegmentKind::Text);
-        assert_eq!(block.segments[1].source, 2..7);
-        assert_eq!(block.styles.len(), 1);
-        assert_eq!(block.styles[0].style, Style::Heading(HeadingLevel::H1));
-        assert_eq!(block.styles[0].display, 0..5);
+        assert_eq!(segs[1].kind, SegmentKind::Text);
+        assert_eq!(segs[1].source, 2..7);
+        assert_eq!(block.styles().len(), 1);
+        assert_eq!(block.styles()[0].style, Style::Heading(HeadingLevel::H1));
+        assert_eq!(block.styles()[0].display, 0..5);
         // Mapping: source of 'T' (byte 2) -> display 0.
         assert_eq!(block.source_to_display(2, Affinity::Right), Some(0));
         assert_eq!(block.display_to_source(0, Affinity::Right), Some(2));
@@ -1626,15 +2011,12 @@ mod tests {
     fn plain_paragraph_merges_equal_length_text() {
         let projection = project_text("hello world\n");
         let block = block_with_display(&projection, "hello world");
-        assert_eq!(block.segments[0].kind, SegmentKind::Text);
-        assert_eq!(block.segments[0].source, 0..11);
-        assert_eq!(block.segments[0].display, 0..11);
+        let segs: Vec<_> = block.segments().collect();
+        assert_eq!(segs[0].kind, SegmentKind::Text);
+        assert_eq!(segs[0].source, 0..11);
+        assert_eq!(segs[0].display, 0..11);
         assert_eq!(
-            block
-                .segments
-                .iter()
-                .filter(|s| s.kind == SegmentKind::Text)
-                .count(),
+            segs.iter().filter(|s| s.kind == SegmentKind::Text).count(),
             1
         );
         assert_eq!(block.source_to_display(6, Affinity::Right), Some(6));
@@ -1648,7 +2030,7 @@ mod tests {
         let text = "**a *b* c**\n";
         let projection = project_text(text);
         let block = block_with_display(&projection, "a b c");
-        assert!(block.inlines.len() >= 2);
+        assert!(block.inlines().len() >= 2);
         let b_src = block.source.start + 5; // byte of "b"
         let innermost = block.innermost_expansion(b_src).expect("innermost");
         assert_eq!(innermost.style, Style::Emphasis);
@@ -1662,12 +2044,11 @@ mod tests {
             "*"
         );
         // Both strong and emphasis styles are preserved.
-        assert!(block.styles.iter().any(|s| s.style == Style::Strong));
-        assert!(block.styles.iter().any(|s| s.style == Style::Emphasis));
+        assert!(block.styles().iter().any(|s| s.style == Style::Strong));
+        assert!(block.styles().iter().any(|s| s.style == Style::Emphasis));
         // The outer strong span is wider than the inner emphasis span.
         let outer = block
-            .inlines
-            .iter()
+            .inlines()
             .find(|s| s.style == Style::Strong)
             .expect("strong");
         assert!(outer.source.start < innermost.source.start);
@@ -1679,10 +2060,9 @@ mod tests {
         let text = "a `code` b\n";
         let projection = project_text(text);
         let block = block_with_display(&projection, "a code b");
-        assert!(block.styles.iter().any(|s| s.style == Style::Code));
+        assert!(block.styles().iter().any(|s| s.style == Style::Code));
         let code = block
-            .inlines
-            .iter()
+            .inlines()
             .find(|s| s.style == Style::Code)
             .expect("code span");
         assert_eq!(
@@ -1698,7 +2078,7 @@ mod tests {
             &text[code.source.start as usize..code.source.end as usize],
             "`code`"
         );
-        assert!(block.segments.iter().any(|s| s.kind == SegmentKind::Hidden));
+        assert!(block.segments().any(|s| s.kind == SegmentKind::Hidden));
     }
 
     #[test]
@@ -1710,11 +2090,11 @@ mod tests {
             .iter()
             .find(|b| b.kind == BlockKind::Container(TagEnd::CodeBlock))
             .expect("code block");
-        assert_eq!(block.display, "fn main() {}\n");
-        assert!(block.styles.iter().any(|s| s.style == Style::CodeBlock));
+        assert_eq!(block.display(), "fn main() {}\n");
+        assert!(block.styles().iter().any(|s| s.style == Style::CodeBlock));
         // Fences are hidden; the code content is preserved.
-        assert!(block.segments.iter().any(|s| s.kind == SegmentKind::Hidden));
-        assert!(block.display.contains("fn main()"));
+        assert!(block.segments().any(|s| s.kind == SegmentKind::Hidden));
+        assert!(block.display().contains("fn main()"));
     }
 
     #[test]
@@ -1722,8 +2102,9 @@ mod tests {
         let text = "see [link](https://example.com) now\n";
         let projection = project_text(text);
         let block = block_with_display(&projection, "see link now");
-        assert_eq!(block.links.len(), 1);
-        let link = &block.links[0];
+        let links: Vec<_> = block.links().collect();
+        assert_eq!(links.len(), 1);
+        let link = &links[0];
         assert_eq!(link.link_type, LinkType::Inline);
         assert_eq!(link.destination, "https://example.com");
         assert!(!link.is_image);
@@ -1748,16 +2129,15 @@ mod tests {
             "a [ref][] b [short] c\n\n[ref]: https://r.example\n[short]: https://s.example\n";
         let projection = project_text(text);
         let block = block_with_display(&projection, "a ref b short c");
-        assert_eq!(block.links.len(), 2);
-        let collapsed = block
-            .links
+        let links: Vec<_> = block.links().collect();
+        assert_eq!(links.len(), 2);
+        let collapsed = links
             .iter()
             .find(|l| l.link_type == LinkType::Collapsed)
             .expect("collapsed");
         assert_eq!(collapsed.destination, "https://r.example");
         assert_eq!(collapsed.reference, "ref");
-        let shortcut = block
-            .links
+        let shortcut = links
             .iter()
             .find(|l| l.link_type == LinkType::Shortcut)
             .expect("shortcut");
@@ -1770,7 +2150,7 @@ mod tests {
         );
         // Reference definitions live in a gap block preserved verbatim.
         assert!(projection.blocks.iter().any(|b| {
-            b.kind == BlockKind::SourceGap && b.display.contains("[ref]: https://r.example")
+            b.kind == BlockKind::SourceGap && b.display().contains("[ref]: https://r.example")
         }));
     }
 
@@ -1779,15 +2159,16 @@ mod tests {
         let text = "![alt](img.png)\n";
         let projection = project_text(text);
         let block = block_with_display(&projection, "alt");
-        assert_eq!(block.links.len(), 1);
-        let image = &block.links[0];
+        let links: Vec<_> = block.links().collect();
+        assert_eq!(links.len(), 1);
+        let image = &links[0];
         assert!(image.is_image);
         assert_eq!(image.destination, "img.png");
         assert_eq!(
             &text[image.source.start as usize..image.source.end as usize],
             "![alt](img.png)"
         );
-        assert!(block.styles.iter().any(|s| s.style == Style::Image));
+        assert!(block.styles().iter().any(|s| s.style == Style::Image));
     }
 
     #[test]
@@ -1796,23 +2177,18 @@ mod tests {
         let block = projection
             .blocks
             .iter()
-            .find(|b| b.display.contains("one"))
+            .find(|b| b.display().contains("one"))
             .expect("list");
-        assert_eq!(block.display, "• one\n• two");
-        assert!(
-            block
-                .segments
-                .iter()
-                .any(|s| s.kind == SegmentKind::Generated)
-        );
+        assert_eq!(block.display(), "• one\n• two");
+        assert!(block.segments().any(|s| s.kind == SegmentKind::Generated));
 
         let projection = project_text("3. three\n4. four\n");
         let block = projection
             .blocks
             .iter()
-            .find(|b| b.display.contains("three"))
+            .find(|b| b.display().contains("three"))
             .expect("ordered list");
-        assert_eq!(block.display, "3. three\n4. four");
+        assert_eq!(block.display(), "3. three\n4. four");
     }
 
     #[test]
@@ -1821,10 +2197,10 @@ mod tests {
         let block = projection
             .blocks
             .iter()
-            .find(|b| b.display.contains("done"))
+            .find(|b| b.display().contains("done"))
             .expect("task list");
-        assert!(block.display.contains("☑ done"));
-        assert!(block.display.contains("☐ todo"));
+        assert!(block.display().contains("☑ done"));
+        assert!(block.display().contains("☐ todo"));
     }
 
     #[test]
@@ -1835,13 +2211,13 @@ mod tests {
             .iter()
             .find(|b| b.kind == BlockKind::Container(TagEnd::BlockQuote(None)))
             .expect("quote");
-        assert!(block.display.contains("outer"));
-        assert!(block.display.contains("inner"));
-        assert!(!block.display.contains('>'));
+        assert!(block.display().contains("outer"));
+        assert!(block.display().contains("inner"));
+        assert!(!block.display().contains('>'));
         // Two quote style runs (outer + inner).
         assert_eq!(
             block
-                .styles
+                .styles()
                 .iter()
                 .filter(|s| s.style == Style::Quote)
                 .count(),
@@ -1855,8 +2231,7 @@ mod tests {
         let block = block_with_display(&projection, "a\nb");
         // The CRLF soft break is a replaced segment: 2 source bytes -> 1 display.
         let brk = block
-            .segments
-            .iter()
+            .segments()
             .find(|s| s.kind == SegmentKind::Replaced)
             .expect("break");
         assert_eq!(brk.source.end - brk.source.start, 2);
@@ -1868,7 +2243,7 @@ mod tests {
         let text = "# 标题 😀\r\n\r\n正文 [链接](https://例え.テスト) 结束\r\n";
         let projection = project_text(text);
         let heading = block_with_display(&projection, "标题 😀");
-        assert_eq!(heading.styles[0].style, Style::Heading(HeadingLevel::H1));
+        assert_eq!(heading.styles()[0].style, Style::Heading(HeadingLevel::H1));
         // Every display boundary maps to a legal source char boundary.
         for d in 0..=heading.display_len() {
             let s = heading.display_to_source(d, Affinity::Right).unwrap();
@@ -1877,12 +2252,13 @@ mod tests {
         let paragraph = projection
             .blocks
             .iter()
-            .find(|b| b.display.contains("链接"))
+            .find(|b| b.display().contains("链接"))
             .expect("paragraph");
-        assert_eq!(paragraph.links.len(), 1);
-        assert!(paragraph.links[0].destination.contains("例え"));
+        let links: Vec<_> = paragraph.links().collect();
+        assert_eq!(links.len(), 1);
+        assert!(links[0].destination.contains("例え"));
         // Round-trip a source position inside the visible link text.
-        let link = &paragraph.links[0];
+        let link = &links[0];
         let mid = link.text_source.start + 3; // inside "链接"
         let d = paragraph.source_to_display(mid, Affinity::Right).unwrap();
         let back = paragraph.display_to_source(d, Affinity::Right).unwrap();
@@ -1930,16 +2306,17 @@ mod tests {
             .find(|b| b.kind == BlockKind::Container(TagEnd::Table))
             .expect("missing Table");
         let original = &text[table.source.start as usize..table.source.end as usize];
-        assert_eq!(table.display, original);
-        assert_eq!(table.segments.len(), 1);
-        assert_eq!(table.segments[0].kind, SegmentKind::Text);
+        assert_eq!(table.display(), original);
+        let segs: Vec<_> = table.segments().collect();
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].kind, SegmentKind::Text);
 
         let html = projection
             .blocks
             .iter()
             .find(|b| b.kind == BlockKind::Container(TagEnd::HtmlBlock))
             .expect("missing HtmlBlock");
-        assert_eq!(html.display, "html\n");
+        assert_eq!(html.display(), "html\n");
     }
 
     #[test]
@@ -1958,9 +2335,10 @@ mod tests {
             })
             .expect("metadata block");
         let original = &text[block.source.start as usize..block.source.end as usize];
-        assert_eq!(block.display, original);
-        assert_eq!(block.segments.len(), 1);
-        assert_eq!(block.segments[0].kind, SegmentKind::Text);
+        assert_eq!(block.display(), original);
+        let segs: Vec<_> = block.segments().collect();
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].kind, SegmentKind::Text);
     }
 
     #[test]
@@ -1976,15 +2354,15 @@ mod tests {
             .find(|b| b.kind == BlockKind::Container(TagEnd::Paragraph))
             .expect("paragraph");
         // Balanced inline HTML tags are hidden and styled; inline math stays literal source.
-        assert!(!block.display.contains("<span"));
-        assert!(block.display.contains("y"));
+        assert!(!block.display().contains("<span"));
+        assert!(block.display().contains("y"));
         assert!(
             block
-                .styles
+                .styles()
                 .iter()
                 .any(|s| s.style == Style::ForegroundColor(0xDC2626))
         );
-        assert!(block.display.contains("$z$"));
+        assert!(block.display().contains("$z$"));
     }
 
     #[test]
@@ -2014,11 +2392,11 @@ mod tests {
             .iter()
             .find(|b| b.kind == BlockKind::Container(TagEnd::Paragraph))
             .expect("paragraph");
-        assert!(block.display.contains("下划线"));
-        assert!(!block.display.contains("</u>"));
-        assert!(block.display.contains("<u>未闭合"));
-        assert!(block.styles.iter().any(|s| s.style == Style::Underline));
-        assert!(block.inlines.iter().any(|span| {
+        assert!(block.display().contains("下划线"));
+        assert!(!block.display().contains("</u>"));
+        assert!(block.display().contains("<u>未闭合"));
+        assert!(block.styles().iter().any(|s| s.style == Style::Underline));
+        assert!(block.inlines().any(|span| {
             &"前 <u>下划线</u> 后 与 <u>未闭合\n"
                 [span.open_delimiter.start as usize..span.open_delimiter.end as usize]
                 == "<u>"
@@ -2054,26 +2432,22 @@ mod tests {
         assert_invariants(text, &projection);
 
         let p0 = &projection.blocks[0];
-        assert!(p0.display.contains("我是高亮"));
-        assert!(!p0.display.contains("=="));
-        assert!(p0.styles.iter().any(|s| s.style == Style::Highlight));
-        assert!(p0.styles.iter().any(|s| s.style == Style::Superscript));
-        assert!(p0.styles.iter().any(|s| s.style == Style::Subscript));
-        assert!(p0.styles.iter().any(|s| s.style == Style::Strikethrough));
-        assert!(
-            p0.links
-                .iter()
-                .any(|l| l.destination == "https://example.com/a")
-        );
-        assert!(!p0.display.contains("<br>"));
-        assert!(!p0.display.contains("<br/>"));
+        assert!(p0.display().contains("我是高亮"));
+        assert!(!p0.display().contains("=="));
+        assert!(p0.styles().iter().any(|s| s.style == Style::Highlight));
+        assert!(p0.styles().iter().any(|s| s.style == Style::Superscript));
+        assert!(p0.styles().iter().any(|s| s.style == Style::Subscript));
+        assert!(p0.styles().iter().any(|s| s.style == Style::Strikethrough));
+        assert!(p0.links().any(|l| l.destination == "https://example.com/a"));
+        assert!(!p0.display().contains("<br>"));
+        assert!(!p0.display().contains("<br/>"));
 
         let fn_def = projection
             .blocks
             .iter()
             .find(|b| b.kind == BlockKind::Container(TagEnd::FootnoteDefinition))
             .expect("footnote definition");
-        assert!(fn_def.display.starts_with("[^1]: 世界上最好的语言。"));
-        assert!(fn_def.styles.iter().any(|s| s.style == Style::Strong));
+        assert!(fn_def.display().starts_with("[^1]: 世界上最好的语言。"));
+        assert!(fn_def.styles().iter().any(|s| s.style == Style::Strong));
     }
 }

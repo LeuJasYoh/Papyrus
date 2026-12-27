@@ -418,15 +418,7 @@ pub(super) fn row_with_editing(
             });
             return Some(result);
         }
-        let begin = block.segments.partition_point(|s| s.source.end < at);
-        let seg_end = {
-            let mut idx = begin;
-            while idx < block.segments.len() && block.segments[idx].source.start < end {
-                idx += 1;
-            }
-            idx
-        };
-        let row_segments = &block.segments[begin..seg_end];
+        let row_segments: Vec<_> = block.segments_overlapping(at..end).collect();
         let row_disp_range = match (row_segments.first(), row_segments.last()) {
             (Some(first), Some(last)) => {
                 first.display.start..last.display.end.max(first.display.start + 1)
@@ -494,7 +486,7 @@ pub(super) fn row_with_editing(
                 };
             }
         } else if block.kind == BlockKind::Container(TagEnd::CodeBlock) {
-            let has_code_content = !block.display.trim().is_empty();
+            let has_code_content = !block.display().trim().is_empty();
             if has_code_content && !caret_on_row && !defer_commit && is_fence_delimiter(source) {
                 result.collapsed = true;
                 result.boundaries.push((0, at));
@@ -509,17 +501,8 @@ pub(super) fn row_with_editing(
             result.line_height = (code_fs * 1.52).max(15. * z);
             result.indent_x = 12. * z;
             result.right_inset_x = 12. * z;
-            let first_visible = block
-                .segments
-                .iter()
-                .find(|s| s.kind != SegmentKind::Hidden)
-                .map_or(block.source.start, |s| s.source.start);
-            let last_visible = block
-                .segments
-                .iter()
-                .rev()
-                .find(|s| s.kind != SegmentKind::Hidden)
-                .map_or(block.source.end, |s| s.source.end);
+            let first_visible = block.first_visible_source();
+            let last_visible = block.last_visible_source();
             let is_first = at <= first_visible;
             let is_last = end.saturating_add(2) >= last_visible;
             if is_first {
@@ -629,7 +612,7 @@ pub(super) fn row_with_editing(
                         if a < b {
                             reveal.push(a..b);
                         }
-                    } else if let Some(span) = expanded {
+                    } else if let Some(ref span) = expanded {
                         for delim in [&span.open_delimiter, &span.close_delimiter] {
                             let start = a.max(delim.start);
                             let stop = b.min(delim.end);
@@ -669,7 +652,7 @@ pub(super) fn row_with_editing(
                     cuts.sort_unstable();
                     cuts.dedup();
                     for pair in cuts.windows(2) {
-                        let text = block.display.get(pair[0] as usize..pair[1] as usize)?;
+                        let text = block.display().get(pair[0] as usize..pair[1] as usize)?;
                         let src = a + (pair[0] - start) as u64..a + (pair[1] - start) as u64;
                         let run = styled(
                             base,
@@ -684,7 +667,7 @@ pub(super) fn row_with_editing(
                 }
                 _ => {
                     let display = block
-                        .display
+                        .display()
                         .get(segment.display.start as usize..segment.display.end as usize)?;
                     // Multiline or partially clipped replacements retain their source bytes.
                     let run = styled(
