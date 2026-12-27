@@ -1,0 +1,15 @@
+[package]
+name = "papyrus-diagram"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+fontdb = "=0.23.0"
+rustybuzz = "=0.20.1"
+unicode-segmentation.workspace = true
+pulldown-cmark.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
