@@ -106,20 +106,31 @@ pub fn events<'a>(
     d: &'a DialectOptions,
 ) -> impl Iterator<Item = Event<'a>> + 'a {
     let mut equations = crate::equations::Equations::default();
-    if src.contains(r"\label{") {
-        for event in Parser::new_ext(normalized, opts) {
-            equations.observe(&event);
+    let coalesce = d.enable_subscript || d.enable_superscript;
+    if crate::equations::document_needs_pass(src) {
+        for (idx, (ev, r)) in literal_runs(
+            src,
+            Parser::new_ext(normalized, opts).into_offset_iter(),
+            coalesce,
+        )
+        .enumerate()
+        {
+            let adapted = adapt(src, d, ev, r.clone());
+            equations.observe_at(idx, &adapted, r.start as u64..r.end as u64);
         }
     }
+    let mut idx = 0usize;
     literal_runs(
         src,
         Parser::new_ext(normalized, opts).into_offset_iter(),
-        d.enable_subscript || d.enable_superscript,
+        coalesce,
     )
     .map(move |(ev, r)| {
-        let mut event = adapt(src, d, ev, r);
+        let cur_idx = idx;
+        idx += 1;
+        let mut event = adapt(src, d, ev, r.clone());
         if matches!(event, Event::DisplayMath(_) | Event::InlineMath(_)) {
-            equations.apply(&mut event);
+            equations.apply_at(cur_idx, &mut event, &(r.start as u64..r.end as u64));
         }
         event
     })

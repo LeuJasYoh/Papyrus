@@ -333,12 +333,15 @@ fn reparse_text(
             || window_text.contains("\\[")
             || old_window_text.contains("\\]")
             || window_text.contains("\\]");
-        // All edited displays already take the full path. References in a
-        // changed paragraph also need access to off-window definitions.
-        let needs_labels = matches!(mode, ParseMode::Dialect(_))
-            && (window_text.contains(r"\eqref{") || window_text.contains(r"\ref{"))
-            && new_text.contains(r"\label{");
-        if touches_display_math || needs_labels {
+        // All edited displays already take the full path. References, labels,
+        // numbered environments, or document-level macros also require full scope.
+        let needs_doc_math = matches!(mode, ParseMode::Dialect(_))
+            && crate::equations::window_requires_full_reparse(
+                old_window_text,
+                window_text,
+                new_text,
+            );
+        if touches_display_math || needs_doc_math {
             return full_fallback(new_snapshot, new_text, cancel, mode);
         }
     }
@@ -805,6 +808,7 @@ fn splice(
         blocks,
         block_ids,
         references,
+        math_diagnostics: old.math_diagnostics.clone(),
     })
 }
 

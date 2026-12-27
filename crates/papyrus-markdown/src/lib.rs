@@ -23,12 +23,14 @@ pub(crate) fn next_block_id() -> BlockId {
 }
 
 pub mod dialect_scan;
-mod equations;
+pub mod equations;
 pub mod html_block;
 pub mod incremental;
 pub mod math_input;
 pub mod projection;
 pub mod table;
+
+pub use equations::{MathDiagnostic, MathDiagnosticKind};
 
 pub use projection::{
     InlineSpan, LinkSpan, ProjectedBlock, Projection, Segment, SegmentKind, Style, StyleRun,
@@ -85,6 +87,7 @@ pub struct ParsedDocument {
     pub blocks: Vec<Block>,
     pub block_ids: Vec<BlockId>,
     pub references: Vec<ReferenceDefinition>,
+    pub math_diagnostics: Vec<MathDiagnostic>,
 }
 
 impl PartialEq for ParsedDocument {
@@ -289,16 +292,17 @@ fn parse_dialect_text(
         Some(dialect),
         cancel,
     )?;
-    if text.contains(r"\label{") {
+    if equations::document_needs_pass(text) {
         let mut equations = equations::Equations::default();
-        for e in &parsed.events {
+        for (idx, e) in parsed.events.iter().enumerate() {
             check_cancel(cancel)?;
-            equations.observe(&e.event);
+            equations.observe_at(idx, &e.event, e.source.clone());
         }
-        for e in &mut parsed.events {
+        for (idx, e) in parsed.events.iter_mut().enumerate() {
             check_cancel(cancel)?;
-            equations.apply(&mut e.event);
+            equations.apply_at(idx, &mut e.event, &e.source);
         }
+        parsed.math_diagnostics = equations.into_diagnostics();
     }
     Ok(parsed)
 }
@@ -572,6 +576,7 @@ fn parse_with_options_raw(
         blocks,
         block_ids,
         references,
+        math_diagnostics: Vec::new(),
     })
 }
 

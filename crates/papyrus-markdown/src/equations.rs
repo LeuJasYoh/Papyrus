@@ -1,23 +1,172 @@
 // SPDX-License-Identifier: MIT
-//! Document scope for simple labelled display equations. Only derived math
-//! payloads change. The original delimiters and byte ranges remain editable.
+//! Document-scoped math numbering, cross-references, multiline environments,
+//! document-level macros, and source-ranged diagnostics.
+//!
+//! Only derived math payloads change; original delimiters and UTF-8 byte ranges
+//! remain intact for editing.
+
 use pulldown_cmark::Event;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+
+/// Maximum number of document-level macro definitions tracked per document.
+const MAX_DOC_MACROS: usize = 128;
+/// Maximum byte length of a single document-level macro definition.
+const MAX_MACRO_DEF_BYTES: usize = 512;
+
+/// Structured diagnostic category emitted during document-scoped math resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MathDiagnosticKind {
+    DuplicateLabel { key: String },
+    UnresolvedReference { key: String },
+    AmbiguousReference { key: String },
+    InvalidLabelKey { raw: String },
+    MacroLimitExceeded,
+}
+
+/// Source-ranged math diagnostic pointing back to UTF-8 byte offsets in the document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MathDiagnostic {
+    pub source: Range<u64>,
+    pub kind: MathDiagnosticKind,
+    pub message: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MacroKind {
+    New,
+    Renew,
+    Provide,
+    Def,
+    DeclareOp,
+}
+
+#[derive(Clone)]
+struct MacroDef {
+    event_idx: usize,
+    name: String,
+    kind: MacroKind,
+    /// Normalized RaTeX/KaTeX-compatible definition string emitted as a prefix.
+    emitted: String,
+}
+
+#[derive(Clone)]
+struct RowPlan {
+    start: usize,
+    end: usize,
+    label_span: Option<(usize, usize, String)>,
+    number: Option<String>,
+    has_manual_tag: bool,
+}
+
+#[derive(Clone)]
+enum EnvPlan {
+    Single {
+        body_start: usize,
+        body_end: usize,
+        label_span: Option<(usize, usize, String)>,
+        number: Option<String>,
+        has_manual_tag: bool,
+    },
+    MultiRow {
+        body_start: usize,
+        body_end: usize,
+        rows: Vec<RowPlan>,
+    },
+}
 
 #[derive(Default)]
 pub(crate) struct Equations {
+    /// `Some(num)` for uniquely defined labels, `None` for duplicated (ambiguous) labels.
     labels: HashMap<String, Option<String>>,
     next: usize,
+    macros: Vec<MacroDef>,
+    env_plans: HashMap<usize, EnvPlan>,
+    diagnostics: Vec<MathDiagnostic>,
+    macro_limit_reported: bool,
+}
+
+/// Fast pre-filter: whether a document may contain equation labels, references,
+/// numbered environments, or document-level macros.
+pub(crate) fn document_needs_pass(text: &str) -> bool {
+    [
+        r"\label{",
+        r"\ref{",
+        r"\eqref{",
+        r"\newcommand",
+        r"\renewcommand",
+        r"\providecommand",
+        r"\DeclareMathOperator",
+        r"\def\",
+        r"\begin{equation",
+        r"\begin{align",
+        r"\begin{gather",
+        r"\begin{eqnarray",
+        r"\begin{multline",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
+/// Fast pre-filter for incremental reparsing: whether an edit window requires
+/// falling back to a full-document pass so numbering or macros stay consistent.
+pub(crate) fn window_requires_full_reparse(
+    old_window: &str,
+    new_window: &str,
+    full_new_text: &str,
+) -> bool {
+    let touches_macro_or_eq = |s: &str| {
+        [
+            r"\label{",
+            r"\newcommand",
+            r"\renewcommand",
+            r"\providecommand",
+            r"\DeclareMathOperator",
+            r"\def\",
+            r"\begin{equation",
+            r"\begin{align",
+            r"\begin{gather",
+            r"\begin{eqnarray",
+            r"\begin{multline",
+        ]
+        .iter()
+        .any(|needle| s.contains(needle))
+    };
+    if touches_macro_or_eq(old_window) || touches_macro_or_eq(new_window) {
+        return true;
+    }
+    if (new_window.contains(r"\eqref{") || new_window.contains(r"\ref{"))
+        && (full_new_text.contains(r"\label{")
+            || full_new_text.contains(r"\begin{equation")
+            || full_new_text.contains(r"\begin{align")
+            || full_new_text.contains(r"\begin{gather"))
+    {
+        return true;
+    }
+    let doc_has_macros = [
+        r"\newcommand",
+        r"\renewcommand",
+        r"\providecommand",
+        r"\DeclareMathOperator",
+        r"\def\",
+    ]
+    .iter()
+    .any(|needle| full_new_text.contains(needle));
+    doc_has_macros
+        && (new_window.contains('$') || new_window.contains(r"\(") || new_window.contains(r"\["))
+}
+
+fn is_valid_key(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, ':' | '.' | '-' | '_'))
 }
 
 fn argument<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     let value = s.strip_prefix(prefix)?.strip_suffix('}')?;
-    (!value.is_empty()
-        && value.len() <= 128
-        && value
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, ':' | '.' | '-' | '_')))
-    .then_some(value)
+    is_valid_key(value).then_some(value)
 }
 
 fn definition(s: &str) -> Option<(&str, &str, Option<&str>)> {
@@ -48,11 +197,12 @@ fn definition(s: &str) -> Option<(&str, &str, Option<&str>)> {
             r"\begin",
             r"\tag",
             r"\newcommand",
+            r"\renewcommand",
+            r"\providecommand",
+            r"\DeclareMathOperator",
             r"\def",
             "%",
             r"\\",
-            r"\ref",
-            r"\eqref",
         ]
         .iter()
         .any(|p| formula.contains(p))
@@ -62,47 +212,783 @@ fn definition(s: &str) -> Option<(&str, &str, Option<&str>)> {
     Some((formula, key, tag))
 }
 
-impl Equations {
-    pub(crate) fn observe(&mut self, event: &Event<'_>) {
-        if let Event::DisplayMath(s) = event
-            && let Some((_, key, manual)) = definition(s)
+/// Find the matching `}` for an opening `{` at `open_idx`, respecting `\` escapes.
+fn find_matching_brace(s: &str, open_idx: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(open_idx) != Some(&b'{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = open_idx;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn skip_ws(s: &str, mut i: usize) -> usize {
+    let bytes = s.as_bytes();
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+/// Read a TeX control sequence name starting at `\` (returns `(name_without_backslash, next_idx)`).
+fn parse_cs_name(s: &str, backslash_idx: usize) -> Option<(&str, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.get(backslash_idx) != Some(&b'\\') {
+        return None;
+    }
+    let start = backslash_idx + 1;
+    let first = *bytes.get(start)?;
+    if first.is_ascii_alphabetic() {
+        let mut end = start + 1;
+        while end < bytes.len() && bytes[end].is_ascii_alphabetic() {
+            end += 1;
+        }
+        Some((&s[start..end], end))
+    } else {
+        None
+    }
+}
+
+/// Parse all top-level macro definitions inside `s`, returning `(definitions, spans_to_strip)`.
+fn extract_macros(s: &str, event_idx: usize) -> (Vec<MacroDef>, Vec<Range<usize>>) {
+    let mut defs = Vec::new();
+    let mut spans = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'{' {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if brace_depth == 0
+            && bytes[i] == b'\\'
+            && let Some((cmd, after_cmd)) = parse_cs_name(s, i)
+            && let Some((def, end)) = parse_one_macro(s, i, cmd, after_cmd, event_idx)
         {
+            if def.emitted.len() <= MAX_MACRO_DEF_BYTES {
+                defs.push(def);
+                spans.push(i..end);
+            }
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'\\' {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    (defs, spans)
+}
+
+fn parse_one_macro(
+    s: &str,
+    start: usize,
+    cmd: &str,
+    after_cmd: usize,
+    event_idx: usize,
+) -> Option<(MacroDef, usize)> {
+    let bytes = s.as_bytes();
+    let kind = match cmd {
+        "newcommand" => MacroKind::New,
+        "renewcommand" => MacroKind::Renew,
+        "providecommand" => MacroKind::Provide,
+        "DeclareMathOperator" => MacroKind::DeclareOp,
+        "def" => MacroKind::Def,
+        _ => return None,
+    };
+    let mut pos = after_cmd;
+    let starred = matches!(
+        kind,
+        MacroKind::New | MacroKind::Renew | MacroKind::Provide | MacroKind::DeclareOp
+    ) && bytes.get(pos) == Some(&b'*');
+    if starred {
+        pos += 1;
+    }
+    pos = skip_ws(s, pos);
+
+    match kind {
+        MacroKind::New | MacroKind::Renew | MacroKind::Provide => {
+            let name = if bytes.get(pos) == Some(&b'{') {
+                let close = find_matching_brace(s, pos)?;
+                let inner = s[pos + 1..close].trim();
+                let (cs, cs_end) = parse_cs_name(inner, 0)?;
+                if cs_end != inner.len() {
+                    return None;
+                }
+                pos = close + 1;
+                cs.to_owned()
+            } else {
+                let (cs, cs_end) = parse_cs_name(s, pos)?;
+                pos = cs_end;
+                cs.to_owned()
+            };
+            // Optional [nargs] (and optional [default] ignored by RaTeX if present).
+            let mut nargs_spec = String::new();
+            for idx in 0..2 {
+                let next = skip_ws(s, pos);
+                if bytes.get(next) == Some(&b'[') {
+                    let rel_end = s[next + 1..].find(']')?;
+                    if idx == 0 {
+                        let count = s[next + 1..next + 1 + rel_end].trim();
+                        if !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()) {
+                            nargs_spec = format!("[{count}]");
+                        }
+                    }
+                    pos = next + 1 + rel_end + 1;
+                } else {
+                    break;
+                }
+            }
+            pos = skip_ws(s, pos);
+            let close = find_matching_brace(s, pos)?;
+            let body = &s[pos + 1..close];
+            let end = close + 1;
+            // Use `\providecommand` as the emitted carrier: RaTeX accepts it for both
+            // brand-new and redefined commands without throwing exists/missing errors.
+            let emitted = format!(r"\providecommand{{\{name}}}{nargs_spec}{{{body}}}");
+            Some((
+                MacroDef {
+                    event_idx,
+                    name,
+                    kind,
+                    emitted,
+                },
+                end,
+            ))
+        }
+        MacroKind::DeclareOp => {
+            let close_name = find_matching_brace(s, pos)?;
+            let inner = s[pos + 1..close_name].trim();
+            let (cs, cs_end) = parse_cs_name(inner, 0)?;
+            if cs_end != inner.len() {
+                return None;
+            }
+            pos = skip_ws(s, close_name + 1);
+            let close_body = find_matching_brace(s, pos)?;
+            let body = &s[pos + 1..close_body];
+            let end = close_body + 1;
+            let op_cmd = if starred {
+                r"\operatorname*"
+            } else {
+                r"\operatorname"
+            };
+            let emitted = format!(r"\providecommand{{\{cs}}}{{{op_cmd}{{{body}}}}}");
+            Some((
+                MacroDef {
+                    event_idx,
+                    name: cs.to_owned(),
+                    kind,
+                    emitted,
+                },
+                end,
+            ))
+        }
+        MacroKind::Def => {
+            let (cs, mut cur) = parse_cs_name(s, pos)?;
+            // Scan optional parameter pattern (#1#2...) until `{`
+            while cur < bytes.len() && bytes[cur] != b'{' {
+                if bytes[cur] == b'\n' || bytes[cur] == b'}' {
+                    return None;
+                }
+                cur += 1;
+            }
+            let close = find_matching_brace(s, cur)?;
+            let end = close + 1;
+            Some((
+                MacroDef {
+                    event_idx,
+                    name: cs.to_owned(),
+                    kind,
+                    emitted: s[start..end].to_owned(),
+                },
+                end,
+            ))
+        }
+    }
+}
+
+fn is_macro_only(s: &str, spans: &[Range<usize>]) -> bool {
+    if spans.is_empty() {
+        return false;
+    }
+    let mut cur = 0usize;
+    for span in spans {
+        if !s[cur..span.start].trim().is_empty() {
+            return false;
+        }
+        cur = span.end;
+    }
+    s[cur..].trim().is_empty()
+}
+
+fn collect_referenced_cs(s: &str, out: &mut HashSet<String>) {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if let Some((name, end)) = parse_cs_name(s, i) {
+                out.insert(name.to_owned());
+                i = end;
+            } else {
+                i += 2;
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NumberedEnv {
+    Single { starred: bool },
+    MultiRow { starred: bool },
+}
+
+fn classify_outer_env(name: &str) -> Option<NumberedEnv> {
+    match name {
+        "equation" | "multline" => Some(NumberedEnv::Single { starred: false }),
+        "equation*" | "multline*" => Some(NumberedEnv::Single { starred: true }),
+        "align" | "gather" | "eqnarray" | "alignat" => {
+            Some(NumberedEnv::MultiRow { starred: false })
+        }
+        "align*" | "gather*" | "eqnarray*" | "alignat*" => {
+            Some(NumberedEnv::MultiRow { starred: true })
+        }
+        _ => None,
+    }
+}
+
+/// If `s` (trimmed) is a single top-level `\begin{env}...\end{env}` block,
+/// returns `(env_name, kind, body_start_in_s, body_end_in_s)`.
+fn parse_outer_env(s: &str) -> Option<(&str, NumberedEnv, usize, usize)> {
+    let trimmed_start = s.len() - s.trim_start().len();
+    let trimmed_end = s.trim_end().len();
+    let slice = &s[trimmed_start..trimmed_end];
+    let rest = slice.strip_prefix(r"\begin{")?;
+    let env_end = rest.find('}')?;
+    let env_name = &rest[..env_end];
+    let kind = classify_outer_env(env_name)?;
+    let end_marker = format!(r"\end{{{env_name}}}");
+    if !slice.ends_with(&end_marker) {
+        return None;
+    }
+    let mut body_start = trimmed_start + r"\begin{".len() + env_end + 1;
+    // `alignat` / `alignat*` take a required column count `{n}` right after `\begin{alignat}`.
+    if env_name.starts_with("alignat") {
+        let next = skip_ws(s, body_start);
+        if let Some(close) = find_matching_brace(s, next) {
+            body_start = close + 1;
+        }
+    }
+    let body_end = trimmed_end - end_marker.len();
+    if body_start > body_end {
+        return None;
+    }
+    // Verify the opening `\begin{env}` matches the final `\end{env}` (no sibling outer envs).
+    let body = &s[body_start..body_end];
+    let mut depth = 1usize;
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if body[i..].starts_with(r"\begin{")
+                && let Some(close) = find_matching_brace(body, i + r"\begin".len())
+            {
+                depth += 1;
+                i = close + 1;
+                continue;
+            }
+            if body[i..].starts_with(r"\end{")
+                && let Some(close) = find_matching_brace(body, i + r"\end".len())
+            {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return None;
+                }
+                i = close + 1;
+                continue;
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    if depth != 1 {
+        return None;
+    }
+    Some((env_name, kind, body_start, body_end))
+}
+
+/// Split an environment body into top-level rows separated by `\\` (respecting
+/// brace groups and nested `\begin{...}...\end{...}`). Returns byte ranges
+/// relative to `body` for each row's content (excluding the trailing `\\[...]`).
+fn split_top_level_rows(body: &str) -> Vec<Range<usize>> {
+    let bytes = body.as_bytes();
+    let mut rows = Vec::new();
+    let mut row_start = 0usize;
+    let mut brace_depth = 0usize;
+    let mut env_depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'{' {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'\\' {
+            if body[i..].starts_with(r"\begin{")
+                && let Some(close) = find_matching_brace(body, i + r"\begin".len())
+            {
+                env_depth += 1;
+                i = close + 1;
+                continue;
+            }
+            if body[i..].starts_with(r"\end{")
+                && let Some(close) = find_matching_brace(body, i + r"\end".len())
+            {
+                env_depth = env_depth.saturating_sub(1);
+                i = close + 1;
+                continue;
+            }
+            if brace_depth == 0 && env_depth == 0 && bytes.get(i + 1) == Some(&b'\\') {
+                rows.push(row_start..i);
+                let mut next = i + 2;
+                if bytes.get(next) == Some(&b'*') {
+                    next += 1;
+                }
+                let ws_next = skip_ws(body, next);
+                if bytes.get(ws_next) == Some(&b'[')
+                    && let Some(rel) = body[ws_next + 1..].find(']')
+                {
+                    next = ws_next + 1 + rel + 1;
+                }
+                row_start = next;
+                i = next;
+                continue;
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    rows.push(row_start..bytes.len());
+    rows
+}
+
+struct RowMeta {
+    label: Option<(usize, usize, String)>,
+    invalid_label: Option<(usize, usize, String)>,
+    manual_tag: Option<String>,
+    notag: bool,
+    has_math_content: bool,
+}
+
+/// Inspect a single top-level row (or single-equation body) for `\label`, `\tag`, `\notag`/`\nonumber`.
+fn scan_row_meta(row: &str) -> RowMeta {
+    let bytes = row.as_bytes();
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    let mut env_depth = 0usize;
+    let mut label = None;
+    let mut invalid_label = None;
+    let mut manual_tag = None;
+    let mut notag = false;
+    let mut stripped_len = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'{' {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'\\' {
+            if row[i..].starts_with(r"\begin{")
+                && let Some(close) = find_matching_brace(row, i + r"\begin".len())
+            {
+                env_depth += 1;
+                i = close + 1;
+                continue;
+            }
+            if row[i..].starts_with(r"\end{")
+                && let Some(close) = find_matching_brace(row, i + r"\end".len())
+            {
+                env_depth = env_depth.saturating_sub(1);
+                i = close + 1;
+                continue;
+            }
+            if brace_depth == 0
+                && env_depth == 0
+                && let Some((cmd, after_cmd)) = parse_cs_name(row, i)
+            {
+                if cmd == "notag" || cmd == "nonumber" {
+                    notag = true;
+                    stripped_len += after_cmd - i;
+                    i = after_cmd;
+                    continue;
+                }
+                if cmd == "label"
+                    && bytes.get(after_cmd) == Some(&b'{')
+                    && let Some(close) = find_matching_brace(row, after_cmd)
+                {
+                    let raw_key = &row[after_cmd + 1..close];
+                    if is_valid_key(raw_key) {
+                        label = Some((i, close + 1, raw_key.to_owned()));
+                    } else {
+                        invalid_label = Some((i, close + 1, raw_key.to_owned()));
+                    }
+                    stripped_len += close + 1 - i;
+                    i = close + 1;
+                    continue;
+                }
+                if cmd == "tag" {
+                    let mut p = after_cmd;
+                    if bytes.get(p) == Some(&b'*') {
+                        p += 1;
+                    }
+                    if bytes.get(p) == Some(&b'{')
+                        && let Some(close) = find_matching_brace(row, p)
+                    {
+                        let raw_tag = row[p + 1..close].trim();
+                        if !raw_tag.is_empty() && raw_tag.len() <= 128 {
+                            manual_tag = Some(raw_tag.to_owned());
+                        }
+                        stripped_len += close + 1 - i;
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+
+    let non_ws_len = row.bytes().filter(|b| !b.is_ascii_whitespace()).count();
+    let has_math_content = non_ws_len > stripped_len;
+    RowMeta {
+        label,
+        invalid_label,
+        manual_tag,
+        notag,
+        has_math_content,
+    }
+}
+
+/// Rewrite a row slice by stripping its `\label{...}` and injecting `\tag{N}` when needed.
+fn rewrite_row(
+    row: &str,
+    plan: &RowPlan,
+    labels: &HashMap<String, Option<String>>,
+) -> Option<String> {
+    if let Some((_, _, key)) = &plan.label_span
+        && labels.get(key).is_some_and(Option::is_none)
+    {
+        // Duplicate label: keep untouched so the ambiguity stays visible.
+        return None;
+    }
+    let mut out = if let Some((l_start, l_end, _)) = &plan.label_span {
+        let mut s = String::with_capacity(row.len());
+        s.push_str(&row[..*l_start]);
+        s.push_str(&row[*l_end..]);
+        s
+    } else {
+        row.to_owned()
+    };
+    if let Some(num) = &plan.number
+        && !plan.has_manual_tag
+    {
+        let trimmed_len = out.trim_end().len();
+        let trailing = out[trimmed_len..].to_owned();
+        out.truncate(trimmed_len);
+        out.push_str(&format!(r"\tag{{{num}}}"));
+        out.push_str(&trailing);
+    }
+    Some(out)
+}
+
+impl Equations {
+    #[cfg(test)]
+    pub(crate) fn observe(&mut self, event: &Event<'_>) {
+        let idx = self.env_plans.len() + self.macros.len();
+        self.observe_at(idx, event, 0..0);
+    }
+
+    pub(crate) fn observe_at(&mut self, event_idx: usize, event: &Event<'_>, source: Range<u64>) {
+        let text = match event {
+            Event::DisplayMath(s) | Event::InlineMath(s) => s.as_ref(),
+            _ => return,
+        };
+
+        // 1. Collect document-level macros.
+        let (defs, _spans) = extract_macros(text, event_idx);
+        for def in defs {
+            if self.macros.len() < MAX_DOC_MACROS {
+                self.macros.push(def);
+            } else if !self.macro_limit_reported {
+                self.macro_limit_reported = true;
+                self.diagnostics.push(MathDiagnostic {
+                    source: source.clone(),
+                    kind: MathDiagnosticKind::MacroLimitExceeded,
+                    message: format!("document macro count exceeds limit ({MAX_DOC_MACROS})"),
+                });
+            }
+        }
+
+        let Event::DisplayMath(s) = event else {
+            return;
+        };
+
+        // 2. Simple display equations (`formula\label{key}` / `formula\tag{T}\label{key}`).
+        if let Some((_, key, manual)) = definition(s) {
             let number = manual.map(str::to_owned).unwrap_or_else(|| {
                 self.next += 1;
                 self.next.to_string()
             });
-            self.labels
-                .entry(key.to_owned())
-                .and_modify(|v| *v = None)
-                .or_insert(Some(number));
+            self.register_label(key, number, source);
+            return;
         }
-    }
 
-    fn resolve(&self, event: &Event<'_>) -> Option<String> {
-        let text = match event {
-            Event::DisplayMath(s) => {
-                if let Some((formula, key, _)) = definition(s) {
-                    let n = self.labels.get(key)?.as_ref()?;
-                    return Some(format!(r"{formula}\qquad\tag{{{n}}}"));
+        // 3. Numbered / multiline environments (`equation`, `align`, `gather`, `eqnarray`, `multline`).
+        if let Some((_, env_kind, body_start, body_end)) = parse_outer_env(s) {
+            let body = &s[body_start..body_end];
+            match env_kind {
+                NumberedEnv::Single { starred } => {
+                    let meta = scan_row_meta(body);
+                    if let Some((_, _, raw)) = meta.invalid_label {
+                        self.diagnostics.push(MathDiagnostic {
+                            source: source.clone(),
+                            kind: MathDiagnosticKind::InvalidLabelKey { raw: raw.clone() },
+                            message: format!("invalid equation label key `{raw}`"),
+                        });
+                    }
+                    let number = if meta.notag {
+                        None
+                    } else if let Some(manual) = meta.manual_tag.clone() {
+                        Some(manual)
+                    } else if !starred && meta.has_math_content {
+                        self.next += 1;
+                        Some(self.next.to_string())
+                    } else {
+                        None
+                    };
+                    if let (Some((_, _, key)), Some(num)) = (&meta.label, &number) {
+                        self.register_label(key, num.clone(), source);
+                    }
+                    self.env_plans.insert(
+                        event_idx,
+                        EnvPlan::Single {
+                            body_start,
+                            body_end,
+                            label_span: meta.label,
+                            number,
+                            has_manual_tag: meta.manual_tag.is_some(),
+                        },
+                    );
                 }
-                s.trim()
+                NumberedEnv::MultiRow { starred } => {
+                    let row_ranges = split_top_level_rows(body);
+                    let mut row_plans = Vec::with_capacity(row_ranges.len());
+                    for range in row_ranges {
+                        let row_slice = &body[range.clone()];
+                        let meta = scan_row_meta(row_slice);
+                        if let Some((_, _, raw)) = meta.invalid_label {
+                            self.diagnostics.push(MathDiagnostic {
+                                source: source.clone(),
+                                kind: MathDiagnosticKind::InvalidLabelKey { raw: raw.clone() },
+                                message: format!("invalid equation label key `{raw}`"),
+                            });
+                        }
+                        let number = if meta.notag {
+                            None
+                        } else if let Some(manual) = meta.manual_tag.clone() {
+                            Some(manual)
+                        } else if !starred && meta.has_math_content {
+                            self.next += 1;
+                            Some(self.next.to_string())
+                        } else {
+                            None
+                        };
+                        if let (Some((_, _, key)), Some(num)) = (&meta.label, &number) {
+                            self.register_label(key, num.clone(), source.clone());
+                        }
+                        row_plans.push(RowPlan {
+                            start: range.start,
+                            end: range.end,
+                            label_span: meta.label,
+                            number,
+                            has_manual_tag: meta.manual_tag.is_some(),
+                        });
+                    }
+                    self.env_plans.insert(
+                        event_idx,
+                        EnvPlan::MultiRow {
+                            body_start,
+                            body_end,
+                            rows: row_plans,
+                        },
+                    );
+                }
             }
-            Event::InlineMath(s) => s.trim(),
-            _ => return None,
-        };
-        if text.contains(r"\ref{") || text.contains(r"\eqref{") {
-            return self.references(text);
         }
-        None
     }
 
-    fn references(&self, text: &str) -> Option<String> {
+    fn register_label(&mut self, key: &str, number: String, source: Range<u64>) {
+        if let Some(existing) = self.labels.get_mut(key) {
+            *existing = None;
+            self.diagnostics.push(MathDiagnostic {
+                source,
+                kind: MathDiagnosticKind::DuplicateLabel {
+                    key: key.to_owned(),
+                },
+                message: format!("duplicate equation label `{key}`"),
+            });
+        } else {
+            self.labels.insert(key.to_owned(), Some(number));
+        }
+    }
+
+    fn active_macro_prefix(&self, event_idx: usize, formula: &str) -> String {
+        if self.macros.is_empty() {
+            return String::new();
+        }
+        // Check if this event itself defines macros locally.
+        let (local_defs, local_spans) = extract_macros(formula, event_idx);
+        if is_macro_only(formula, &local_spans) {
+            return String::new();
+        }
+        let local_names: HashSet<String> = local_defs.into_iter().map(|d| d.name).collect();
+
+        // Build active macro map for definitions strictly preceding `event_idx`.
+        let mut active_idx: HashMap<&str, usize> = HashMap::new();
+        for (i, def) in self.macros.iter().enumerate() {
+            if def.event_idx >= event_idx {
+                break;
+            }
+            match def.kind {
+                MacroKind::Provide => {
+                    active_idx.entry(def.name.as_str()).or_insert(i);
+                }
+                MacroKind::New | MacroKind::Renew | MacroKind::Def | MacroKind::DeclareOp => {
+                    active_idx.insert(def.name.as_str(), i);
+                }
+            }
+        }
+        if active_idx.is_empty() {
+            return String::new();
+        }
+
+        // Collect directly referenced control sequences and expand transitively.
+        let mut queue = HashSet::new();
+        collect_referenced_cs(formula, &mut queue);
+        for local in &local_names {
+            queue.remove(local);
+        }
+
+        let mut needed_indices: HashSet<usize> = HashSet::new();
+        let mut frontier: Vec<String> = queue.into_iter().collect();
+        while let Some(name) = frontier.pop() {
+            if let Some(&idx) = active_idx.get(name.as_str())
+                && needed_indices.insert(idx)
+            {
+                let mut inner = HashSet::new();
+                collect_referenced_cs(&self.macros[idx].emitted, &mut inner);
+                inner.remove(&self.macros[idx].name);
+                for dep in inner {
+                    if !local_names.contains(&dep) {
+                        frontier.push(dep);
+                    }
+                }
+            }
+        }
+        if needed_indices.is_empty() {
+            return String::new();
+        }
+
+        // Emit needed definitions in original declaration order.
+        let mut ordered: Vec<usize> = needed_indices.into_iter().collect();
+        ordered.sort_unstable();
+        let mut prefix = String::new();
+        for idx in ordered {
+            prefix.push_str(&self.macros[idx].emitted);
+        }
+        prefix
+    }
+
+    fn references(
+        &mut self,
+        text: &str,
+        source: &Range<u64>,
+        record_diags: bool,
+    ) -> Option<String> {
         let mut rest = text;
         let mut result = String::new();
+        let mut failed = false;
         while let Some((before, command)) = rest.split_once('\\') {
             result.push_str(before);
-            if command.starts_with('\\') || command.starts_with('%') {
+            if command.starts_with('%') {
                 return None;
+            }
+            if let Some(stripped) = command.strip_prefix('\\') {
+                // Keep `\\` line breaks inside multiline environments, while still
+                // keeping single-line raw escape rejection consistent when unlabelled.
+                result.push_str(r"\\");
+                rest = stripped;
+                continue;
             }
             let Some((key, tail)) = command
                 .strip_prefix("eqref{")
@@ -113,25 +999,182 @@ impl Equations {
                 rest = command;
                 continue;
             };
-            let n = self.labels.get(key)?.as_ref()?;
-            let label = if command.starts_with("eqref") {
-                format!("({n})")
-            } else {
-                n.clone()
-            };
-            result.push_str(&format!(r"\text{{{label}}}"));
+            match self.labels.get(key) {
+                Some(Some(n)) => {
+                    let label = if command.starts_with("eqref") {
+                        format!("({n})")
+                    } else {
+                        n.clone()
+                    };
+                    result.push_str(&format!(r"\text{{{label}}}"));
+                }
+                Some(None) => {
+                    failed = true;
+                    if record_diags {
+                        self.diagnostics.push(MathDiagnostic {
+                            source: source.clone(),
+                            kind: MathDiagnosticKind::AmbiguousReference {
+                                key: key.to_owned(),
+                            },
+                            message: format!("ambiguous reference to duplicated label `{key}`"),
+                        });
+                    }
+                }
+                None => {
+                    failed = true;
+                    if record_diags {
+                        self.diagnostics.push(MathDiagnostic {
+                            source: source.clone(),
+                            kind: MathDiagnosticKind::UnresolvedReference {
+                                key: key.to_owned(),
+                            },
+                            message: format!("unresolved reference to equation label `{key}`"),
+                        });
+                    }
+                }
+            }
             rest = tail;
+        }
+        if failed {
+            return None;
         }
         result.push_str(rest);
         Some(result)
     }
 
-    pub(crate) fn apply(&self, event: &mut Event<'_>) {
-        if let Some(value) = self.resolve(event)
+    fn resolve_at(
+        &mut self,
+        event_idx: usize,
+        event: &Event<'_>,
+        source: &Range<u64>,
+    ) -> Option<String> {
+        let mut rewritten: Option<String> = None;
+
+        match event {
+            Event::DisplayMath(s) => {
+                if let Some((formula, key, _)) = definition(s) {
+                    if let Some(Some(n)) = self.labels.get(key).cloned() {
+                        let resolved_formula =
+                            if formula.contains(r"\ref{") || formula.contains(r"\eqref{") {
+                                self.references(formula, source, true)
+                                    .unwrap_or_else(|| formula.to_owned())
+                            } else {
+                                formula.to_owned()
+                            };
+                        rewritten = Some(format!(r"{resolved_formula}\qquad\tag{{{n}}}"));
+                    }
+                } else if let Some(plan) = self.env_plans.get(&event_idx).cloned() {
+                    match plan {
+                        EnvPlan::Single {
+                            body_start,
+                            body_end,
+                            label_span,
+                            number,
+                            has_manual_tag,
+                        } => {
+                            let body = &s[body_start..body_end];
+                            let row_plan = RowPlan {
+                                start: 0,
+                                end: body.len(),
+                                label_span,
+                                number,
+                                has_manual_tag,
+                            };
+                            if let Some(new_body) = rewrite_row(body, &row_plan, &self.labels) {
+                                let new_body = if new_body.contains(r"\ref{")
+                                    || new_body.contains(r"\eqref{")
+                                {
+                                    self.references(&new_body, source, true).unwrap_or(new_body)
+                                } else {
+                                    new_body
+                                };
+                                let mut full = String::with_capacity(s.len() + 16);
+                                full.push_str(&s[..body_start]);
+                                full.push_str(&new_body);
+                                full.push_str(&s[body_end..]);
+                                rewritten = Some(full);
+                            }
+                        }
+                        EnvPlan::MultiRow {
+                            body_start,
+                            body_end,
+                            rows,
+                        } => {
+                            let body = &s[body_start..body_end];
+                            let mut rebuilt = String::with_capacity(body.len() + rows.len() * 12);
+                            let mut cur = 0usize;
+                            let mut ok = true;
+                            for row_plan in &rows {
+                                rebuilt.push_str(&body[cur..row_plan.start]);
+                                let slice = &body[row_plan.start..row_plan.end];
+                                if let Some(rw) = rewrite_row(slice, row_plan, &self.labels) {
+                                    rebuilt.push_str(&rw);
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                                cur = row_plan.end;
+                            }
+                            if ok {
+                                rebuilt.push_str(&body[cur..]);
+                                let rebuilt =
+                                    if rebuilt.contains(r"\ref{") || rebuilt.contains(r"\eqref{") {
+                                        self.references(&rebuilt, source, true).unwrap_or(rebuilt)
+                                    } else {
+                                        rebuilt
+                                    };
+                                let mut full = String::with_capacity(s.len() + 32);
+                                full.push_str(&s[..body_start]);
+                                full.push_str(&rebuilt);
+                                full.push_str(&s[body_end..]);
+                                rewritten = Some(full);
+                            }
+                        }
+                    }
+                } else {
+                    let trimmed = s.trim();
+                    if trimmed.contains(r"\ref{") || trimmed.contains(r"\eqref{") {
+                        rewritten = self.references(trimmed, source, true);
+                    }
+                }
+            }
+            Event::InlineMath(s) => {
+                let trimmed = s.trim();
+                if trimmed.contains(r"\ref{") || trimmed.contains(r"\eqref{") {
+                    rewritten = self.references(trimmed, source, true);
+                }
+            }
+            _ => return None,
+        }
+
+        let current_text = match (&rewritten, event) {
+            (Some(rw), _) => rw.as_str(),
+            (None, Event::DisplayMath(s) | Event::InlineMath(s)) => s.as_ref(),
+            _ => return None,
+        };
+        let prefix = self.active_macro_prefix(event_idx, current_text);
+        if !prefix.is_empty() {
+            Some(format!("{prefix}{current_text}"))
+        } else {
+            rewritten
+        }
+    }
+
+    pub(crate) fn apply_at(
+        &mut self,
+        event_idx: usize,
+        event: &mut Event<'_>,
+        source: &Range<u64>,
+    ) {
+        if let Some(value) = self.resolve_at(event_idx, event, source)
             && let Event::InlineMath(s) | Event::DisplayMath(s) = event
         {
             *s = value.into();
         }
+    }
+
+    pub(crate) fn into_diagnostics(self) -> Vec<MathDiagnostic> {
+        self.diagnostics
     }
 }
 
@@ -200,7 +1243,7 @@ $$y\label{b}$$";
     }
 
     #[test]
-    fn incomplete_groups_and_multiline_environments_are_not_targets() {
+    fn incomplete_groups_and_outer_env_labels_are_not_simple_targets() {
         for input in [
             r"\frac{a}{b\label{bad}",
             r"x}\label{bad}",
@@ -215,14 +1258,18 @@ $$y\label{b}$$";
         let mut eq = Equations::default();
         eq.observe(&Event::DisplayMath(r"x\label{a}".into()));
         assert_eq!(
-            eq.references(r"x+\ref{a}=\eqref{a}").unwrap(),
+            eq.references(r"x+\ref{a}=\eqref{a}", &(0..0), false)
+                .unwrap(),
             r"x+\text{1}=\text{(1)}"
         );
-        assert!(eq.references(r"\ref{a}+\ref{missing}").is_none());
+        assert!(
+            eq.references(r"\ref{a}+\ref{missing}", &(0..0), false)
+                .is_none()
+        );
     }
 
     #[test]
-    fn ambiguous_labels_and_code_are_never_resolved() {
+    fn ambiguous_labels_and_code_are_never_resolved_and_emit_diagnostics() {
         let d = papyrus_config::DialectOptions {
             enable_inline_math: true,
             ..Default::default()
@@ -239,5 +1286,89 @@ $$y\label{b}$$";
             payloads(&p),
             [r"x\label{a}", r"y\label{a}", r"\ref{k}", r"\eqref{a}"]
         );
+        assert!(p.math_diagnostics.iter().any(|diag| matches!(
+            &diag.kind,
+            MathDiagnosticKind::DuplicateLabel { key } if key == "a"
+        )));
+        assert!(p.math_diagnostics.iter().any(|diag| matches!(
+            &diag.kind,
+            MathDiagnosticKind::UnresolvedReference { key } if key == "k"
+        )));
+        assert!(p.math_diagnostics.iter().any(|diag| matches!(
+            &diag.kind,
+            MathDiagnosticKind::AmbiguousReference { key } if key == "a"
+        )));
+    }
+
+    #[test]
+    fn multiline_align_gather_and_equation_number_and_cross_reference() {
+        let d = papyrus_config::DialectOptions {
+            enable_inline_math: true,
+            ..Default::default()
+        };
+        let src = r"引用 $\eqref{eq1}$、$\eqref{row1}$、$\eqref{row3}$ 与 $\ref{g1}$。
+
+$$\begin{equation}
+E = mc^2 \label{eq1}
+\end{equation}$$
+
+$$\begin{align}
+a &= b + c \label{row1} \\
+  &= d + e \notag \\
+f &= g + \begin{pmatrix}1 & 0 \\ 0 & 1\end{pmatrix} \label{row3}
+\end{align}$$
+
+$$\begin{gather}
+u = v \tag{G.1}\label{g1}
+\end{gather}$$";
+        let (p, _, _) = prepare_preview(
+            None,
+            &Document::new(src).snapshot(),
+            &d,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(p.math_diagnostics.is_empty(), "{:?}", p.math_diagnostics);
+        let list = payloads(&p);
+        assert_eq!(list[0], r"\text{(1)}");
+        assert_eq!(list[1], r"\text{(2)}");
+        assert_eq!(list[2], r"\text{(3)}");
+        assert_eq!(list[3], r"\text{G.1}");
+        assert!(list[4].contains(r"\tag{1}") && !list[4].contains(r"\label{eq1}"));
+        assert!(list[5].contains(r"\tag{2}") && list[5].contains(r"\tag{3}"));
+        assert!(!list[5].contains(r"\label{row1}") && !list[5].contains(r"\label{row3}"));
+        assert!(list[6].contains(r"\tag{G.1}") && !list[6].contains(r"\label{g1}"));
+    }
+
+    #[test]
+    fn document_level_macros_propagate_redefine_and_invalidate_on_edit() {
+        let d = papyrus_config::DialectOptions {
+            enable_inline_math: true,
+            ..Default::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let src = r"$$\newcommand{\R}{\mathbb{R}}\newcommand{\norm}[1]{\left\|#1\right\|}\DeclareMathOperator{\argmin}{arg\,min}$$
+
+向量 $x \in \R^n$ 满足 $\norm{x} = 1$，最优解 $\argmin_x f(x)$。
+
+$$\renewcommand{\R}{\mathbf{R}}$$
+
+重定义后：$y \in \R$。";
+        let mut doc = Document::new(src);
+        let snap1 = doc.snapshot();
+        let (p1, proj1, _) = prepare_preview(None, &snap1, &d, &cancel).unwrap();
+        let list1 = payloads(&p1);
+        assert!(list1[1].starts_with(r"\providecommand{\R}{\mathbb{R}}"));
+        assert!(list1[2].starts_with(r"\providecommand{\norm}[1]{\left\|#1\right\|}"));
+        assert!(list1[3].starts_with(r"\providecommand{\argmin}{\operatorname{arg\,min}}"));
+        assert!(list1[5].starts_with(r"\providecommand{\R}{\mathbf{R}}"));
+
+        // Editing the macro definition must trigger full reparse and update dependents.
+        let pos = src.find(r"\mathbb{R}").unwrap() as u64;
+        doc.replace(pos..pos + r"\mathbb{R}".len() as u64, r"\mathcal{R}")
+            .unwrap();
+        let snap2 = doc.snapshot();
+        let (p2, _, _) = prepare_preview(Some((&snap1, &p1, &proj1)), &snap2, &d, &cancel).unwrap();
+        assert!(payloads(&p2)[1].starts_with(r"\providecommand{\R}{\mathcal{R}}"));
     }
 }
