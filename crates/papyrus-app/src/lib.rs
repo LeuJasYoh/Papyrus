@@ -363,6 +363,58 @@ mod tests {
     }
 
     #[gpui::test]
+    fn chinese_composition_replaces_only_the_selected_table_text(cx: &mut TestAppContext) {
+        use gpui::EntityInputHandler;
+        use papyrus_core::Document;
+        use papyrus_editor::Editor;
+
+        let source = "|😀列|公式|\n|---|---|\n|原文|$x$|";
+        let start = source.split_once("原文").unwrap().0.encode_utf16().count();
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            let e = Editor::new(Document::new(source), cx);
+            e.focus_handle(cx).focus(window, cx);
+            e
+        });
+        cx.update(|window, cx| {
+            editor.update(cx, |e, cx| {
+                for commit in [false, true] {
+                    e.replace_and_mark_text_in_range(
+                        Some(start..start + 2),
+                        "zhong",
+                        Some(5..5),
+                        window,
+                        cx,
+                    );
+                    e.replace_and_mark_text_in_range(None, "中文😀", Some(4..4), window, cx);
+                    assert_eq!(e.marked_text_range(window, cx), Some(start..start + 4));
+                    assert_eq!(e.document.prefix(1024).unwrap(), source);
+                    let reversed = std::ops::Range {
+                        start: start + 2,
+                        end: start,
+                    };
+                    e.set_selected_text_range(reversed, window, cx);
+                    assert_eq!(
+                        e.selected_text_range(false, window, cx).unwrap().range,
+                        start + 4..start + 4
+                    );
+                    if commit {
+                        e.replace_text_in_range(None, "中文", window, cx);
+                        assert_eq!(
+                            e.document.prefix(1024).unwrap(),
+                            source.replace("原文", "中文")
+                        );
+                        e.undo(window, cx);
+                    } else {
+                        e.unmark_text(window, cx);
+                    }
+                    assert_eq!(e.document.prefix(1024).unwrap(), source);
+                    assert!(!e.document.is_dirty());
+                }
+            })
+        });
+    }
+
+    #[gpui::test]
     async fn unsaved_close_three_button_prompt(cx: &mut TestAppContext) {
         let (_, cx) = cx.add_window_view(|window, cx| {
             let focus = cx.focus_handle();

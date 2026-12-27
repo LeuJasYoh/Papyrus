@@ -34,9 +34,23 @@ pub(super) fn run() {
     ));
     fs::create_dir(&root).unwrap();
     let path = root.join("中文.md");
-    let source = format!(
-        "# 中文标题\n\n![图](图.svg)\n\n{}",
+    let mut source = format!(
+        "# 中文标题\n\n![图](图.svg)\n\n$$E=mc^2\\label{{energy}}$$\n\n<details><summary>实验记录</summary>测量完成</details>\n\n{}",
         "## 段落\n\n```mermaid\nflowchart TD\n A[起点] --> B[终点]\n B --> C\n```\n\n".repeat(30)
+    );
+    source.push_str(
+        r"## 混合排版
+
+3. 先读公式 $\eqref{energy}$
+   - [x] 校对中文与 **粗体**
+4. 复核数据[^unit]
+
+$$x^2+y^2=z^2\label{triangle}$$
+
+<details><summary>实验记录</summary>测量完成</details>
+
+[^unit]: 单位已核对。
+",
     );
     fs::write(&path, &source).unwrap();
     fs::write(root.join("图.svg"),r##"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="40"><rect width="300" height="40" fill="#abeacc"/><text x="10" y="25" font-size="16">中文文字</text></svg>"##).unwrap();
@@ -46,7 +60,10 @@ pub(super) fn run() {
         papyrus_editor::bind_keys(cx);
         cx.open_window(WindowOptions::default(), move |w, cx| {
             let app = cx.new(|cx| Papyrus::new(w, cx, Some(path.clone()), false));
-            app.update(cx, |_, cx| {
+            app.update(cx, |app, cx| {
+                app.active_theme = ThemeId::PapyrusTexFd;
+                app.editor
+                    .update(cx, |editor, cx| editor.set_theme(ThemeId::PapyrusTexFd, cx));
                 cx.spawn_in(w, async move |view, cx| {
                     cx.background_executor()
                         .timer(Duration::from_millis(1200))
@@ -67,6 +84,7 @@ pub(super) fn run() {
                                 let text = || editor.read(cx).document.prefix(8192).unwrap();
                                 match step {
                                     0 => {
+                                        assert!(editor.read(cx).theme().is_dark);
                                         assert_eq!(text(), source);
                                         assert!(editor.read(cx).is_preview());
                                         editor.update(cx, |e, c| e.toggle_preview(w, c));

@@ -99,6 +99,9 @@ impl Editor {
         self.document.utf16_to_byte(offset as u64).ok()
     }
     fn bytes_for_utf16_range(&self, range: Range<usize>) -> Option<Range<u64>> {
+        if range.start > range.end {
+            return None;
+        }
         Some(self.byte_for_utf16(range.start)?..self.byte_for_utf16(range.end)?)
     }
     fn to_utf16_range(&self, range: Range<u64>) -> Option<Range<usize>> {
@@ -185,8 +188,10 @@ impl EntityInputHandler for Editor {
             self.changed(window, cx);
             return;
         }
-        let original = if let Some(c) = self.composition.take() {
-            c.original
+        // Keep the existing mark until range validation succeeds. A rejected
+        // update must not discard the IME's still-active replacement range.
+        let original = if let Some(c) = &self.composition {
+            c.original.clone()
         } else if let Some(r) = range {
             let Some(r) = self.bytes_for_utf16_range(r) else {
                 return;
@@ -200,6 +205,7 @@ impl EntityInputHandler for Editor {
             return;
         }
         let selection = selected
+            .filter(|r| r.start <= r.end)
             .and_then(|r| Some(utf16_byte(text, r.start)?..utf16_byte(text, r.end)?))
             .unwrap_or(text.len() as u64..text.len() as u64);
         self.composition = Some(Composition {
