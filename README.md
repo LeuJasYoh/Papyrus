@@ -56,10 +56,11 @@ cargo run --locked -p papyrus-media --example scroll_stress
 
 ## TODO · M7.4 渲染完备性
 
-- [ ] 对照 CommonMark 和 GFM 验证嵌套列表、引用、表格与脚注，修复导出时的内容丢失。
+- [x] 建立首批 100 组嵌套行内投影检查，修复 PDF 紧凑项与脚注正文缺失。
+- [ ] 扩充 CommonMark 和 GFM 组合，逐页核对复杂表格、长列表与脚注。
 - [ ] 对照 KaTeX 验证数学命令、AMS 环境、mhchem 化学公式和中文混排。
-- [ ] 支持文档级数学宏、公式自动编号和交叉引用。
-- [ ] 扩大 Mermaid 图表测试，完善复杂布局、主题适配和节点内公式渲染。
+- [ ] 扩展带标签公式的编号与引用，补齐多行环境、文档级宏和错误定位。
+- [ ] 在首批 23 类 Mermaid 样本基础上验证复杂布局、主题和多图种节点公式。
 - [ ] 为即时预览、HTML 和 PDF 建立视觉回归测试，覆盖中文输入法与多种 DPI。
 
 详见[发展路线图](docs/roadmap.md)。当前支持范围见[渲染兼容表](docs/compatibility.md)。
