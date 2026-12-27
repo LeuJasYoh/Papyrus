@@ -39,6 +39,9 @@ pub(super) enum Decoration {
         top_y: Pixels,
         lang: String,
     },
+    DiagnosticUnderline {
+        bounds: Bounds<Pixels>,
+    },
 }
 
 // Each laid-out block contributes two points (source byte, pixel top).
@@ -137,7 +140,7 @@ struct Inline {
     height: f32,
     width: f32,
 }
-type ActiveMathPreview = (String, Range<u64>);
+type ActiveMathPreview = (String, u64, Range<u64>);
 
 #[allow(clippy::too_many_arguments)]
 fn inline_formulas(
@@ -149,11 +152,17 @@ fn inline_formulas(
     width: f32,
     theme: &papyrus_theme::DocumentTheme,
     w: &Window,
-) -> (PreviewRow, Vec<Inline>, Option<ActiveMathPreview>) {
+) -> (
+    PreviewRow,
+    Vec<Inline>,
+    Option<ActiveMathPreview>,
+    Vec<MathDiagnosticEntry>,
+) {
     let mut objects = vec![];
-    let mut active_preview: Option<(String, Range<u64>)> = None;
+    let mut active_preview: Option<ActiveMathPreview> = None;
+    let mut diagnostics: Vec<MathDiagnosticEntry> = vec![];
     if row.boundaries.is_empty() {
-        return (row, objects, active_preview);
+        return (row, objects, active_preview, diagnostics);
     }
     let font_size = f32::from(row.font_size);
     let ink = rgb(theme.text_primary.to_u32_rgb());
@@ -178,8 +187,25 @@ fn inline_formulas(
             continue;
         };
         let caret_in_span = !read_only && event.source.start <= caret && caret <= event.source.end;
+        let delim_len = if row
+            .boundaries
+            .iter()
+            .find(|(_, s)| *s == event.source.start)
+            .and_then(|(d, _)| row.text.get(*d..))
+            .is_some_and(|s| s.starts_with(r"\(") || s.starts_with("$`") || s.starts_with("$$"))
+        {
+            2u64
+        } else {
+            1u64
+        };
+        let body_start = (event.source.start + delim_len).min(event.source.end);
         if caret_in_span && !source.trim().is_empty() {
-            active_preview = Some((source.to_string(), event.source.clone()));
+            active_preview = Some((source.to_string(), body_start, event.source.clone()));
+            if let Some(diag) =
+                rich_media::diagnose_formula_span(source, body_start, event.source.clone())
+            {
+                diagnostics.push(diag);
+            }
         }
         if caret_in_span || is_editing_line || source.trim().is_empty() {
             continue;
@@ -217,6 +243,11 @@ fn inline_formulas(
             ink,
             w,
         ) else {
+            if let Some(diag) =
+                rich_media::diagnose_formula_span(source, body_start, event.source.clone())
+            {
+                diagnostics.push(diag);
+            }
             continue;
         };
         let reserved = ((f32::from(test.bounds.size.width) + 2.) / space_width).ceil() as usize;
@@ -261,7 +292,7 @@ fn inline_formulas(
             width: f32::from(test.bounds.size.width),
         });
     }
-    (row, objects, active_preview)
+    (row, objects, active_preview, diagnostics)
 }
 struct Line {
     breaks: bool,
@@ -586,6 +617,9 @@ impl Editor {
             .chain(&mut state.floating_media[first.3..])
         {
             media.source = shift(media.source.start)..shift(media.source.end);
+            for (_, target) in &mut media.hits {
+                *target = shift(*target);
+            }
         }
         for pic in &mut state.pictures[first.2..] {
             pic.source = shift(pic.source);
@@ -626,11 +660,12 @@ impl Editor {
         let zoom_f = self.zoom.factor();
         let font_size = self.effective_font_size_px();
         let mut reveal_media = false;
-        let mut active_math_block_preview: Option<(String, Range<u64>)> = None;
+        let mut active_math_block_preview: Option<ActiveMathPreview> = None;
+        let mut block_math_diag: Option<MathDiagnosticEntry> = None;
         if reuse
             && let Some((_, parsed, _)) = &self.parsed
-            && let Some((span, kind)) =
-                rich_media::block_media_with_options(parsed, at, &self.dialect)
+            && let Some((span, body_start, kind)) =
+                rich_media::block_media_with_body(parsed, at, &self.dialect)
         {
             let caret_in_block = !self.read_only && span.start <= caret && caret <= span.end;
             let editing_in_block = self.rich()
@@ -642,38 +677,51 @@ impl Editor {
                 if let rich_media::BlockMedia::Math(ref source) = kind
                     && !source.trim().is_empty()
                 {
-                    active_math_block_preview = Some((source.clone(), span.clone()));
+                    block_math_diag =
+                        rich_media::diagnose_formula_span(source, body_start, span.clone());
+                    active_math_block_preview = Some((source.clone(), body_start, span.clone()));
                 }
             } else {
                 let ink = rgb(theme.text_primary.to_u32_rgb());
                 let math_fs = (font_size * 1.25).max(16.);
                 let media = match kind {
-                    rich_media::BlockMedia::Math(source) => rich_media::formula(
-                        &source,
-                        span.clone(),
-                        origin,
-                        width,
-                        math_fs,
-                        ink,
-                        window,
-                    ),
+                    rich_media::BlockMedia::Math(ref source) => {
+                        let rendered = rich_media::formula(
+                            source,
+                            span.clone(),
+                            origin,
+                            width,
+                            math_fs,
+                            ink,
+                            window,
+                        );
+                        if rendered.is_none() {
+                            block_math_diag =
+                                rich_media::diagnose_formula_span(source, body_start, span.clone());
+                        }
+                        rendered
+                    }
                     rich_media::BlockMedia::Mermaid(source) => self
                         .pictures
                         .diagram(&source, theme.is_dark)
                         .map(|(image, dims)| {
                             rich_media::diagram_bitmap(
+                                &source,
                                 span.clone(),
+                                body_start,
                                 origin,
                                 width,
                                 image,
                                 dims,
                                 zoom_f,
+                                theme.is_dark,
                             )
                         })
                         .or_else(|| {
                             rich_media::mermaid(
                                 &source,
                                 span.clone(),
+                                body_start,
                                 origin,
                                 width,
                                 theme.is_dark,
@@ -978,7 +1026,7 @@ impl Editor {
             origin: point(origin.x - self.horizontal, origin.y),
             width: if self.is_preview() { width } else { f32::MAX },
         };
-        let (line, inline, active_inline_preview) = if reuse
+        let (line, inline, active_inline_preview, inline_math_diags) = if reuse
             && !reveal_media
             && let Some((_, parsed, _)) = &self.parsed
             && let Some(block) = parsed
@@ -1002,8 +1050,9 @@ impl Editor {
                 window,
             )
         } else {
-            (line, vec![], None)
+            (line, vec![], None, vec![])
         };
+        let row_start_idx = state.rows.len();
         let mut height = layout.wrap(
             line,
             &theme,
@@ -1012,21 +1061,106 @@ impl Editor {
             &inline,
             self.composition.is_none().then_some(&mut self.shapes),
         );
-        // Live floating math preview card directly below the active editing line.
+        // Attach visual error underlines for document-level MathDiagnostic and
+        // formula-level diagnose_syntax spans overlapping this laid-out line.
+        let mut row_diags: Vec<MathDiagnosticEntry> = inline_math_diags;
+        if let Some(diag) = block_math_diag.clone() {
+            row_diags.push(diag);
+        }
+        if reuse && let Some((_, parsed, _)) = &self.parsed {
+            for diag in &parsed.math_diagnostics {
+                if diag.source.start < end && diag.source.end > at {
+                    row_diags.push(MathDiagnosticEntry {
+                        source: diag.source.clone(),
+                        message: diag.message.clone(),
+                    });
+                }
+            }
+        }
+        if !row_diags.is_empty() {
+            for row in &state.rows[row_start_idx..] {
+                for diag in &row_diags {
+                    let lo = diag.source.start.max(row.start);
+                    let hi = diag.source.end.min(row.end);
+                    if lo < hi {
+                        let rect = row.rect(lo, hi);
+                        if rect.size.width > px(0.) {
+                            state
+                                .decorations
+                                .push(Decoration::DiagnosticUnderline { bounds: rect });
+                        }
+                    }
+                }
+            }
+        }
+        // Live floating math preview card and/or diagnostic banner below the active line.
         let active_math = active_math_block_preview
-            .filter(|(_, span)| next >= span.end || (at <= caret && caret <= end))
+            .filter(|(_, _, span)| next >= span.end || (at <= caret && caret <= end))
             .or(active_inline_preview);
-        if let Some((math_src, math_span)) = active_math
-            && let Some(card) = rich_media::formula_preview_card(
+        let mut float_y = height + 4.;
+        if let Some((math_src, body_start, math_span)) = active_math {
+            let syn_diag =
+                rich_media::diagnose_formula_span(&math_src, body_start, math_span.clone());
+            if let Some(diag) = syn_diag {
+                let card = rich_media::diagnostic_card(
+                    "公式语法错误：",
+                    &diag.message,
+                    diag.source.start,
+                    math_span.clone(),
+                    point(origin.x, origin.y + px(float_y)),
+                    width,
+                    font_size,
+                    &theme,
+                    window,
+                );
+                float_y += f32::from(card.bounds.size.height) + 4.;
+                state.floating_media.push(card);
+            } else if let Some(card) = rich_media::formula_preview_card(
                 &math_src,
-                math_span,
-                point(origin.x, origin.y + px(height + 4.)),
+                math_span.clone(),
+                point(origin.x, origin.y + px(float_y)),
                 width,
                 (font_size * 1.12).max(15.),
                 &theme,
                 window,
-            )
+            ) {
+                float_y += f32::from(card.bounds.size.height) + 4.;
+                state.floating_media.push(card);
+            }
+            if let Some(doc_diag) = row_diags.iter().find(|d| {
+                d.source.start < math_span.end
+                    && d.source.end > math_span.start
+                    && Some(*d) != block_math_diag.as_ref()
+            }) {
+                let card = rich_media::diagnostic_card(
+                    "公式诊断：",
+                    &doc_diag.message,
+                    doc_diag.source.start,
+                    doc_diag.source.clone(),
+                    point(origin.x, origin.y + px(float_y)),
+                    width,
+                    font_size,
+                    &theme,
+                    window,
+                );
+                state.floating_media.push(card);
+            }
+        } else if caret_on_row
+            && let Some(doc_diag) = row_diags
+                .iter()
+                .find(|d| d.source.start <= caret && caret <= d.source.end)
         {
+            let card = rich_media::diagnostic_card(
+                "公式诊断：",
+                &doc_diag.message,
+                doc_diag.source.start,
+                doc_diag.source.clone(),
+                point(origin.x, origin.y + px(float_y)),
+                width,
+                font_size,
+                &theme,
+                window,
+            );
             state.floating_media.push(card);
         }
         if reuse

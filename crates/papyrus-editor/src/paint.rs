@@ -235,6 +235,30 @@ impl Element for SourceSurface {
                         let origin = point(right_x - shaped.width, top_y);
                         let _ = shaped.paint(origin, px(14.), TextAlign::Left, None, window, cx);
                     }
+                    layout::Decoration::DiagnosticUnderline { bounds: rect } => {
+                        if !visible_y(*rect) {
+                            continue;
+                        }
+                        let rect = *rect;
+                        let wash = if theme.is_dark {
+                            rgba(0xEF444428)
+                        } else {
+                            rgba(0xDC262618)
+                        };
+                        let line_color = if theme.is_dark {
+                            rgb(0xF87171)
+                        } else {
+                            rgb(0xDC2626)
+                        };
+                        window.paint_quad(fill(rect, wash));
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(rect.origin.x, rect.bottom() - px(2.)),
+                                size(rect.size.width.max(px(4.)), px(2.)),
+                            ),
+                            line_color,
+                        ));
+                    }
                 }
             }
 
@@ -384,9 +408,16 @@ impl Element for SourceSurface {
         self.0.update(cx, |editor, _| {
             editor.scrollbar = state.scrollbar;
             editor.image_hits = state
-                .pictures
+                .floating_media
                 .iter()
-                .map(|p| (p.bounds, p.source))
+                .flat_map(|m| {
+                    m.hits
+                        .iter()
+                        .copied()
+                        .chain(std::iter::once((m.bounds, m.source.start)))
+                })
+                .chain(state.media.iter().flat_map(|m| m.hits.iter().copied()))
+                .chain(state.pictures.iter().map(|p| (p.bounds, p.source)))
                 .chain(state.media.iter().map(|m| (m.bounds, m.source.start)))
                 .collect();
             editor.rows = std::mem::take(&mut state.rows);

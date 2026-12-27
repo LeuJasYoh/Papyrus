@@ -1,5 +1,6 @@
 use super::*;
 use papyrus_media::diagram::{self, Marker, Primitive};
+use papyrus_media::math as rich_math;
 use papyrus_typeset::math::{self, MathDraw};
 use pulldown_cmark::{CodeBlockKind, Event, Tag, TagEnd};
 use std::collections::HashMap;
@@ -7,8 +8,412 @@ use std::sync::{Mutex, OnceLock};
 
 const MAX_MATH_CACHE_ENTRIES: usize = 1024;
 const MAX_DIAGRAM_CACHE_ENTRIES: usize = 256;
+const MAX_GLYPH_CACHE_ENTRIES: usize = 4096;
 type MathLayoutMap = HashMap<(String, u32), Arc<math::MathLayout>>;
 type DiagramLayoutMap = HashMap<(String, bool), Arc<diagram::LaidOutDiagram>>;
+
+fn native_math_engine() -> &'static Mutex<rich_math::Engine> {
+    static ENGINE: OnceLock<Mutex<rich_math::Engine>> = OnceLock::new();
+    ENGINE.get_or_init(|| Mutex::new(rich_math::Engine::default()))
+}
+
+fn is_wide_fallback_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x1100..=0x115F
+            | 0x2E80..=0x303E
+            | 0x3041..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x2FFFD
+    )
+}
+
+fn fallback_font_for(name: &str) -> gpui::Font {
+    let mut font = gpui::font("Microsoft YaHei");
+    font.fallbacks = Some(FontFallbacks::from_fonts(vec![
+        "Source Han Serif SC".into(),
+        "Segoe UI Symbol".into(),
+        "Segoe UI Emoji".into(),
+        "Cambria Math".into(),
+        "Times New Roman".into(),
+    ]));
+    if name.contains("Bold") {
+        font.weight = FontWeight::BOLD;
+    }
+    if name.contains("Italic") {
+        font.style = FontStyle::Italic;
+    }
+    font
+}
+
+fn katex_font_for(name: &str) -> gpui::Font {
+    let (family, style) = name.split_once('-').unwrap_or((name, "Regular"));
+    let mut font = match family {
+        "CJK" | "Emoji" => fallback_font_for(name),
+        _ => gpui::font(SharedString::from(format!("KaTeX_{family}"))),
+    };
+    if style.contains("Bold") {
+        font.weight = FontWeight::BOLD;
+    }
+    if style.contains("Italic") {
+        font.style = FontStyle::Italic;
+    }
+    font
+}
+
+/// Measure a non-KaTeX glyph (CJK, emoji, extended Unicode) in `em` units using
+/// GPUI's live DirectWrite text system, falling back to `papyrus-media`'s real
+/// system font metrics (for headless/test text systems) and safe width bounds.
+fn measure_fallback_glyph_em(w: &Window, ch: char) -> rich_math::GlyphMetrics {
+    const SAMPLE_PX: f32 = 64.0;
+    let mut buf = [0u8; 4];
+    let s = ch.encode_utf8(&mut buf);
+    let text: SharedString = s.to_owned().into();
+    let run = TextRun {
+        len: text.len(),
+        font: fallback_font_for("CJK-Regular"),
+        color: gpui::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let shaped = w
+        .text_system()
+        .shape_line(text, px(SAMPLE_PX), &[run], None);
+    let width_px = f32::from(shaped.width);
+    let ascent_px = f32::from(shaped.ascent);
+    let descent_px = f32::from(shaped.descent);
+    let total_v = ascent_px + descent_px;
+    if width_px.is_finite()
+        && width_px > 0.0
+        && total_v.is_finite()
+        && (24.0..=140.0).contains(&total_v)
+    {
+        return rich_math::GlyphMetrics {
+            width: f64::from(width_px / SAMPLE_PX),
+            height: f64::from((ascent_px / SAMPLE_PX).max(0.0)),
+            depth: f64::from((descent_px / SAMPLE_PX).max(0.0)),
+        };
+    }
+    if let Some(m) = diagram::measure_fallback_glyph_em(ch) {
+        return m;
+    }
+    if is_wide_fallback_char(ch) {
+        rich_math::GlyphMetrics {
+            width: 1.0,
+            height: 0.85,
+            depth: 0.15,
+        }
+    } else {
+        rich_math::GlyphMetrics {
+            width: 0.6,
+            height: 0.75,
+            depth: 0.2,
+        }
+    }
+}
+
+/// Lay out a LaTeX formula with real CJK and non-KaTeX fallback glyph metrics.
+pub(super) fn layout_math_scene(
+    source: &str,
+    display: bool,
+    w: &Window,
+) -> Option<Arc<rich_math::Scene>> {
+    if source.len() > 8192 || source.matches('{').count() > 256 {
+        return None;
+    }
+    rich_math::check_nesting_depth(source).ok()?;
+    let style = if display {
+        rich_math::Style::Display
+    } else {
+        rich_math::Style::Text
+    };
+    let initial = {
+        let mut engine = native_math_engine()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        engine.render(source, style).ok()?
+    };
+    if initial.missing_metrics.is_empty() {
+        return Some(initial);
+    }
+    let measured: Vec<(char, rich_math::GlyphMetrics)> = initial
+        .missing_metrics
+        .iter()
+        .filter_map(|&cp| {
+            let ch = char::from_u32(cp)?;
+            Some((ch, measure_fallback_glyph_em(w, ch)))
+        })
+        .collect();
+    if measured.is_empty() {
+        return Some(initial);
+    }
+    let mut engine = native_math_engine()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _ = engine.set_metrics(measured);
+    engine.render(source, style).ok()
+}
+
+#[derive(Clone)]
+enum ResolvedGlyph {
+    Atlas(gpui::FontId, gpui::GlyphId),
+    Outline(Arc<Vec<mathglyph::PathCommand>>),
+}
+
+type MathGlyphCache = Mutex<HashMap<(String, u32, bool), Option<ResolvedGlyph>>>;
+
+fn resolve_math_glyph(
+    font: &str,
+    codepoint: u32,
+    fallback: bool,
+    window: &Window,
+) -> Option<ResolvedGlyph> {
+    static CACHE: OnceLock<MathGlyphCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (font.to_owned(), codepoint, fallback);
+    if let Some(hit) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return hit;
+    }
+    let ch = char::from_u32(codepoint);
+    let resolved = ch.and_then(|ch| {
+        if !fallback
+            && mathglyph::font_bytes(&format!("KaTeX_{font}.ttf")).is_some()
+            && !mathglyph::katex_has_m_glyph(font)
+        {
+            return mathglyph::katex_glyph_outline(font, codepoint).map(ResolvedGlyph::Outline);
+        }
+        let text: SharedString = ch.to_string().into();
+        let run = TextRun {
+            len: text.len(),
+            font: if fallback {
+                fallback_font_for(font)
+            } else {
+                katex_font_for(font)
+            },
+            color: gpui::black(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let line = window.text_system().shape_line(text, px(16.), &[run], None);
+        let run = line.runs.first()?;
+        let glyph = run.glyphs.first()?;
+        Some(ResolvedGlyph::Atlas(run.font_id, glyph.id))
+    });
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MAX_GLYPH_CACHE_ENTRIES && !guard.contains_key(&key) {
+        guard.clear();
+    }
+    guard.insert(key, resolved.clone());
+    resolved
+}
+
+fn scene_color(c: &rich_math::Color, ink: Rgba) -> Hsla {
+    if c.foreground {
+        let base: Hsla = ink.into();
+        Hsla {
+            a: base.a * c.rgba[3],
+            ..base
+        }
+    } else {
+        Rgba {
+            r: c.rgba[0],
+            g: c.rgba[1],
+            b: c.rgba[2],
+            a: c.rgba[3],
+        }
+        .into()
+    }
+}
+
+fn paint_outline_commands(
+    commands: &[mathglyph::PathCommand],
+    map: impl Fn(f64, f64) -> Point<Pixels>,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let mut builder = PathBuilder::fill();
+    for cmd in commands {
+        match *cmd {
+            mathglyph::PathCommand::MoveTo { x, y } => builder.move_to(map(x, y)),
+            mathglyph::PathCommand::LineTo { x, y } => builder.line_to(map(x, y)),
+            mathglyph::PathCommand::QuadTo { x1, y1, x, y } => {
+                builder.curve_to(map(x, y), map(x1, y1))
+            }
+            mathglyph::PathCommand::CubicTo {
+                x1,
+                y1,
+                x2,
+                y2,
+                x,
+                y,
+            } => builder.cubic_bezier_to(map(x, y), map(x1, y1), map(x2, y2)),
+            mathglyph::PathCommand::Close => builder.close(),
+        }
+    }
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn paint_scene_commands(
+    commands: &[rich_math::Command],
+    fill: bool,
+    map: impl Fn(f64, f64) -> Point<Pixels>,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let mut builder = if fill {
+        PathBuilder::fill()
+    } else {
+        PathBuilder::stroke(px(1.))
+    };
+    for cmd in commands {
+        match *cmd {
+            rich_math::Command::MoveTo { x, y } => builder.move_to(map(x, y)),
+            rich_math::Command::LineTo { x, y } => builder.line_to(map(x, y)),
+            rich_math::Command::QuadTo { x1, y1, x, y } => builder.curve_to(map(x, y), map(x1, y1)),
+            rich_math::Command::CubicTo {
+                x1,
+                y1,
+                x2,
+                y2,
+                x,
+                y,
+            } => builder.cubic_bezier_to(map(x, y), map(x1, y1), map(x2, y2)),
+            rich_math::Command::Close => builder.close(),
+        }
+    }
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn paint_math_scene(
+    scene: &rich_math::Scene,
+    origin: Point<Pixels>,
+    font_size: Pixels,
+    ink: Rgba,
+    window: &mut Window,
+) {
+    let fs = f32::from(font_size);
+    let at = |x: f64, y: f64| point(origin.x + px(x as f32 * fs), origin.y + px(y as f32 * fs));
+    let min_px = 1.0 / window.scale_factor().max(1.0);
+    for item in &scene.items {
+        match item {
+            rich_math::Item::Glyph {
+                x,
+                y,
+                scale,
+                font,
+                codepoint,
+                fallback,
+                color,
+            } => {
+                let tint = scene_color(color, ink);
+                match resolve_math_glyph(font, *codepoint, *fallback, window) {
+                    Some(ResolvedGlyph::Atlas(font_id, glyph_id)) => {
+                        let _ = window.paint_glyph(
+                            at(*x, *y),
+                            font_id,
+                            glyph_id,
+                            px(fs * *scale as f32),
+                            tint,
+                        );
+                    }
+                    Some(ResolvedGlyph::Outline(cmds)) => {
+                        let (gx, gy, k) = (*x, *y, *scale);
+                        paint_outline_commands(
+                            &cmds,
+                            |px_, py_| at(gx + px_ * k, gy + py_ * k),
+                            tint,
+                            window,
+                        );
+                    }
+                    None => {}
+                }
+            }
+            rich_math::Item::Line {
+                x,
+                y,
+                width,
+                thickness,
+                dashed,
+                color,
+            } => {
+                let tint = scene_color(color, ink);
+                let h = (*thickness as f32 * fs).max(min_px);
+                let w_px = (*width as f32 * fs).max(0.0);
+                let top_y = origin.y + px(*y as f32 * fs - h * 0.5);
+                let start_x = origin.x + px(*x as f32 * fs);
+                if *dashed {
+                    let dash = (h * 3.0).max(3.0);
+                    let gap = (h * 2.0).max(2.0);
+                    let mut cursor = 0.0f32;
+                    while cursor < w_px {
+                        let seg = dash.min(w_px - cursor);
+                        window.paint_quad(fill(
+                            Bounds::new(point(start_x + px(cursor), top_y), size(px(seg), px(h))),
+                            tint,
+                        ));
+                        cursor += dash + gap;
+                    }
+                } else {
+                    window.paint_quad(fill(
+                        Bounds::new(point(start_x, top_y), size(px(w_px), px(h))),
+                        tint,
+                    ));
+                }
+            }
+            rich_math::Item::Rect {
+                x,
+                y,
+                width,
+                height,
+                color,
+            } => {
+                let tint = scene_color(color, ink);
+                window.paint_quad(fill(
+                    Bounds::new(
+                        at(*x, *y),
+                        size(px(*width as f32 * fs), px(*height as f32 * fs)),
+                    ),
+                    tint,
+                ));
+            }
+            rich_math::Item::Path {
+                x,
+                y,
+                commands,
+                fill: is_fill,
+                color,
+            } => {
+                let tint = scene_color(color, ink);
+                paint_scene_commands(
+                    commands,
+                    *is_fill,
+                    |px_, py_| at(x + px_, y + py_),
+                    tint,
+                    window,
+                );
+            }
+        }
+    }
+}
 
 fn cached_math_layout(
     source: &str,
@@ -61,10 +466,11 @@ fn cached_diagram_layout(source: &str, dark: bool) -> Option<Arc<diagram::LaidOu
 pub(super) struct Media {
     pub bounds: Bounds<Pixels>,
     pub source: Range<u64>,
+    pub hits: Vec<(Bounds<Pixels>, u64)>,
     shapes: Vec<Draw>,
 }
 enum Draw {
-    Formula(Arc<mathglyph::MathLayout>, Point<Pixels>, Pixels, Rgba),
+    MathScene(Arc<rich_math::Scene>, Point<Pixels>, Pixels, Rgba),
     Diagram(Bounds<Pixels>, Arc<RenderImage>),
     Text(Box<ShapedLine>, Point<Pixels>, Pixels),
     Rect(Bounds<Pixels>, Rgba),
@@ -241,8 +647,8 @@ impl Media {
     pub fn paint(&self, w: &mut Window, cx: &mut App) {
         for item in &self.shapes {
             match item {
-                Draw::Formula(layout, origin, fs, ink) => {
-                    mathglyph::paint(layout, *origin, *fs, (*ink).into(), w)
+                Draw::MathScene(scene, origin, fs, ink) => {
+                    paint_math_scene(scene, *origin, *fs, *ink, w)
                 }
                 Draw::Diagram(bounds, image) => {
                     let _ = w.paint_image(
@@ -290,26 +696,169 @@ fn shape(w: &Window, text: &str, size: f32, math: bool, color: Rgba) -> ShapedLi
 fn point_at(origin: Point<Pixels>, factor: f32, x: f32, y: f32) -> Point<Pixels> {
     origin + point(px(x * factor), px(y * factor))
 }
+/// Map `papyrus-diagram::HitRegion` rectangles from diagram canvas coordinates
+/// into screen `Bounds<Pixels>` and exact document byte offsets inside the
+/// fenced Mermaid block.
+fn diagram_hit_regions(
+    source: &str,
+    span: &Range<u64>,
+    body_start: u64,
+    canvas_origin: Point<Pixels>,
+    canvas_size: Size<Pixels>,
+    dark: bool,
+) -> Vec<(Bounds<Pixels>, u64)> {
+    let Some(diagram) = cached_diagram_layout(source, dark) else {
+        return Vec::new();
+    };
+    if !(diagram.width > 0.0
+        && diagram.height > 0.0
+        && diagram.width.is_finite()
+        && diagram.height.is_finite())
+    {
+        return Vec::new();
+    }
+    let scale_x = f32::from(canvas_size.width) / diagram.width;
+    let scale_y = f32::from(canvas_size.height) / diagram.height;
+    let trimmed = source
+        .trim_start()
+        .trim_start_matches('\u{feff}')
+        .trim_start();
+    let trim_lead = source.len().saturating_sub(trimmed.len()) as u64;
+    let max_offset = span.end.saturating_sub(1).max(span.start);
+    let mut hits = Vec::with_capacity(diagram.scene.hit_regions.len());
+    for hit in &diagram.scene.hit_regions {
+        if hit.source_range.is_empty()
+            || !hit.rect.x.is_finite()
+            || !hit.rect.y.is_finite()
+            || !hit.rect.width.is_finite()
+            || !hit.rect.height.is_finite()
+            || hit.rect.width <= 0.0
+            || hit.rect.height <= 0.0
+        {
+            continue;
+        }
+        let target =
+            (body_start + trim_lead + hit.source_range.start as u64).clamp(span.start, max_offset);
+        let bounds = Bounds::new(
+            canvas_origin
+                + point(
+                    px(hit.rect.x as f32 * scale_x),
+                    px(hit.rect.y as f32 * scale_y),
+                ),
+            size(
+                px((hit.rect.width as f32 * scale_x).max(2.0)),
+                px((hit.rect.height as f32 * scale_y).max(2.0)),
+            ),
+        );
+        hits.push((bounds, target));
+    }
+    hits
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn diagram_bitmap(
+    source: &str,
     span: Range<u64>,
+    body_start: u64,
     origin: Point<Pixels>,
     width: f32,
     img: Arc<RenderImage>,
     dims: Size<Pixels>,
     zoom: f32,
+    dark: bool,
 ) -> Media {
     let k = (zoom * 0.5).min(width / f32::from(dims.width));
     let bounds = Bounds::new(
         origin + point(px((width - f32::from(dims.width) * k) * 0.5), px(10.)),
         size(dims.width * k, dims.height * k),
     );
+    let hits = diagram_hit_regions(source, &span, body_start, bounds.origin, bounds.size, dark);
     Media {
         bounds,
         source: span,
+        hits,
         shapes: vec![Draw::Diagram(bounds, img)],
     }
 }
 
+/// Diagnose a single LaTeX formula using `papyrus_media::math::diagnose_syntax`
+/// and map any local byte span back to exact document UTF-8 byte coordinates.
+pub(super) fn diagnose_formula_span(
+    source: &str,
+    body_start: u64,
+    span: Range<u64>,
+) -> Option<MathDiagnosticEntry> {
+    let diag = rich_math::diagnose_syntax(source)?;
+    let mapped = match diag.range {
+        Some(local) if local.start <= source.len() => {
+            let start = (body_start + local.start as u64).clamp(span.start, span.end);
+            let raw_end = (body_start + local.end.min(source.len()) as u64).clamp(start, span.end);
+            let end = if raw_end == start && start < span.end {
+                let tail = &source[local.start..];
+                let ch_len = tail.chars().next().map_or(1, char::len_utf8) as u64;
+                (start + ch_len).min(span.end)
+            } else {
+                raw_end
+            };
+            start..end
+        }
+        _ => span,
+    };
+    Some(MathDiagnosticEntry {
+        source: mapped,
+        message: diag.message,
+    })
+}
+
+/// Floating diagnostic banner displayed below an active formula or broken math
+/// reference. Clicking the banner jumps directly to the offending source offset.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn diagnostic_card(
+    prefix: &str,
+    message: &str,
+    target: u64,
+    span: Range<u64>,
+    origin: Point<Pixels>,
+    width: f32,
+    font_size: f32,
+    theme: &papyrus_theme::DocumentTheme,
+    w: &Window,
+) -> Media {
+    let text = format!("{prefix}{message}");
+    let fs = (font_size * 0.84).clamp(11.0, 14.0);
+    let ink = if theme.is_dark {
+        rgb(0xFCA5A5)
+    } else {
+        rgb(0xB91C1C)
+    };
+    let bg = if theme.is_dark {
+        rgb(0x2F171A)
+    } else {
+        rgb(0xFEF2F2)
+    };
+    let border = if theme.is_dark {
+        rgb(0xDC2626)
+    } else {
+        rgb(0xEF4444)
+    };
+    let shaped = shape(w, &text, fs, false, ink);
+    let card_w = (f32::from(shaped.width) + 24.0).clamp(140.0, width.max(140.0));
+    let card_h = (fs * 1.45 + 12.0).max(26.0);
+    let card_bounds = Bounds::new(origin, size(px(card_w), px(card_h)));
+    let text_origin = point(origin.x + px(12.0), origin.y + px(6.0));
+    Media {
+        bounds: card_bounds,
+        source: span,
+        hits: vec![(card_bounds, target)],
+        shapes: vec![
+            Draw::Rect(card_bounds, border),
+            Draw::Rect(card_bounds.inset(px(1.0)), bg),
+            Draw::Text(Box::new(shaped), text_origin, px(fs * 1.4)),
+        ],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn native_formula(
     source: &str,
     span: Range<u64>,
@@ -318,24 +867,26 @@ fn native_formula(
     font_size: f32,
     color: Rgba,
     display: bool,
+    w: &Window,
 ) -> Option<Media> {
-    if source.len() > 8192 || source.matches('{').count() > 256 {
+    let scene = layout_math_scene(source, display, w)?;
+    let scene_w = scene.width as f32;
+    let scene_h = (scene.height + scene.depth) as f32;
+    if !(scene_w > 0. && scene_h > 0. && scene_w.is_finite() && scene_h.is_finite())
+        || scene.items.len() > 4096
+    {
         return None;
     }
-    papyrus_media::math::check_nesting_depth(source).ok()?;
-    let layout = mathglyph::layout(source, display).ok()?;
-    if layout.width <= 0. || layout.total_height() <= 0. || layout.items().len() > 4096 {
-        return None;
-    }
-    let fs = font_size.min(width / layout.width);
-    let dims = size(px(layout.width * fs), px(layout.total_height() * fs));
+    let fs = font_size.min(width / scene_w);
+    let dims = size(px(scene_w * fs), px(scene_h * fs));
     if display {
         origin += point((px(width) - dims.width) * 0.5, px(10.));
     }
     Some(Media {
         bounds: Bounds::new(origin, dims),
         source: span,
-        shapes: vec![Draw::Formula(layout, origin, px(fs), color)],
+        hits: Vec::new(),
+        shapes: vec![Draw::MathScene(scene, origin, px(fs), color)],
     })
 }
 pub(super) fn formula(
@@ -350,8 +901,16 @@ pub(super) fn formula(
     if source.trim().is_empty() {
         return None;
     }
-    if let Some(media) = native_formula(source, span.clone(), origin, width, font_size, color, true)
-    {
+    if let Some(media) = native_formula(
+        source,
+        span.clone(),
+        origin,
+        width,
+        font_size,
+        color,
+        true,
+        w,
+    ) {
         return Some(media);
     }
     let layout = cached_math_layout(source, font_size, |t, s| {
@@ -424,6 +983,7 @@ pub(super) fn formula_preview_card(
     Some(Media {
         bounds: card_bounds,
         source: span,
+        hits: Vec::new(),
         shapes,
     })
 }
@@ -439,9 +999,16 @@ pub(super) fn formula_at(
     if source.trim().is_empty() {
         return None;
     }
-    if let Some(media) =
-        native_formula(source, span.clone(), origin, width, font_size, color, false)
-    {
+    if let Some(media) = native_formula(
+        source,
+        span.clone(),
+        origin,
+        width,
+        font_size,
+        color,
+        false,
+        w,
+    ) {
         return Some(media);
     }
     let layout = cached_math_layout(source, font_size, |t, s| {
@@ -501,6 +1068,7 @@ pub(super) fn formula_at(
     Some(Media {
         bounds,
         source: span,
+        hits: Vec::new(),
         shapes,
     })
 }
@@ -535,6 +1103,7 @@ fn push_arrowhead(
 pub(super) fn mermaid(
     source: &str,
     span: Range<u64>,
+    body_start: u64,
     origin: Point<Pixels>,
     width: f32,
     dark: bool,
@@ -705,9 +1274,11 @@ pub(super) fn mermaid(
             }
         }
     }
+    let hits = diagram_hit_regions(source, &span, body_start, bounds.origin, bounds.size, dark);
     Some(Media {
         bounds,
         source: span,
+        hits,
         shapes,
     })
 }
@@ -725,6 +1296,13 @@ pub(super) fn block_media_with_options(
     at: u64,
     dialect: &papyrus_config::DialectOptions,
 ) -> Option<(Range<u64>, BlockMedia)> {
+    block_media_with_body(parsed, at, dialect).map(|(span, _, media)| (span, media))
+}
+pub(super) fn block_media_with_body(
+    parsed: &ParsedDocument,
+    at: u64,
+    dialect: &papyrus_config::DialectOptions,
+) -> Option<(Range<u64>, u64, BlockMedia)> {
     let block = parsed
         .blocks
         .get(parsed.blocks.partition_point(|b| b.source.end <= at))?;
@@ -732,21 +1310,34 @@ pub(super) fn block_media_with_options(
         return None;
     }
     let events = parsed.events.get(block.events.clone())?;
-    if let Some(Event::DisplayMath(math)) = events.first().map(|e| &e.event) {
-        return Some((block.source.clone(), BlockMedia::Math(math.to_string())));
+    if let Some(first) = events.first()
+        && let Event::DisplayMath(math) = &first.event
+    {
+        let body_start = (first.source.start + 2).min(first.source.end);
+        return Some((
+            block.source.clone(),
+            body_start,
+            BlockMedia::Math(math.to_string()),
+        ));
     }
     if let Some(Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(lang)))) =
         events.first().map(|e| &e.event)
         && let Some(kind) = papyrus_media::rich::fenced(lang, dialect)
     {
         let mut source = String::new();
+        let mut body_start = None;
         for e in events {
             if let Event::Text(text) = &e.event {
-                source.push_str(text)
+                if body_start.is_none() {
+                    body_start = Some(e.source.start);
+                }
+                source.push_str(text);
             }
         }
+        let body_start = body_start.unwrap_or(block.source.start);
         return Some((
             block.source.clone(),
+            body_start,
             if kind == papyrus_media::rich::Kind::Mermaid {
                 BlockMedia::Mermaid(source)
             } else {
@@ -762,10 +1353,15 @@ pub(super) fn block_media_with_options(
     if block.kind == papyrus_markdown::BlockKind::Container(TagEnd::Paragraph)
         && let [start, math, end] = events
         && matches!(&start.event, Event::Start(Tag::Paragraph))
-        && let Event::DisplayMath(math) = &math.event
+        && let Event::DisplayMath(body) = &math.event
         && matches!(&end.event, Event::End(TagEnd::Paragraph))
     {
-        return Some((block.source.clone(), BlockMedia::Math(math.to_string())));
+        let body_start = (math.source.start + 2).min(math.source.end);
+        return Some((
+            block.source.clone(),
+            body_start,
+            BlockMedia::Math(body.to_string()),
+        ));
     }
     None
 }
@@ -1134,5 +1730,162 @@ mod tests {
         assert!(delimiter_glyph("()").is_none());
         assert!(large_delimiter("(", 20.0, 20.0).is_none());
         assert!(large_delimiter("(", 20.5, 20.0).is_some());
+    }
+
+    #[gpui::test]
+    fn live_math_preview_measures_cjk_and_non_katex_fallback_glyphs(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|w, _| {
+            let short = super::layout_math_scene(r"\text{一}", true, w).expect("short cjk");
+            let long = super::layout_math_scene(r"\text{一二三四五}", true, w).expect("long cjk");
+            assert!(
+                short.missing_metrics.is_empty(),
+                "fallback metrics must be registered for short CJK: {:?}",
+                short.missing_metrics
+            );
+            assert!(
+                long.missing_metrics.is_empty(),
+                "fallback metrics must be registered for long CJK: {:?}",
+                long.missing_metrics
+            );
+            assert!(
+                long.width > short.width * 3.0,
+                "CJK fallback advance width must scale with glyph count: {} vs {}",
+                long.width,
+                short.width
+            );
+            let mixed = super::layout_math_scene(
+                r"\frac{\text{位移}}{\text{时间}} = \text{速度} \cdot \textcolor{red}{v}",
+                true,
+                w,
+            )
+            .expect("mixed cjk formula");
+            assert!(mixed.missing_metrics.is_empty());
+            assert!(mixed.items.iter().any(|item| matches!(
+                item,
+                papyrus_media::math::Item::Glyph {
+                    fallback: true,
+                    codepoint,
+                    ..
+                } if *codepoint == '位' as u32
+            )));
+            assert!(mixed.items.iter().any(|item| matches!(
+                item,
+                papyrus_media::math::Item::Glyph { color, .. } if !color.foreground && color.rgba[0] > 0.5
+            )));
+        });
+    }
+
+    #[gpui::test]
+    fn mermaid_hit_region_click_jumps_to_node_source_range(cx: &mut gpui::TestAppContext) {
+        use gpui::{AppContext, Bounds, point, px, size};
+        let md = "前文段落\n\n```mermaid\nflowchart TD\n  Start[开始节点] --> End[结束节点]\n```\n\n后文\n";
+        let end_node_offset = md.find("End[结束节点]").unwrap() as u64;
+        let fence_start = md.find("```mermaid").unwrap() as u64;
+        let cx = cx.add_empty_window();
+        cx.update(|w, cx| {
+            let editor = cx.new(|cx| super::Editor::new(Document::new(md), cx));
+            editor.update(cx, |e, cx| {
+                // Keep caret at byte 0 (outside the Mermaid block) so the diagram renders.
+                e.request_parse(w, cx);
+                let bounds = Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)));
+                let state = e.layout_surface(bounds, w, cx);
+                let diagram_media = state
+                    .media
+                    .iter()
+                    .find(|m| m.source.start == fence_start)
+                    .expect("mermaid media should be laid out");
+                assert!(
+                    !diagram_media.hits.is_empty(),
+                    "mermaid diagram must expose HitRegion click targets"
+                );
+                // Verify at least one HitRegion targets the second node strictly inside the body
+                // (not merely fence_start).
+                let target_hit = diagram_media
+                    .hits
+                    .iter()
+                    .find(|(_, offset)| *offset >= end_node_offset)
+                    .expect("End node HitRegion must map to its source offset");
+                assert!(
+                    target_hit.1 > fence_start && target_hit.1 < diagram_media.source.end,
+                    "node hit offset {} should lie inside Mermaid block body {:?}",
+                    target_hit.1,
+                    diagram_media.source
+                );
+                // Verify Editor::hit resolves a click inside that HitRegion to the node offset.
+                e.image_hits = state
+                    .media
+                    .iter()
+                    .flat_map(|m| m.hits.iter().copied())
+                    .chain(state.media.iter().map(|m| (m.bounds, m.source.start)))
+                    .collect();
+                e.rows = state.rows;
+                e.rows_version = Some((e.document.version(), e.document.content_id()));
+                let center = point(
+                    target_hit.0.origin.x + target_hit.0.size.width * 0.5,
+                    target_hit.0.origin.y + target_hit.0.size.height * 0.5,
+                );
+                assert_eq!(e.hit(center), Some(target_hit.1));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn math_diagnostics_and_syntax_errors_surface_in_editor_ui(cx: &mut gpui::TestAppContext) {
+        use gpui::{AppContext, Bounds, point, px, size};
+        let md = concat!(
+            "前文\n\n",
+            "$$\\frac{1}$$\n\n",
+            "$$a = 1 \\label{dup}$$\n\n",
+            "$$b = 2 \\label{dup}$$\n\n",
+            "引用 $\\eqref{missing}$ 结束。\n",
+        );
+        let broken_start = md.find(r"$$\frac{1}$$").unwrap() as u64;
+        let cx = cx.add_empty_window();
+        cx.update(|w, cx| {
+            let editor = cx.new(|cx| super::Editor::new(Document::new(md), cx));
+            editor.update(cx, |e, cx| {
+                e.request_parse(w, cx);
+                let diags = e.math_diagnostics();
+                assert!(
+                    diags.len() >= 3,
+                    "expected syntax + duplicate label + unresolved ref diagnostics, got: {diags:?}"
+                );
+                assert!(
+                    diags.iter().any(|d| d.source.start >= broken_start
+                        && d.source.end <= broken_start + r"$$\frac{1}$$".len() as u64),
+                    "missing syntax diagnostic for \\frac{{1}}: {diags:?}"
+                );
+                assert!(
+                    diags.iter().any(|d| d.message.contains("dup")),
+                    "missing duplicate label diagnostic: {diags:?}"
+                );
+                assert!(
+                    diags.iter().any(|d| d.message.contains("missing")),
+                    "missing unresolved reference diagnostic: {diags:?}"
+                );
+
+                // Jump to the first diagnostic (broken syntax formula) and lay out surface.
+                assert!(e.jump_to_next_math_diagnostic(w, cx));
+                assert!(e.math_diagnostic_at_caret().is_some());
+                let bounds = Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)));
+                let state = e.layout_surface(bounds, w, cx);
+                assert!(
+                    state.decorations.iter().any(|d| matches!(
+                        d,
+                        super::layout::Decoration::DiagnosticUnderline { .. }
+                    )),
+                    "expected DiagnosticUnderline decoration on broken formula"
+                );
+                assert!(
+                    !state.floating_media.is_empty(),
+                    "expected floating diagnostic banner card while caret is on broken formula"
+                );
+                assert!(
+                    !state.floating_media[0].hits.is_empty(),
+                    "diagnostic banner card must carry a click jump target"
+                );
+            });
+        });
     }
 }

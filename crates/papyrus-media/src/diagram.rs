@@ -72,7 +72,7 @@ pub fn layout_with_theme(source: &str, theme: Theme) -> Option<LaidOutDiagram> {
 
 /// Measure a single non-KaTeX character (e.g. CJK) in `em` units using the shared
 /// system font metrics database, for RaTeX fallback glyph layout.
-pub(crate) fn measure_fallback_glyph_em(ch: char) -> Option<crate::math::GlyphMetrics> {
+pub fn measure_fallback_glyph_em(ch: char) -> Option<crate::math::GlyphMetrics> {
     let mut buf = [0u8; 4];
     let text = ch.encode_utf8(&mut buf);
     let mut guard = shared_fonts().lock().ok()?;

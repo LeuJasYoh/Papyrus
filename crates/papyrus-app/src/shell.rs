@@ -27,10 +27,19 @@ impl Render for Papyrus {
         } else {
             self.status.as_str()
         };
-        let status = if editor.status.is_empty() {
-            session_status.to_owned()
-        } else {
-            format!("{}  {}", session_status, editor.status)
+        let math_diag_hint = editor
+            .math_diagnostic_at_caret()
+            .map(|d| format!("公式诊断：{}", d.message));
+        let status = match (
+            session_status.is_empty(),
+            editor.status.is_empty(),
+            math_diag_hint.as_deref(),
+        ) {
+            (_, true, Some(diag)) if session_status.is_empty() => diag.to_owned(),
+            (_, true, Some(diag)) => format!("{session_status}  {diag}"),
+            (_, true, None) => session_status.to_owned(),
+            (true, false, _) => editor.status.clone(),
+            (false, false, _) => format!("{}  {}", session_status, editor.status),
         };
         let mode = if editor.read_only {
             "只读"

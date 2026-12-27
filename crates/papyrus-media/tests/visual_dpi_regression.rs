@@ -222,3 +222,69 @@ fn multi_dpi_rasterization_scales_proportionally_and_is_deterministic() {
     assert!(pdf_bytes.len() > 8_000, "exported PDF suspiciously small");
     assert!(svg.contains("DPI 视觉回归"));
 }
+
+#[test]
+fn preview_math_and_mermaid_match_html_pdf_export_geometry() {
+    use papyrus_media::{diagram, math, rich};
+
+    let mut engine = math::Engine::default();
+    for expr in [
+        r"\text{总能量 } E = mc^2",
+        r"\frac{\text{位移}}{\text{时间}} = \text{速度}",
+        r"\ce{SO4^2- + Ba^2+ -> BaSO4 v}",
+        r"\begin{cases} x^2 & x \ge 0 \\ -x & x < 0 \end{cases}",
+    ] {
+        // Live preview path: math::Engine + real Windows FallbackGlyphMetrics
+        let initial = engine.render(expr, math::Style::Display).unwrap();
+        if !initial.missing_metrics.is_empty() {
+            let measured: Vec<_> = initial
+                .missing_metrics
+                .iter()
+                .filter_map(|&cp| {
+                    let ch = char::from_u32(cp)?;
+                    Some((ch, diagram::measure_fallback_glyph_em(ch)?))
+                })
+                .collect();
+            engine.set_metrics(measured).unwrap();
+        }
+        let preview_scene = engine.render(expr, math::Style::Display).unwrap();
+        assert!(
+            preview_scene.missing_metrics.is_empty(),
+            "live preview left missing fallback metrics for {expr}: {:?}",
+            preview_scene.missing_metrics
+        );
+        let preview_ratio = preview_scene.width / (preview_scene.height + preview_scene.depth);
+
+        // HTML / PDF export path: rich::render (48 px/em + 3 pt padding)
+        let export_img = rich::render(rich::Kind::Display, expr, [20, 20, 20]).unwrap();
+        let export_ratio = export_img.width() as f64 / export_img.height() as f64;
+
+        // Aspect ratios match closely (allowing for RaTeX SVG 3pt padding around tight em box).
+        let rel_diff = (preview_ratio - export_ratio).abs() / preview_ratio.max(export_ratio);
+        assert!(
+            rel_diff < 0.28,
+            "preview vs export aspect ratio drift for {expr}: preview={preview_ratio:.3} export={export_ratio:.3} (diff={rel_diff:.3})"
+        );
+    }
+
+    // Mermaid: verify native layout (HitRegion source jump + vector preview) and
+    // export rasterization agree on dimensions and non-empty HitRegions.
+    for src in [
+        "flowchart LR\n  A[输入节点] --> B[处理节点] --> C[输出节点]",
+        "sequenceDiagram\n  Alice->>Bob: 请求\n  Bob-->>Alice: 响应",
+        "classDiagram\n  class Engine {\n    +render()\n  }",
+    ] {
+        for (dark, theme) in [(false, diagram::Theme::Light), (true, diagram::Theme::Dark)] {
+            let laid = diagram::layout_with_theme(src, theme).unwrap();
+            assert!(!laid.scene.hit_regions.is_empty(), "missing HitRegions");
+            let bmp = rich::diagram_preview(src, dark).unwrap();
+            let laid_ratio = f64::from(laid.width) / f64::from(laid.height);
+            let bmp_ratio = bmp.width() as f64 / bmp.height() as f64;
+            let rel_diff = (laid_ratio - bmp_ratio).abs() / laid_ratio.max(bmp_ratio);
+            assert!(
+                rel_diff < 0.05,
+                "mermaid preview vs bitmap ratio mismatch (dark={dark}): {laid_ratio:.3} vs {bmp_ratio:.3}"
+            );
+        }
+    }
+}

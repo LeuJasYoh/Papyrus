@@ -203,6 +203,14 @@ impl EventEmitter<ContextMenuRequested> for Editor {}
 type CodeHighlightLine = (u64, Vec<papyrus_typeset::highlight::HighlightSpan>);
 type CodeHighlightCache = std::collections::HashMap<(u64, u64, u64), Vec<CodeHighlightLine>>;
 
+/// Source-ranged math diagnostic surfaced to the editor UI (combining document-level
+/// `papyrus_markdown::MathDiagnostic` and formula-level `papyrus_media::math::diagnose_syntax`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MathDiagnosticEntry {
+    pub source: Range<u64>,
+    pub message: String,
+}
+
 pub struct Editor {
     pub document: Document,
     pub path: Option<std::path::PathBuf>,
@@ -419,6 +427,92 @@ impl Editor {
         self.move_to(range.start, false, window, cx);
         self.move_to(range.end, true, window, cx);
         self.focus.focus(window, cx);
+    }
+
+    /// Collect all document-level (`MathDiagnostic`) and formula-level (`diagnose_syntax`)
+    /// math diagnostics in source order.
+    pub fn math_diagnostics(&self) -> Vec<MathDiagnosticEntry> {
+        let Some((_, parsed, _)) = &self.parsed else {
+            return Vec::new();
+        };
+        let mut out: Vec<MathDiagnosticEntry> = parsed
+            .math_diagnostics
+            .iter()
+            .map(|d| MathDiagnosticEntry {
+                source: d.source.clone(),
+                message: d.message.clone(),
+            })
+            .collect();
+        for block in &parsed.blocks {
+            if let Some((span, body_start, rich_media::BlockMedia::Math(src))) =
+                rich_media::block_media_with_body(parsed, block.source.start, &self.dialect)
+            {
+                if let Some(diag) = rich_media::diagnose_formula_span(&src, body_start, span) {
+                    out.push(diag);
+                }
+                continue;
+            }
+            for ev in &parsed.events[block.events.clone()] {
+                match &ev.event {
+                    pulldown_cmark::Event::InlineMath(src)
+                    | pulldown_cmark::Event::DisplayMath(src) => {
+                        let delim = if matches!(ev.event, pulldown_cmark::Event::DisplayMath(_)) {
+                            2u64
+                        } else {
+                            let prefix = self
+                                .document
+                                .read(ev.source.start..(ev.source.start + 2).min(ev.source.end))
+                                .ok();
+                            if prefix
+                                .as_deref()
+                                .is_some_and(|p| p == r"\(" || p == "$`" || p == "$$")
+                            {
+                                2u64
+                            } else {
+                                1u64
+                            }
+                        };
+                        let body_start = (ev.source.start + delim).min(ev.source.end);
+                        if let Some(diag) =
+                            rich_media::diagnose_formula_span(src, body_start, ev.source.clone())
+                        {
+                            out.push(diag);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out.sort_by_key(|d| (d.source.start, d.source.end));
+        out
+    }
+
+    /// Return the first math diagnostic overlapping the current caret, if any.
+    pub fn math_diagnostic_at_caret(&self) -> Option<MathDiagnosticEntry> {
+        let caret = self.caret;
+        self.math_diagnostics()
+            .into_iter()
+            .find(|d| d.source.start <= caret && caret <= d.source.end)
+    }
+
+    /// Jump the caret to the next math diagnostic after the current caret (wrapping around).
+    pub fn jump_to_next_math_diagnostic(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let diags = self.math_diagnostics();
+        if diags.is_empty() {
+            return false;
+        }
+        let target = diags
+            .iter()
+            .find(|d| d.source.start > self.caret)
+            .unwrap_or(&diags[0]);
+        self.reveal(target.source.clone(), window, cx);
+        self.status = format!("公式诊断：{}", target.message);
+        cx.notify();
+        true
     }
     pub fn reload_clean(
         &mut self,

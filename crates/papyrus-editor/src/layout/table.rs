@@ -205,25 +205,26 @@ impl Editor {
                 .copied()
                 .unwrap_or(papyrus_markdown::table::ColumnAlign::Left);
             let cell_width = (widths[c] - cell_pad_x * 2.).max(24.);
-            let (mut line, inline, active_cell_math) = if !row_events.is_empty() && !caret_in_cell {
-                let cell_events: Vec<_> = row_events
-                    .iter()
-                    .filter(|ev| ev.source.start >= range.start && ev.source.end <= range.end)
-                    .cloned()
-                    .collect();
-                inline_formulas(
-                    line,
-                    &cell_events,
-                    u64::MAX,
-                    self.read_only,
-                    false,
-                    cell_width,
-                    &theme,
-                    w,
-                )
-            } else {
-                (line, vec![], None)
-            };
+            let (mut line, inline, active_cell_math, _cell_diags) =
+                if !row_events.is_empty() && !caret_in_cell {
+                    let cell_events: Vec<_> = row_events
+                        .iter()
+                        .filter(|ev| ev.source.start >= range.start && ev.source.end <= range.end)
+                        .cloned()
+                        .collect();
+                    inline_formulas(
+                        line,
+                        &cell_events,
+                        u64::MAX,
+                        self.read_only,
+                        false,
+                        cell_width,
+                        &theme,
+                        w,
+                    )
+                } else {
+                    (line, vec![], None, vec![])
+                };
             let _ = active_cell_math;
             if mapped.start != range.start {
                 for (_, pos) in &mut line.boundaries {
