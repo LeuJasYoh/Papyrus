@@ -25,8 +25,12 @@
 //! [`io::ErrorKind::Interrupted`]: std::io::ErrorKind::Interrupted
 //! [`io::ErrorKind::InvalidInput`]: std::io::ErrorKind::InvalidInput
 
+pub mod knowledge;
 pub mod quick_open;
 pub mod replace;
+
+pub use papyrus_links as links;
+pub use papyrus_search as index;
 
 use papyrus_core::{LARGE_THRESHOLD, Snapshot};
 use papyrus_markdown::parse;

@@ -7,7 +7,9 @@ license.workspace = true
 [dependencies]
 pulldown-cmark.workspace = true
 papyrus-core = { path = "../papyrus-core" }
+papyrus-links = { path = "../papyrus-links" }
 papyrus-markdown = { path = "../papyrus-markdown" }
+papyrus-search = { path = "../papyrus-search" }
 regex = "=1.13.2"
 
 [lib]
