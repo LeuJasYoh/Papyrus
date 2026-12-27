@@ -4315,7 +4315,7 @@ dependencies = [
 
 [[package]]
 name = "papyrus-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "embed-resource",
  "gpui-pre",
@@ -4335,7 +4335,7 @@ dependencies = [
 
 [[package]]
 name = "papyrus-commands"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "papyrus-config",
  "serde",
@@ -4343,7 +4343,7 @@ dependencies = [
 
 [[package]]
 name = "papyrus-config"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "dirs",
@@ -4355,7 +4355,7 @@ dependencies = [
 
 [[package]]
 name = "papyrus-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ropey",
  "unicode-segmentation",
@@ -4363,7 +4363,7 @@ dependencies = [
 
 [[package]]
 name = "papyrus-editor"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gpui-pre",
  "image",
@@ -4381,7 +4381,7 @@ dependencies = [
 
 [[package]]
 name = "papyrus-markdown"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "papyrus-config",
  "papyrus-core",
@@ -4390,7 +4390,7 @@ dependencies = [
 
 [[package]]
 name = "papyrus-media"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "image",
  "merman",
@@ -4406,7 +4406,7 @@ dependencies = [
 
 [[package]]
 name = "papyrus-platform"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tempfile",
  "windows 0.62.2",
@@ -4415,14 +4415,14 @@ dependencies = [
 
 [[package]]
 name = "papyrus-theme"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "papyrus-typeset"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "unicode-linebreak",
  "unicode-segmentation",
@@ -4430,7 +4430,7 @@ dependencies = [
 
 [[package]]
 name = "papyrus-vfs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "encoding_rs",
@@ -4441,7 +4441,7 @@ dependencies = [
 
 [[package]]
 name = "papyrus-workspace"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "papyrus-core",
  "papyrus-markdown",
