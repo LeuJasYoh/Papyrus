@@ -35,7 +35,7 @@ pub(super) fn run() {
     fs::create_dir(&root).unwrap();
     let path = root.join("中文.md");
     let mut source = format!(
-        "# 中文标题\n\n![图](图.svg)\n\n$$E=mc^2\\label{{energy}}$$\n\n<details><summary>实验记录</summary>测量完成</details>\n\n{}",
+        "# 中文标题\n\n![图](图.svg)\n\n$$\\text{{总能量 }} E=mc^2\\label{{energy}}$$\n\n<details><summary>实验记录</summary>测量完成</details>\n\n{}",
         "## 段落\n\n```mermaid\nflowchart TD\n A[起点] --> B[终点]\n B --> C\n```\n\n".repeat(30)
     );
     source.push_str(
@@ -125,7 +125,7 @@ Ready --> [*]: $$\Delta E > 0$$
                                             e.unmark_text(w, c);
                                             assert!(!e.document.is_dirty());
                                             assert_eq!(e.document.prefix(8192).unwrap(), source);
-                                            // Real IME commit path: mark -> commit Chinese -> undo cleanly.
+                                            // Real IME commit path: mark -> check candidate anchor rect -> commit Chinese -> undo cleanly.
                                             e.replace_and_mark_text_in_range(
                                                 None,
                                                 "shangping",
@@ -133,7 +133,29 @@ Ready --> [*]: $$\Delta E > 0$$
                                                 w,
                                                 c,
                                             );
-                                            assert!(e.marked_text_range(w, c).is_some());
+                                            let marked = e.marked_text_range(w, c).expect("active preedit");
+                                            let vp = w.viewport_size();
+                                            let vp_bounds =
+                                                Bounds::new(gpui::point(px(0.), px(0.)), vp);
+                                            if let Some(ime_rect) =
+                                                e.bounds_for_range(marked.clone(), vp_bounds, w, c)
+                                            {
+                                                assert!(
+                                                    f32::from(ime_rect.size.height) > 4.0
+                                                        && f32::from(ime_rect.origin.x) >= 0.0
+                                                        && f32::from(ime_rect.origin.y) >= 0.0
+                                                        && ime_rect.origin.x < vp.width
+                                                        && ime_rect.origin.y < vp.height,
+                                                    "IME candidate anchor out of viewport: rect={ime_rect:?} vp={vp:?}"
+                                                );
+                                                eprintln!(
+                                                    "ime_candidate_rect x={:.1} y={:.1} w={:.1} h={:.1}",
+                                                    f32::from(ime_rect.origin.x),
+                                                    f32::from(ime_rect.origin.y),
+                                                    f32::from(ime_rect.size.width),
+                                                    f32::from(ime_rect.size.height),
+                                                );
+                                            }
                                             e.replace_text_in_range(None, "中文上屏", w, c);
                                             assert!(e.marked_text_range(w, c).is_none());
                                             assert!(
@@ -153,10 +175,20 @@ Ready --> [*]: $$\Delta E > 0$$
                                             first = anchor;
                                             editor.update(cx, |e, c| e.toggle_preview(w, c));
                                             assert!(editor.read(cx).is_preview());
-                                            // Sweep 100%, 125%, 150%, 200% discrete zoom levels.
-                                            for level in [0i8, 2, 4, 7, 0] {
-                                                app.apply_zoom(ViewZoom::new(level), w, cx);
+                                            // Sweep all 5 themes × 4 zoom levels (100%, 125%, 150%, 200%).
+                                            for theme_id in ThemeId::ALL {
+                                                app.active_theme = theme_id;
+                                                editor.update(cx, |e, c| e.set_theme(theme_id, c));
+                                                for level in [0i8, 2, 4, 7] {
+                                                    app.apply_zoom(ViewZoom::new(level), w, cx);
+                                                }
                                             }
+                                            app.active_theme = ThemeId::PapyrusTexFd;
+                                            editor.update(cx, |e, c| {
+                                                e.set_theme(ThemeId::PapyrusTexFd, c)
+                                            });
+                                            app.apply_zoom(ViewZoom::new(0), w, cx);
+                                            eprintln!("theme_zoom_matrix themes=5 zooms=4 ok");
                                             w.dispatch_action(
                                                 Box::new(papyrus_editor::PageDown),
                                                 cx,
@@ -167,6 +199,10 @@ Ready --> [*]: $$\Delta E > 0$$
                                             // Measure live Chinese edit input latency (20 edits in preview mode).
                                             let mut latencies = Vec::with_capacity(20);
                                             editor.update(cx, |e, c| {
+                                                assert!(
+                                                    e.math_diagnostics().is_empty(),
+                                                    "valid smoke doc must have zero math diagnostics"
+                                                );
                                                 for _ in 0..20 {
                                                     let t0 = std::time::Instant::now();
                                                     e.replace_text_in_range(None, "字", w, c);
@@ -188,10 +224,20 @@ Ready --> [*]: $$\Delta E > 0$$
                                         }
                                     }
                                     4 => {
-                                        // 20-round tab create/close cycle for real memory stability gate.
+                                        // 20-round multi-tab load/switch/close cycle for real memory stability gate.
                                         for round in 0..20 {
                                             app.new_tab(w, cx);
                                             assert_eq!(app.tabs.len(), 1);
+                                            app.editor.update(cx, |e, c| {
+                                                let _ = e.document.replace(
+                                                    0..0,
+                                                    "# 多标签压测\n\n$$\\text{能量 } E = mc^2$$\n\n```mermaid\nflowchart LR\nA --> B\n```\n",
+                                                );
+                                                e.document.mark_saved(e.document.content_id());
+                                                c.notify();
+                                            });
+                                            app.next_tab(w, cx);
+                                            app.next_tab(w, cx);
                                             app.close_tab(w, cx);
                                             assert_eq!(app.tabs.len(), 0);
                                             eprintln!(

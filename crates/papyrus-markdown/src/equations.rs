@@ -1166,11 +1166,43 @@ impl Equations {
             (None, Event::DisplayMath(s) | Event::InlineMath(s)) => s.as_ref(),
             _ => return None,
         };
-        let prefix = self.active_macro_prefix(event_idx, current_text);
-        if !prefix.is_empty() {
-            Some(format!("{prefix}{current_text}"))
+        let normalized_macros = if current_text.contains(r"\DeclareMathOperator")
+            || current_text.contains(r"\newcommand")
+            || current_text.contains(r"\renewcommand")
+        {
+            let (defs, spans) = extract_macros(current_text, event_idx);
+            let pairs: Vec<_> = defs
+                .into_iter()
+                .zip(spans)
+                .filter(|(d, _)| {
+                    matches!(
+                        d.kind,
+                        MacroKind::New | MacroKind::Renew | MacroKind::DeclareOp
+                    )
+                })
+                .collect();
+            if pairs.is_empty() {
+                None
+            } else {
+                let mut rebuilt = String::with_capacity(current_text.len() + 32);
+                let mut cur = 0usize;
+                for (def, span) in pairs {
+                    rebuilt.push_str(&current_text[cur..span.start]);
+                    rebuilt.push_str(&def.emitted);
+                    cur = span.end;
+                }
+                rebuilt.push_str(&current_text[cur..]);
+                Some(rebuilt)
+            }
         } else {
-            rewritten
+            None
+        };
+        let effective = normalized_macros.as_deref().unwrap_or(current_text);
+        let prefix = self.active_macro_prefix(event_idx, effective);
+        if !prefix.is_empty() {
+            Some(format!("{prefix}{effective}"))
+        } else {
+            normalized_macros.or(rewritten)
         }
     }
 

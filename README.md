@@ -33,10 +33,10 @@ cargo run --locked -p papyrus-app
 - [x] 对照 KaTeX 验证数学命令、AMS 环境、mhchem 化学公式和中文混排（接入 Windows 真实字体 `FallbackGlyphMetrics` 与嵌套深度预检，通过 `katex_compatibility` 全矩阵验证）。
 - [x] 扩展带标签公式的编号与引用，补齐多行环境、文档级宏和错误定位（支持 `equation`/`align`/`gather`/`eqnarray`/`multline`、`\notag`/`\tag`、文档级 `\newcommand`/`\renewcommand`/`\providecommand`/`\DeclareMathOperator`/`\def` 增量失效及源码范围诊断 `MathDiagnostic` / `diagnose_syntax`）。
 - [x] 在首批 23 类 Mermaid 样本基础上验证复杂布局、主题和多图种节点公式（22 类原生 `papyrus-diagram` + `merman` 双轨互补、5 套主题预设视觉区分，并实现纯矢量 RaTeX SVG 内嵌使多图种 `$$` 节点公式支持明暗主题，通过 `mermaid_complex` 验证）。
-- [ ] 为即时预览、HTML 和 PDF 建立视觉回归测试，覆盖中文输入法与多种 DPI（已完成 100%/125%/150%/200% 多 DPI 确定性光栅化与三端内容一致性回归 `visual_dpi_regression`、原生窗口 IME 预编辑/上屏/取消 + 4 档缩放 + 20 轮内存门禁；**剩余缺口**：实体 Windows 中文输入法候选窗在多物理 DPI 下的像素级截图对照）。
-- [ ] 优化 250 KiB 富文本同步重解析耗时（当前 Release P50 `17.90 ms` / P95 `25.45 ms` 仍高于 60 Hz 帧预算）并补充 Release 窗口 GPU 帧时间与长时多标签内存压测。
-- [ ] 补齐 `mathglyph` 实时预览层的中文/非 KaTeX 缺字度量（HTML/PDF 导出层已接入 `FallbackGlyphMetrics`）。
-- [ ] 将 `MathDiagnostic` / `diagnose_syntax` 错误定位与 `papyrus-diagram::HitRegion` 节点回跳源码接入编辑器 UI。
+- [x] 优化 250 KiB 富文本同步重解析耗时并补充 Release 原生窗口采样（通过富文本块级增量窗口、零拷贝 `Rope` 块读取与 `diff_with_str`、`Arc` 共享块体 `O(1)` 偏移平移与 `O(1)` 宏/标签脏标记，将 Release 250 KiB 富文本降至 P50 `2.15 ms` / P95 `3.81 ms`、1 MiB 富文本降至 P50 `10.05 ms` / P95 `11.57 ms`；同步完成 Release 原生窗口 60 Hz 帧回调 `p50=16.71 ms / p95=17.30 ms`、输入延迟 `p50=2 µs / p95=6 µs` 及 20 轮多标签切换内存门禁）。
+- [x] 补齐实时预览公式层的中文/非 KaTeX 缺字度量（接入 `papyrus-media::math::Engine` 与 GPUI/Windows 真实 `FallbackGlyphMetrics`，实现实时预览、HTML 与 PDF 三端一致的公式排版几何与显式颜色）。
+- [x] 将 `MathDiagnostic` / `diagnose_syntax` 错误定位与 `papyrus-diagram::HitRegion` 节点回跳源码接入编辑器 UI（含红线标注、浮动诊断卡点击跳错、状态栏提示与 Mermaid 节点点击直达对应源码行）。
+- [ ] 为即时预览、HTML 和 PDF 建立视觉回归测试，覆盖中文输入法与多种 DPI（已完成三端公式/图表几何一致性与 100%/125%/150%/200% 多 DPI 确定性光栅化回归 `visual_dpi_regression`，以及 Release 原生窗口 5 套主题 × 4 档缩放、IME 预编辑/上屏/取消与候选窗锚点矩形校验；**剩余缺口**：实体 Windows 中文输入法候选窗在多物理系统 DPI 切换下的像素级人工截图对照，以及数小时级长时多标签运行内存压测）。
 - [ ] （后续规划）将已并入 `papyrus-workspace::FolderIndex` 的 `papyrus-links`（双链/反链/标签）与 `papyrus-search`（增量全文索引）接入 `papyrus-app` 界面。
 
 ## 文档

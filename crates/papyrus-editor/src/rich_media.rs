@@ -1888,4 +1888,30 @@ mod tests {
             });
         });
     }
+
+    #[gpui::test]
+    fn valid_macros_and_numbered_align_emit_zero_diagnostics(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        let md = concat!(
+            "$$\\text{总能量 } E=mc^2\\label{energy}$$\n\n",
+            "$$\\newcommand{\\R}{\\mathbb{R}}\\DeclareMathOperator{\\argmin}{arg\\,min}$$\n\n",
+            "引用 $\\eqref{energy}$ 与 $\\eqref{align2}$。\n\n",
+            "$$\\begin{align}\n",
+            "x &\\in \\R^n \\label{align1} \\\\\n",
+            "x^* &= \\argmin_x f(x) \\label{align2}\n",
+            "\\end{align}$$\n",
+        );
+        let cx = cx.add_empty_window();
+        cx.update(|w, cx| {
+            let editor = cx.new(|cx| super::Editor::new(Document::new(md), cx));
+            editor.update(cx, |e, cx| {
+                e.request_parse(w, cx);
+                let diags = e.math_diagnostics();
+                assert!(
+                    diags.is_empty(),
+                    "expected zero diagnostics, got: {diags:?}"
+                );
+            });
+        });
+    }
 }

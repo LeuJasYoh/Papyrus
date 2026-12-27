@@ -82,7 +82,7 @@ try {
                 & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'check_quality_gates.ps1') -Mode Memory -MemoryReport $reportPath
                 if ($LASTEXITCODE) { throw "Memory leak gate failed. See $reportPath" }
             }
-            Get-Content -LiteralPath $log | Where-Object { $_ -match '^privateMiB|^window_redraw|^input_latency|^step |^PASS ' }
+            Get-Content -LiteralPath $log | Where-Object { $_ -match '^privateMiB|^window_redraw|^input_latency|^ime_candidate_rect|^theme_zoom_matrix|^step |^PASS ' }
         } finally {
             Remove-Item -LiteralPath $exe
         }
