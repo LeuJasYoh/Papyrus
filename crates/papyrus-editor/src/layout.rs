@@ -659,7 +659,7 @@ impl Editor {
                     ),
                     rich_media::BlockMedia::Mermaid(source) => self
                         .pictures
-                        .diagram(&source)
+                        .diagram(&source, theme.is_dark)
                         .map(|(image, dims)| {
                             rich_media::diagram_bitmap(
                                 span.clone(),

@@ -11,7 +11,7 @@ papyrus-config = { path = "../papyrus-config" }
 resvg = "=0.46.0"
 pulldown-cmark = { workspace = true, features = ["html"] }
 
-merman = "=0.14.0"
+merman = { version = "=0.14.0", features = ["math-mhchem"] }
 ratex-parser = "=0.1.16"
 ratex-layout = "=0.1.16"
 ratex-types = "=0.1.16"

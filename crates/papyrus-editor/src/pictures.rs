@@ -26,7 +26,7 @@ pub(super) enum ImageSizing {
 pub(super) enum ImageKey {
     Local(PathBuf),
     Remote(String),
-    Diagram(String),
+    Diagram(String, bool),
 }
 
 impl ImageKey {
@@ -220,11 +220,15 @@ impl Pictures {
             source,
         })
     }
-    pub(super) fn diagram(&mut self, source: &str) -> Option<(Arc<RenderImage>, Size<Pixels>)> {
+    pub(super) fn diagram(
+        &mut self,
+        source: &str,
+        dark: bool,
+    ) -> Option<(Arc<RenderImage>, Size<Pixels>)> {
         if source.len() > 65536 {
             return None;
         }
-        let key = ImageKey::Diagram(source.to_owned());
+        let key = ImageKey::Diagram(source.to_owned(), dark);
         if !self.visible.contains(&key) {
             self.visible.push(key.clone());
         }

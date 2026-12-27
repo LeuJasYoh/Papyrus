@@ -4,6 +4,8 @@ use image::RgbaImage;
 use ratex_svg::{SvgColorSyntax, SvgOptions, render_to_svg_with_color_syntax};
 use ratex_types::{Color, MathStyle};
 
+mod mermaid;
+
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
 pub enum Kind {
     Inline,
@@ -53,6 +55,16 @@ fn math_svg(source: &str, display: bool, rgb: [u8; 3]) -> Option<String> {
     ))
 }
 
+/// Preview follows the paper colour unless the author selected a theme.
+pub fn diagram_preview(source: &str, dark: bool) -> Option<RgbaImage> {
+    let source = source.trim().trim_start_matches('\u{feff}').trim_start();
+    if source.is_empty() || source.len() > 65536 {
+        return None;
+    }
+    let svg = mermaid::svg(source, dark)?;
+    crate::vector::generated_pixels(&svg, 2.)
+}
+
 /// RGBA at 48 pixels per em for math or twice natural size for diagrams.
 pub fn render(kind: Kind, source: &str, ink: [u8; 3]) -> Option<RgbaImage> {
     let source = source.trim();
@@ -60,23 +72,13 @@ pub fn render(kind: Kind, source: &str, ink: [u8; 3]) -> Option<RgbaImage> {
         return None;
     }
     let svg = match kind {
-        Kind::Mermaid => {
-            if source.lines().count() > 1024
-                || source.matches("->").count() > 512
-                || source.contains("%%{")
-                || source.starts_with("---")
-            {
-                return None;
-            }
-            merman::Renderer::new()
-                .render_svg(source)
-                .ok()?
-                .svg()
-                .to_owned()
-        }
+        Kind::Mermaid => return diagram_preview(source, false),
         _ => math_svg(source, kind == Kind::Display, ink)?,
     };
-    crate::vector::generated_pixels(&svg, if kind == Kind::Mermaid { 2. } else { 72. / 96. })
+    // RaTeX emits SVG width and height in points. Undo usvg's conversion
+    // from 72 pt/in to 96 px/in so the exporters really get 48 px/em.
+    let density = 72. / 96.;
+    crate::vector::generated_pixels(&svg, density)
 }
 
 #[cfg(test)]

@@ -155,10 +155,9 @@ fn decode(key: &ImageKey) -> std::io::Result<Preview> {
                     .map(Preview::Bitmap)
             }
         }
-        ImageKey::Diagram(src) => {
-            let mut img =
-                papyrus_media::rich::render(papyrus_media::rich::Kind::Mermaid, src, [0; 3])
-                    .ok_or_else(|| std::io::Error::other("Unsupported diagram"))?;
+        ImageKey::Diagram(src, dark) => {
+            let mut img = papyrus_media::rich::diagram_preview(src, *dark)
+                .ok_or_else(|| std::io::Error::other("Unsupported diagram"))?;
             for p in img.pixels_mut() {
                 p.0.swap(0, 2);
             }
