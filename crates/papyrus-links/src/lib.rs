@@ -130,6 +130,80 @@ pub struct LinkCompletion {
     pub matched_alias: Option<String>,
 }
 
+/// Active `[[...` completion context detected at a caret byte offset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WikiLinkTrigger {
+    /// Byte offset of the opening `[[` (or `![[`).
+    pub open_start: usize,
+    /// Byte offset where the typed target query starts (right after `[[`).
+    pub target_start: usize,
+    /// Byte offset up to which replacement should extend (typically caret).
+    pub replace_end: usize,
+    /// Typed target prefix before the caret.
+    pub query: String,
+    /// True if `]]` already appears immediately after `replace_end`.
+    pub has_closing_brackets: bool,
+    /// True if triggered by `![[`.
+    pub embed: bool,
+}
+
+/// Detect whether `caret_byte` sits inside an active `[[query` WikiLink target
+/// on the current line (outside escaped brackets, `#heading`, or `|alias`).
+pub fn detect_wikilink_completion(text: &str, caret_byte: usize) -> Option<WikiLinkTrigger> {
+    if caret_byte > text.len() || !text.is_char_boundary(caret_byte) {
+        return None;
+    }
+    let line_start = text[..caret_byte].rfind('\n').map_or(0, |i| i + 1);
+    let prefix = &text[line_start..caret_byte];
+    let rel_open = prefix.rfind("[[")?;
+    let abs_brackets = line_start + rel_open;
+    // Reject escaped `\[[`
+    if abs_brackets > line_start && text.as_bytes()[abs_brackets - 1] == b'\\' {
+        return None;
+    }
+    let after_open = &prefix[rel_open + 2..];
+    // Stop completion if link was already closed or entered `#heading` / `|alias` / `[`
+    if after_open.contains("]]")
+        || after_open.contains('#')
+        || after_open.contains('|')
+        || after_open.contains('[')
+        || after_open.contains('\r')
+    {
+        return None;
+    }
+    // Reject if inside inline backticks on the same line before `[[`
+    let backticks_before = prefix[..rel_open].bytes().filter(|&b| b == b'`').count();
+    if backticks_before % 2 == 1 {
+        return None;
+    }
+    let embed = abs_brackets > line_start
+        && text.as_bytes()[abs_brackets - 1] == b'!'
+        && !(abs_brackets >= line_start + 2 && text.as_bytes()[abs_brackets - 2] == b'\\');
+    let open_start = if embed {
+        abs_brackets - 1
+    } else {
+        abs_brackets
+    };
+    let has_closing_brackets = text[caret_byte..].starts_with("]]");
+    Some(WikiLinkTrigger {
+        open_start,
+        target_start: abs_brackets + 2,
+        replace_end: caret_byte,
+        query: after_open.to_owned(),
+        has_closing_brackets,
+        embed,
+    })
+}
+
+/// Return the WikiLink spanning `byte_offset` in `text`, if any.
+pub fn link_at_offset(text: &str, byte_offset: usize, mmd: bool) -> Option<Link> {
+    let parsed = parse::parse_occurrences(text, mmd);
+    parsed
+        .links
+        .into_iter()
+        .find(|link| link.start <= byte_offset && byte_offset <= link.end)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkRewrite {
     pub source: String,
@@ -167,6 +241,63 @@ pub fn parse_note_kind(text: &str, mmd: bool) -> ParsedNote {
 /// True for a standalone Mermaid path, regardless of the extension's case.
 pub fn is_mmd_path(path: &str) -> bool {
     note_extension(path).is_some_and(|extension| extension.eq_ignore_ascii_case("mmd"))
+}
+
+/// True when `target` begins with an explicit relative prefix (`./`, `../`, `.\`, `..\`).
+pub fn is_explicit_relative_target(target: &str) -> bool {
+    let t = target.trim();
+    t.starts_with("./") || t.starts_with("../") || t.starts_with(".\\") || t.starts_with("..\\")
+}
+
+/// Resolves a relative target (`./peer`, `../sibling/note`, etc.) against
+/// `source`'s directory. Returns `None` if traversal escapes the vault root
+/// or contains control characters.
+pub fn resolve_relative_note_path(source: &str, target: &str) -> Option<String> {
+    let mut parts: Vec<&str> = dirname(source)
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .collect();
+    for seg in target.trim().split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => {
+                if other.chars().any(char::is_control) {
+                    return None;
+                }
+                parts.push(other);
+            }
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+/// Computes an explicit relative path (`./...` or `../...`) from directory
+/// `from_dir` to target path `to_path` (both normalized with `/`).
+pub fn relative_path_between(from_dir: &str, to_path: &str) -> String {
+    let from_parts: Vec<&str> = from_dir.split('/').filter(|s| !s.is_empty()).collect();
+    let to_parts: Vec<&str> = to_path.split('/').filter(|s| !s.is_empty()).collect();
+    let mut common = 0usize;
+    while common < from_parts.len()
+        && common < to_parts.len().saturating_sub(1)
+        && from_parts[common].eq_ignore_ascii_case(to_parts[common])
+    {
+        common += 1;
+    }
+    let ups = from_parts.len() - common;
+    let mut out = Vec::with_capacity(ups + to_parts.len() - common + 1);
+    if ups == 0 {
+        out.push(".");
+    } else {
+        out.extend(std::iter::repeat_n("..", ups));
+    }
+    out.extend_from_slice(&to_parts[common..]);
+    out.join("/")
 }
 
 /// Normalizes a vault-relative note path. Returns `None` for empty paths,
@@ -712,44 +843,99 @@ impl KnowledgeIndex {
 
         let new_without_extension = without_note_extension(&new);
         let new_stem = stem_of(&new);
+        let old_dir = dirname(&old);
+        let new_dir = dirname(&new);
         let mut rewrites = Vec::new();
         for (source, entry) in &self.notes {
             for link in &entry.parsed.links {
-                if !matches!(self.resolve(source, &link.raw_target), LinkResolution::Note(target) if target == old)
+                let raw = link.raw_target.trim();
+                let is_rel = is_explicit_relative_target(raw);
+                let resolved = self.resolve(source, raw);
+
+                // Case A: outgoing relative link inside the moved note itself when its directory changes.
+                if source == &old
+                    && old_dir != new_dir
+                    && is_rel
+                    && let LinkResolution::Note(ref linked_note) = resolved
+                    && linked_note != &old
                 {
+                    let target_body = if note_extension(raw).is_some() {
+                        linked_note.as_str()
+                    } else {
+                        without_note_extension(linked_note)
+                    };
+                    let new_rel = relative_path_between(new_dir, target_body);
+                    if new_rel != raw {
+                        let before = &entry.text[link.start..link.end];
+                        let mut after = before.to_owned();
+                        after.replace_range(
+                            link.target_range.start - link.start
+                                ..link.target_range.end - link.start,
+                            &new_rel,
+                        );
+                        rewrites.push(LinkRewrite {
+                            source: source.clone(),
+                            line: link.line,
+                            start: link.start,
+                            end: link.end,
+                            before: before.into(),
+                            after,
+                        });
+                    }
                     continue;
                 }
-                let Some(normalized_target) = normalize_note_path(&link.raw_target) else {
-                    continue;
-                };
-                let key = normalized_target.to_lowercase();
-                if !old_names.contains(&key) && old_aliases.contains(&key) {
+
+                if !matches!(resolved, LinkResolution::Note(target) if target == old) {
                     continue;
                 }
-                let mut target = if note_extension(&link.raw_target).is_some() {
-                    new.clone()
-                } else if link.raw_target.contains('/') {
-                    new_without_extension.to_owned()
+
+                let target = if is_rel {
+                    let from_dir = if source == &old {
+                        new_dir
+                    } else {
+                        dirname(source)
+                    };
+                    let target_body = if note_extension(raw).is_some() {
+                        new.as_str()
+                    } else {
+                        new_without_extension
+                    };
+                    relative_path_between(from_dir, target_body)
                 } else {
-                    let collisions = self
-                        .by_stem
-                        .get(&new_stem.to_lowercase())
-                        .is_some_and(|paths| paths.iter().any(|path| path != &old));
-                    if collisions {
+                    let Some(normalized_target) = normalize_note_path(raw) else {
+                        continue;
+                    };
+                    let key = normalized_target.to_lowercase();
+                    if !old_names.contains(&key) && old_aliases.contains(&key) {
+                        continue;
+                    }
+                    let mut target = if note_extension(raw).is_some() {
+                        new.clone()
+                    } else if raw.contains('/') || raw.contains('\\') {
                         new_without_extension.to_owned()
                     } else {
-                        new_stem.to_owned()
+                        let collisions = self
+                            .by_stem
+                            .get(&new_stem.to_lowercase())
+                            .is_some_and(|paths| paths.iter().any(|path| path != &old));
+                        if collisions {
+                            new_without_extension.to_owned()
+                        } else {
+                            new_stem.to_owned()
+                        }
+                    };
+                    if self.notes.keys().any(|path| {
+                        path != &old
+                            && without_note_extension(path)
+                                .eq_ignore_ascii_case(new_without_extension)
+                    }) {
+                        target = new.clone();
                     }
+                    if raw.starts_with('/') {
+                        target.insert(0, '/');
+                    }
+                    target
                 };
-                if self.notes.keys().any(|path| {
-                    path != &old
-                        && without_note_extension(path).eq_ignore_ascii_case(new_without_extension)
-                }) {
-                    target = new.clone();
-                }
-                if link.raw_target.starts_with('/') {
-                    target.insert(0, '/');
-                }
                 if target == link.raw_target {
                     continue;
                 }
@@ -772,20 +958,9 @@ impl KnowledgeIndex {
         rewrites
     }
 
-    pub fn resolve(&self, source: &str, target: &str) -> LinkResolution {
-        let target = target.trim();
-        if target.is_empty() {
-            return LinkResolution::Note(source.to_owned());
-        }
-        let Some(normalized) = normalize_note_path(target) else {
-            return if is_attachment_target(target) {
-                LinkResolution::Attachment
-            } else {
-                LinkResolution::Broken
-            };
-        };
-        let mut forms = vec![normalized.clone()];
-        if note_extension(&normalized).is_none() {
+    fn resolve_normalized_path(&self, normalized: &str) -> Option<LinkResolution> {
+        let mut forms = vec![normalized.to_owned()];
+        if note_extension(normalized).is_none() {
             forms.push(format!("{normalized}.md"));
             forms.push(format!("{normalized}.markdown"));
             forms.push(format!("{normalized}.mkd"));
@@ -797,7 +972,7 @@ impl KnowledgeIndex {
         if let Some(path) = exact.next()
             && exact.next().is_none()
         {
-            return LinkResolution::Note(path.clone());
+            return Some(LinkResolution::Note(path.clone()));
         }
         let mut folded = BTreeSet::new();
         for form in &forms {
@@ -806,11 +981,50 @@ impl KnowledgeIndex {
             }
         }
         match folded.len() {
-            1 => {
-                return LinkResolution::Note(folded.into_iter().next().unwrap_or_default());
+            1 => Some(LinkResolution::Note(
+                folded.into_iter().next().unwrap_or_default(),
+            )),
+            0 => None,
+            _ => Some(LinkResolution::Ambiguous(folded.into_iter().collect())),
+        }
+    }
+
+    pub fn resolve(&self, source: &str, target: &str) -> LinkResolution {
+        let target = target.trim();
+        if target.is_empty() {
+            return LinkResolution::Note(source.to_owned());
+        }
+        // Explicit relative paths (`./`, `../`, `.\`, `..\`) resolve strictly against `source`'s folder.
+        if is_explicit_relative_target(target) {
+            if let Some(resolved_rel) = resolve_relative_note_path(source, target)
+                && let Some(hit) = self.resolve_normalized_path(&resolved_rel)
+            {
+                return hit;
             }
-            0 => {}
-            _ => return LinkResolution::Ambiguous(folded.into_iter().collect()),
+            return if is_attachment_target(target) {
+                LinkResolution::Attachment
+            } else {
+                LinkResolution::Broken
+            };
+        }
+        let Some(normalized) = normalize_note_path(target) else {
+            return if is_attachment_target(target) {
+                LinkResolution::Attachment
+            } else {
+                LinkResolution::Broken
+            };
+        };
+        if let Some(hit) = self.resolve_normalized_path(&normalized) {
+            return hit;
+        }
+        // Implicit relative subpath fallback (e.g. `sub/note` from `docs/index.md` -> `docs/sub/note.md`).
+        if !target.starts_with('/')
+            && !dirname(source).is_empty()
+            && let Some(rel_candidate) = resolve_relative_note_path(source, &normalized)
+            && rel_candidate != normalized
+            && let Some(hit) = self.resolve_normalized_path(&rel_candidate)
+        {
+            return hit;
         }
 
         let explicit_directory = normalized.contains('/');

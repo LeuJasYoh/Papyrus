@@ -18,13 +18,13 @@ impl Papyrus {
             })
             .collect()
     }
-    fn empty_editor(cx: &mut Context<Self>) -> Entity<Editor> {
+    fn empty_editor(w: &mut Window, cx: &mut Context<Self>) -> Entity<Editor> {
         let e = cx.new(|cx| {
             let mut e = Editor::new(Document::new(""), cx);
             e.preferred_newline = "\r\n".into();
             e
         });
-        cx.observe(&e, |_, _, cx| cx.notify()).detach();
+        Self::attach_editor_subscriptions(&e, w, cx);
         e
     }
     fn swap_active(&mut self, tab: Tab) -> Tab {
@@ -55,6 +55,7 @@ impl Papyrus {
         }
     }
     fn leave_tab(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_wikilink_completion(cx);
         self.sync_active_buffer_to_index(cx);
         self.cancel_index();
         self.editor.update(cx, |e, c| e.suspend(w, c));
@@ -83,7 +84,7 @@ impl Papyrus {
     }
     pub(crate) fn new_tab(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.leave_tab(w, cx);
-        let editor = Self::empty_editor(cx);
+        let editor = Self::empty_editor(w, cx);
         self.sync_editor_settings(&editor, cx);
         let fresh = Tab {
             editor,
@@ -168,7 +169,7 @@ impl Papyrus {
         self.leave_tab(w, cx);
         let next = if self.tabs.is_empty() {
             self.active_slot = 0;
-            let editor = Self::empty_editor(cx);
+            let editor = Self::empty_editor(w, cx);
             self.sync_editor_settings(&editor, cx);
             Tab {
                 editor,

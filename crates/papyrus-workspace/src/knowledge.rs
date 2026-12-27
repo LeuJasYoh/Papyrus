@@ -18,6 +18,21 @@ use papyrus_search::{FullTextResult, QuickOpenResult, SearchIndex};
 
 use crate::scanner::{FileFingerprint, ScanDelta, ScannedContent};
 
+/// Flattened hierarchical tag node for tree rendering in the tag browser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagTreeNode {
+    /// Canonical lowercase hierarchical tag key (e.g. `"写作/排版"`).
+    pub full_tag: String,
+    /// Display segment for this level (e.g. `"排版"`).
+    pub segment: String,
+    /// Nesting depth (0 for top-level tags).
+    pub depth: usize,
+    /// Notes tagged directly with this exact tag.
+    pub direct_count: usize,
+    /// Total notes matching this tag or any descendant tag.
+    pub total_count: usize,
+}
+
 /// Summary counters for the currently indexed workspace.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct WorkspaceIndexStats {
@@ -283,6 +298,51 @@ impl FolderIndex {
 
     pub fn tags(&self) -> Vec<TagSummary> {
         self.graph.tags()
+    }
+
+    /// Build a deterministic hierarchical tag tree (including implicit parent
+    /// prefixes like `写作` when only `写作/排版` exists) with direct and
+    /// aggregate note counts.
+    pub fn tag_tree(&self) -> Vec<TagTreeNode> {
+        use std::collections::{BTreeMap, BTreeSet};
+        let summaries = self.graph.tags();
+        // Map lowercase key -> (display_segment, direct_notes, all_notes)
+        let mut nodes: BTreeMap<String, (String, BTreeSet<String>, BTreeSet<String>)> =
+            BTreeMap::new();
+        for item in summaries {
+            let raw_parts: Vec<&str> = item.raw.split('/').filter(|s| !s.is_empty()).collect();
+            let key_parts: Vec<&str> = item.tag.split('/').filter(|s| !s.is_empty()).collect();
+            let mut prefix_key = String::new();
+            for (idx, key_seg) in key_parts.iter().enumerate() {
+                if !prefix_key.is_empty() {
+                    prefix_key.push('/');
+                }
+                prefix_key.push_str(key_seg);
+                let disp_seg = raw_parts.get(idx).copied().unwrap_or(key_seg).to_owned();
+                let entry = nodes
+                    .entry(prefix_key.clone())
+                    .or_insert_with(|| (disp_seg, BTreeSet::new(), BTreeSet::new()));
+                for note in &item.notes {
+                    entry.2.insert(note.clone());
+                    if idx + 1 == key_parts.len() {
+                        entry.1.insert(note.clone());
+                    }
+                }
+            }
+        }
+        nodes
+            .into_iter()
+            .map(|(full_tag, (segment, direct, total))| {
+                let depth = full_tag.matches('/').count();
+                TagTreeNode {
+                    full_tag,
+                    segment,
+                    depth,
+                    direct_count: direct.len(),
+                    total_count: total.len(),
+                }
+            })
+            .collect()
     }
 
     pub fn notes_with_tag(&self, tag: &str) -> Vec<String> {

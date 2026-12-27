@@ -176,6 +176,8 @@ impl Papyrus {
                         editor.reveal(clamped_start..clamped_end, window, cx);
                     });
                 }
+            } else {
+                self.apply_pending_heading(&path, window, cx);
             }
         }
         self.workspace.synced_active_sig = None;

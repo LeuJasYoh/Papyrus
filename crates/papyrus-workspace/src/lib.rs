@@ -27,6 +27,7 @@
 
 pub mod knowledge;
 pub mod quick_open;
+pub mod refactor;
 pub mod replace;
 pub mod scanner;
 

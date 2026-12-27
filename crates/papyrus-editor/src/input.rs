@@ -40,14 +40,18 @@ impl Render for Editor {
                 e.move_horizontal(true, true, w, c)
             }))
             .on_action(cx.listener(|e: &mut Self, _: &Up, w, c| {
-                if e.single_line {
+                if e.completion_active {
+                    c.emit(CompletionKey(CompletionAction::Up));
+                } else if e.single_line {
                     c.emit(ArrowVertical { up: true });
                 } else {
                     e.move_vertical(false, false, w, c);
                 }
             }))
             .on_action(cx.listener(|e: &mut Self, _: &Down, w, c| {
-                if e.single_line {
+                if e.completion_active {
+                    c.emit(CompletionKey(CompletionAction::Down));
+                } else if e.single_line {
                     c.emit(ArrowVertical { up: false });
                 } else {
                     e.move_vertical(true, false, w, c);
@@ -92,7 +96,9 @@ impl Render for Editor {
             )
             .on_action(cx.listener(|e: &mut Self, _: &Delete, w, c| e.delete_direction(true, w, c)))
             .on_action(cx.listener(|e: &mut Self, _: &Newline, w, c| {
-                if e.single_line {
+                if e.completion_active {
+                    c.emit(CompletionKey(CompletionAction::Accept));
+                } else if e.single_line {
                     c.emit(Submit);
                 } else if !e.grid_key(grid::Key::Enter, w, c) {
                     e.insert_line(false, w, c)
@@ -124,6 +130,10 @@ impl Render for Editor {
                 }
             }))
             .on_action(cx.listener(|e: &mut Self, _: &Tab, w, c| {
+                if e.completion_active {
+                    c.emit(CompletionKey(CompletionAction::Accept));
+                    return;
+                }
                 e.cancel();
                 if !e.grid_key(grid::Key::Next, w, c) {
                     if !e.single_line
@@ -156,8 +166,17 @@ impl Render for Editor {
                 e.paste(w, c);
             }))
             .on_action(cx.listener(|e: &mut Self, _: &Cancel, w, c| {
+                if e.completion_active {
+                    c.emit(CompletionKey(CompletionAction::Dismiss));
+                    return;
+                }
                 e.cancel();
                 e.changed(w, c);
+            }))
+            .on_action(cx.listener(|e: &mut Self, _: &FollowLink, _, c| {
+                if !e.single_line {
+                    c.emit(LinkFollowRequested { offset: e.caret });
+                }
             }))
             .on_action(cx.listener(|e: &mut Self, _: &PageUp, _, c| {
                 let step = (e.viewport - e.base_row_height()).max(e.base_row_height());
@@ -202,6 +221,15 @@ impl Render for Editor {
                             let _ = e.apply_edit_plan(plan, w, c);
                             return;
                         }
+                    }
+                    if !e.single_line
+                        && m.modifiers.control
+                        && let Some(at) = e.hit(m.position)
+                    {
+                        let offset = e.source_offset(at);
+                        e.move_to(offset, false, w, c);
+                        c.emit(LinkFollowRequested { offset });
+                        return;
                     }
                     e.selecting = true;
                     if let Some(at) = e.hit(m.position) {

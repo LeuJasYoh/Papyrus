@@ -85,6 +85,14 @@ impl Render for Papyrus {
             .on_action(cx.listener(|this, _: &DismissOverlay, w, cx| {
                 if this.open_menu.is_some() || this.context_menu_pos.is_some() {
                     this.close_menus(cx);
+                } else if this.knowledge.rename.open {
+                    this.close_rename_modal(w, cx);
+                } else if this.knowledge.link_picker.is_some() {
+                    this.knowledge.link_picker = None;
+                    this.editor.read(cx).focus_handle(cx).focus(w, cx);
+                    cx.notify();
+                } else if this.knowledge.completion.open {
+                    this.dismiss_wikilink_completion(cx);
                 } else if this.about_open {
                     this.about_open = false;
                     this.editor.read(cx).focus_handle(cx).focus(w, cx);
@@ -416,6 +424,12 @@ impl Render for Papyrus {
                         ),
                 )
             })
+            .when_some(
+                self.wikilink_completion_overlay(window, cx),
+                |d, overlay| d.child(overlay),
+            )
+            .when_some(self.link_picker_overlay(cx), |d, overlay| d.child(overlay))
+            .when_some(self.rename_modal_overlay(cx), |d, overlay| d.child(overlay))
             .when_some(self.search_drawer_overlay(cx), |d, overlay| {
                 d.child(overlay)
             })

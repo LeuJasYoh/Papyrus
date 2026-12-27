@@ -18,7 +18,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
-use workspace_ui::{Sidebar, SidebarTab, Tab, WorkspaceIndexState};
+use workspace_ui::{KnowledgeUiState, Sidebar, SidebarTab, Tab, WorkspaceIndexState};
 
 use gpui::{
     Action, App, Bounds, Context, Entity, KeyBinding, PathPromptOptions, PromptLevel, SharedString,
@@ -129,6 +129,7 @@ struct Papyrus {
     tab_clock: u64,
     sidebar: Sidebar,
     workspace: WorkspaceIndexState,
+    knowledge: KnowledgeUiState,
     pending_reveal: Option<(PathBuf, std::ops::Range<u64>)>,
     watching: bool,
     external_reload: Option<(PathBuf, u64, u64)>,
@@ -164,7 +165,7 @@ impl Papyrus {
             editor
         });
         editor.read(cx).focus_handle(cx).focus(window, cx);
-        cx.observe(&editor, |_, _, cx| cx.notify()).detach();
+        Self::attach_editor_subscriptions(&editor, window, cx);
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             weak.update(cx, |this, cx| {
@@ -207,22 +208,6 @@ impl Papyrus {
             e.indent_size = indent_sz;
             cx.notify();
         });
-        cx.subscribe_in(
-            &editor,
-            window,
-            |this, _, event: &papyrus_editor::ZoomChanged, w, cx| {
-                this.apply_zoom(event.0, w, cx);
-            },
-        )
-        .detach();
-        cx.subscribe_in(
-            &editor,
-            window,
-            |this, _, event: &papyrus_editor::ContextMenuRequested, _, cx| {
-                this.open_context_menu(event.0, cx);
-            },
-        )
-        .detach();
         let session_state = if safe_mode {
             SessionState::default()
         } else {
@@ -235,6 +220,7 @@ impl Papyrus {
         let quick_open = QuickOpenState::new(window, cx);
         let prefs_panel = PreferencesPanelState::new(cx);
         let workspace = WorkspaceIndexState::new(window, cx);
+        let knowledge = KnowledgeUiState::new(window, cx);
         let mut this = Self {
             editor,
             file: FileSession::new(),
@@ -250,6 +236,7 @@ impl Papyrus {
             tab_clock: 0,
             sidebar: Sidebar::new(window, cx),
             workspace,
+            knowledge,
             pending_reveal: None,
             watching: false,
             external_reload: None,

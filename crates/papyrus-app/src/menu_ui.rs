@@ -83,6 +83,11 @@ fn menu_items(group: MenuGroup) -> &'static [MenuRow] {
                 label: "另存为 UTF-8…",
                 implemented: true,
             },
+            MenuRow::Item {
+                id: CommandId::FileMoveTo,
+                label: "重命名 / 移动…",
+                implemented: true,
+            },
             MenuRow::Separator,
             MenuRow::Item {
                 id: CommandId::FileOpenLocation,
@@ -630,6 +635,7 @@ impl Papyrus {
             CommandId::FileSave => window.dispatch_action(Box::new(SaveFile), cx),
             CommandId::FileSaveAs => window.dispatch_action(Box::new(SaveAs), cx),
             CommandId::FileSaveAsUtf8 => window.dispatch_action(Box::new(SaveAsUtf8), cx),
+            CommandId::FileMoveTo => self.open_rename_modal_for_active(window, cx),
             CommandId::FileOpenLocation => self.open_active_file_location(cx),
             CommandId::FileDelete => self.delete_active_to_recycle_bin(window, cx),
             CommandId::FileExportHtml => window.dispatch_action(Box::new(ExportHtml), cx),

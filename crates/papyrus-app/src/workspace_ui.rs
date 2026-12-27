@@ -1,10 +1,12 @@
 pub(crate) mod index;
+pub(crate) mod knowledge_ui;
 mod tabs;
 mod tree;
 mod watcher;
 use super::*;
 use gpui::AnyElement;
 pub(crate) use index::WorkspaceIndexState;
+pub(crate) use knowledge_ui::KnowledgeUiState;
 use papyrus_workspace::{Entry, Heading};
 use std::{ops::Range, path::Path, time::Duration};
 
@@ -29,6 +31,7 @@ pub(super) enum SidebarTab {
     Files,
     Outline,
     Search,
+    Knowledge,
 }
 
 pub(super) struct Sidebar {
@@ -385,7 +388,7 @@ impl Papyrus {
         let (files, outline) = match active_tab {
             SidebarTab::Files => (self.sidebar.entries.as_slice(), &[][..]),
             SidebarTab::Outline => (&[][..], self.sidebar.headings.as_slice()),
-            SidebarTab::Search => (&[][..], &[][..]),
+            SidebarTab::Search | SidebarTab::Knowledge => (&[][..], &[][..]),
         };
         let entries = files
             .iter()
@@ -484,6 +487,29 @@ impl Papyrus {
                             .child("搜索")
                             .on_click(cx.listener(|this, _, w, c| {
                                 this.open_workspace_search(w, c);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("sidebar-tab-knowledge")
+                            .h_full()
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .text_sm()
+                            .cursor_pointer()
+                            .when(active_tab == SidebarTab::Knowledge, |d| {
+                                d.border_b(px(3.))
+                                    .border_color(fg)
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                            })
+                            .when(active_tab != SidebarTab::Knowledge, |d| d.text_color(muted))
+                            .child("知识")
+                            .on_click(cx.listener(|this, _, w, c| {
+                                this.sidebar.tab = SidebarTab::Knowledge;
+                                this.open_workspace_parent(w, c);
+                                this.sync_active_buffer_to_index(c);
+                                c.notify();
                             })),
                     )
                     .child(div().flex_1())
@@ -591,11 +617,19 @@ impl Papyrus {
                         .child(button("refresh-tree", "刷新").on_click(cx.listener(
                             |this, _, w, c| {
                                 this.rescan(c);
+                                this.trigger_workspace_scan(c);
                                 this.sidebar.outline_id = None;
                                 this.refresh_outline(w, c);
                                 c.notify()
                             },
-                        ))),
+                        )))
+                        .when(self.file.path().is_some(), |d| {
+                            d.child(button("rename-active-file", "重命名").on_click(cx.listener(
+                                |this, _, w, c| {
+                                    this.open_rename_modal_for_active(w, c);
+                                },
+                            )))
+                        }),
                 )
                 .child(
                     div().px_3().py_1().text_xs().text_color(muted).child(
@@ -689,6 +723,9 @@ impl Papyrus {
             })
             .when(active_tab == SidebarTab::Search, |d| {
                 d.child(self.workspace_search_panel(cx))
+            })
+            .when(active_tab == SidebarTab::Knowledge, |d| {
+                d.child(self.knowledge_sidebar_panel(cx))
             })
             .into_any_element()
     }

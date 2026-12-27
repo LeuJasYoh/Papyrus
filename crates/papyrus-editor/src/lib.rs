@@ -62,7 +62,8 @@ actions!(
         Paste,
         Cancel,
         PageUp,
-        PageDown
+        PageDown,
+        FollowLink
     ]
 );
 
@@ -106,6 +107,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-x", Cut, Some("PapyrusEditor")),
         KeyBinding::new("ctrl-v", Paste, Some("PapyrusEditor")),
         KeyBinding::new("escape", Cancel, Some("PapyrusEditor")),
+        KeyBinding::new("f12", FollowLink, Some("PapyrusEditor")),
+        KeyBinding::new("alt-enter", FollowLink, Some("PapyrusEditor")),
     ]);
 }
 
@@ -200,6 +203,19 @@ pub struct ArrowVertical {
     pub up: bool,
 }
 impl EventEmitter<ArrowVertical> for Editor {}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompletionAction {
+    Up,
+    Down,
+    Accept,
+    Dismiss,
+}
+pub struct CompletionKey(pub CompletionAction);
+impl EventEmitter<CompletionKey> for Editor {}
+pub struct LinkFollowRequested {
+    pub offset: u64,
+}
+impl EventEmitter<LinkFollowRequested> for Editor {}
 pub struct ZoomChanged(pub papyrus_theme::ViewZoom);
 impl EventEmitter<ZoomChanged> for Editor {}
 pub struct ContextMenuRequested(pub Point<Pixels>);
@@ -239,6 +255,7 @@ pub struct Editor {
     pub status: String,
     pub read_only: bool,
     pub single_line: bool,
+    pub completion_active: bool,
     pub preferred_newline: String,
     focus: FocusHandle,
     anchor: u64,
@@ -294,6 +311,7 @@ impl Editor {
             status: String::new(),
             read_only: false,
             single_line: false,
+            completion_active: false,
             preferred_newline: "\n".into(),
             focus: cx.focus_handle(),
             anchor: 0,
@@ -403,6 +421,42 @@ impl Editor {
             || !self.rows.is_empty()
             || !self.shapes.is_empty()
             || self.pictures.has_resources()
+    }
+
+    pub fn caret_offset(&self) -> u64 {
+        self.caret
+    }
+
+    pub fn caret_window_bounds(&self) -> Option<Bounds<Pixels>> {
+        let row = self
+            .rows
+            .iter()
+            .rfind(|row| self.caret >= row.start && self.caret <= row.end)?;
+        Some(row.caret_rect(self.caret))
+    }
+
+    /// Replace a UTF-8 byte range as a single undoable transaction and place the
+    /// caret at `next_caret`.
+    pub fn replace_range_undoable(
+        &mut self,
+        range: Range<u64>,
+        replacement: &str,
+        next_caret: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> std::io::Result<()> {
+        let plan = papyrus_core::EditPlan {
+            base_version: self.document.version(),
+            edits: vec![papyrus_core::Edit {
+                range,
+                text: replacement.to_owned(),
+            }],
+            selection_after: Some((
+                papyrus_core::BytePos(next_caret),
+                papyrus_core::BytePos(next_caret),
+            )),
+        };
+        self.apply_edit_plan(plan, window, cx)
     }
     /// Fractional source position at the top of the last completed layout.
     pub fn viewport_anchor(&self) -> f64 {
