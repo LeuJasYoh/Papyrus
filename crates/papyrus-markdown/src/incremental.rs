@@ -333,7 +333,12 @@ fn reparse_text(
             || window_text.contains("\\[")
             || old_window_text.contains("\\]")
             || window_text.contains("\\]");
-        if touches_display_math {
+        // All edited displays already take the full path. References in a
+        // changed paragraph also need access to off-window definitions.
+        let needs_labels = matches!(mode, ParseMode::Dialect(_))
+            && (window_text.contains(r"\eqref{") || window_text.contains(r"\ref{"))
+            && new_text.contains(r"\label{");
+        if touches_display_math || needs_labels {
             return full_fallback(new_snapshot, new_text, cancel, mode);
         }
     }

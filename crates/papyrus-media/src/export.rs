@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use image::ImageFormat;
-use pulldown_cmark::{CowStr, Event, Options, Tag, TagEnd, html};
+use pulldown_cmark::{CowStr, Event, Tag, TagEnd, html};
 use resvg::usvg::roxmltree;
 
 use crate::vector;
@@ -93,30 +93,12 @@ pub fn html_without_styles(
     ))
 }
 
-fn options_from_dialect(dialect: &papyrus_config::DialectOptions) -> Options {
-    let mut options = Options::ENABLE_TABLES
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_MATH;
-    if dialect.enable_alert {
-        options.insert(Options::ENABLE_GFM);
-    }
-    if dialect.enable_superscript {
-        options.insert(Options::ENABLE_SUPERSCRIPT);
-    }
-    if !dialect.enable_subscript {
-        options.insert(Options::ENABLE_STRIKETHROUGH);
-    }
-    // Never enable ENABLE_DEFINITION_LIST or ENABLE_WIKILINKS.
-    options
-}
-
 fn render_html_body(
     source: &str,
     path: Option<&Path>,
     dialect: &papyrus_config::DialectOptions,
 ) -> String {
-    let options = options_from_dialect(dialect);
+    let options = papyrus_markdown::options_from_dialect(dialect);
     let mut budget = EmbedBudget::default();
     let norm = papyrus_markdown::math_input::input(source, options, dialect);
     let parser = papyrus_markdown::math_input::events(source, &norm, options, dialect);
@@ -271,7 +253,9 @@ enum UrlKind {
 fn is_whitelisted_inline_html(raw: &str) -> bool {
     matches!(
         raw.trim().to_ascii_lowercase().as_str(),
-        "<u>"
+        "<kbd>"
+            | "</kbd>"
+            | "<u>"
             | "</u>"
             | "<mark>"
             | "</mark>"
@@ -283,6 +267,71 @@ fn is_whitelisted_inline_html(raw: &str) -> bool {
             | "<br/>"
             | "<br />"
     )
+}
+
+/// Accept only complete, balanced blocks. Never copy attributes or implicit closing
+/// tags into the outer document. Fall back atomically on unsupported markup.
+fn static_html_block(mut raw: &str) -> Option<String> {
+    let mut stack = Vec::new();
+    let mut out = String::new();
+    while let Some((text, rest)) = raw.split_once('<') {
+        out.push_str(&escape_html(
+            &papyrus_markdown::html_block::decode_basic_entities(text),
+        ));
+        let (token, tail) = rest.split_once('>')?;
+        raw = tail;
+        let token = token.trim_end();
+        if matches!(token.trim_end_matches('/').trim_end(), "hr" | "br") {
+            out.push_str(if token.starts_with("hr") {
+                "<hr>"
+            } else {
+                "<br>"
+            });
+            continue;
+        }
+        if let Some(name) = token.strip_prefix('/') {
+            if stack.pop()? != name {
+                return None;
+            }
+        } else {
+            if stack.len() >= 64
+                || !matches!(
+                    token,
+                    "details"
+                        | "summary"
+                        | "table"
+                        | "thead"
+                        | "tbody"
+                        | "tfoot"
+                        | "caption"
+                        | "tr"
+                        | "th"
+                        | "td"
+                        | "div"
+                        | "span"
+                        | "p"
+                        | "sub"
+                        | "sup"
+                        | "mark"
+                        | "kbd"
+                        | "u"
+                        | "strong"
+                        | "em"
+                        | "code"
+                )
+            {
+                return None;
+            }
+            stack.push(token);
+        }
+        out.push('<');
+        out.push_str(token);
+        out.push('>');
+    }
+    out.push_str(&escape_html(
+        &papyrus_markdown::html_block::decode_basic_entities(raw),
+    ));
+    stack.is_empty().then_some(out)
 }
 
 fn embedded_rich(
@@ -334,6 +383,8 @@ fn sanitize<'a>(
 ) -> Vec<Event<'static>> {
     let mut out = Vec::new();
     let mut code_depth = 0usize;
+    let mut inside_link = false;
+    let mut metadata = false;
     while let Some(event) = parser.next() {
         match event {
             Event::InlineMath(src) => {
@@ -373,7 +424,19 @@ fn sanitize<'a>(
                     out.push(Event::End(TagEnd::CodeBlock));
                 }
             }
-            // Block HTML is untrusted: escape as text.
+            Event::Start(Tag::HtmlBlock) => {
+                let mut raw = String::new();
+                for part in parser.by_ref() {
+                    match part {
+                        Event::Html(line) | Event::Text(line) => raw.push_str(&line),
+                        Event::End(TagEnd::HtmlBlock) => break,
+                        _ => {}
+                    }
+                }
+                let safe = static_html_block(&raw)
+                    .unwrap_or_else(|| format!("<pre>{}</pre>", escape_html(&raw)));
+                out.push(Event::Html(safe.into()));
+            }
             Event::Html(raw) => {
                 out.push(Event::Text(raw.into_static()));
             }
@@ -393,10 +456,30 @@ fn sanitize<'a>(
                 code_depth = code_depth.saturating_sub(1);
                 out.push(Event::End(TagEnd::CodeBlock));
             }
-            Event::Text(text)
-                if code_depth == 0 && (dialect.enable_highlight || dialect.enable_subscript) =>
-            {
-                expand_inline_text_ext(&text, dialect, &mut out);
+            // The default HTML writer hides metadata.
+            Event::Start(Tag::MetadataBlock(_)) => {
+                metadata = true;
+                out.push(Event::Html("<pre>".into()));
+            }
+            Event::End(TagEnd::MetadataBlock(_)) => {
+                metadata = false;
+                out.push(Event::Html("</pre>\n".into()));
+            }
+            // Do not forward arbitrary heading attributes.
+            Event::Start(Tag::Heading { level, id, .. }) => {
+                out.push(Event::Start(Tag::Heading {
+                    level,
+                    id: id.map(CowStr::into_static),
+                    classes: Vec::new(),
+                    attrs: Vec::new(),
+                }));
+            }
+            Event::Text(text) if code_depth == 0 && !metadata => {
+                expand_inline_text_ext(text.into_static(), dialect, inside_link, &mut out);
+            }
+            Event::End(TagEnd::Link) => {
+                inside_link = false;
+                out.push(Event::End(TagEnd::Link));
             }
             Event::Start(Tag::Link {
                 link_type,
@@ -404,6 +487,7 @@ fn sanitize<'a>(
                 title,
                 id,
             }) => {
+                inside_link = true;
                 let dest = sanitize_link_dest(&dest_url);
                 out.push(Event::Start(Tag::Link {
                     link_type,
@@ -447,9 +531,15 @@ fn sanitize<'a>(
 /// up to and including the matching `End(Image)`.
 fn collect_alt<'a>(iter: &mut impl Iterator<Item = Event<'a>>) -> String {
     let mut alt = String::new();
+    let mut depth = 0usize;
     for event in iter.by_ref() {
         match event {
-            Event::End(TagEnd::Image) => break,
+            Event::Start(Tag::Image { .. }) => depth += 1,
+            Event::End(TagEnd::Image) if depth == 0 => break,
+            Event::End(TagEnd::Image) => depth -= 1,
+            Event::InlineMath(src) => alt.push_str(&format!("${src}$")),
+            Event::DisplayMath(src) => alt.push_str(&format!("$${src}$$")),
+            Event::FootnoteReference(label) => alt.push_str(&format!("[^{label}]")),
             Event::Text(text) | Event::Code(text) => alt.push_str(&text),
             Event::Html(raw) | Event::InlineHtml(raw) => alt.push_str(&raw),
             Event::SoftBreak | Event::HardBreak => alt.push(' '),
@@ -976,72 +1066,51 @@ impl Drop for TempFile {
 }
 
 fn expand_inline_text_ext(
-    text: &str,
+    text: CowStr<'static>,
     dialect: &papyrus_config::DialectOptions,
+    inside_link: bool,
     out: &mut Vec<Event<'static>>,
 ) {
-    let bytes = text.as_bytes();
-    let mut cursor = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 2;
-            continue;
+    use papyrus_markdown::dialect_scan::{InlineExtKind as Kind, scan_text_extensions};
+    let matches = scan_text_extensions(&text, dialect, inside_link);
+    if matches.is_empty() {
+        out.push(Event::Text(text));
+        return;
+    }
+    let mut cursor = 0;
+    for m in matches {
+        if cursor < m.full.start {
+            out.push(Event::Text(text[cursor..m.full.start].to_owned().into()));
         }
-        if dialect.enable_highlight
-            && bytes[i] == b'='
-            && i + 1 < bytes.len()
-            && bytes[i + 1] == b'='
-            && let Some(rel) = text[i + 2..].find("==")
-            && rel > 0
-        {
-            if i > cursor {
-                out.push(Event::Text(CowStr::from(text[cursor..i].to_string())));
-            }
-            let close = i + 2 + rel;
-            out.push(Event::InlineHtml(CowStr::Borrowed("<mark>")));
-            out.push(Event::Text(CowStr::from(text[i + 2..close].to_string())));
-            out.push(Event::InlineHtml(CowStr::Borrowed("</mark>")));
-            cursor = close + 2;
-            i = cursor;
-            continue;
-        }
-        if dialect.enable_subscript && bytes[i] == b'~' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'~' {
-                if let Some(rel) = text[i + 2..].find("~~")
-                    && rel > 0
-                {
-                    if i > cursor {
-                        out.push(Event::Text(CowStr::from(text[cursor..i].to_string())));
-                    }
-                    let close = i + 2 + rel;
-                    out.push(Event::InlineHtml(CowStr::Borrowed("<del>")));
-                    out.push(Event::Text(CowStr::from(text[i + 2..close].to_string())));
-                    out.push(Event::InlineHtml(CowStr::Borrowed("</del>")));
-                    cursor = close + 2;
-                    i = cursor;
-                    continue;
-                }
-            } else if let Some(rel) = text[i + 1..].find('~')
-                && rel > 0
-                && !text[i + 1..i + 1 + rel].contains(char::is_whitespace)
-            {
-                if i > cursor {
-                    out.push(Event::Text(CowStr::from(text[cursor..i].to_string())));
-                }
-                let close = i + 1 + rel;
-                out.push(Event::InlineHtml(CowStr::Borrowed("<sub>")));
-                out.push(Event::Text(CowStr::from(text[i + 1..close].to_string())));
-                out.push(Event::InlineHtml(CowStr::Borrowed("</sub>")));
-                cursor = close + 1;
-                i = cursor;
+        cursor = m.full.end;
+        let inner = &text[m.inner];
+        let (open, close) = match m.kind {
+            Kind::Emoji(glyph) => {
+                out.push(Event::Text(glyph.into()));
                 continue;
             }
-        }
-        i += text[i..].chars().next().map_or(1, char::len_utf8);
+            Kind::AutoLink => {
+                out.push(Event::Start(Tag::Link {
+                    link_type: pulldown_cmark::LinkType::Autolink,
+                    dest_url: sanitize_link_dest(inner).into(),
+                    title: "".into(),
+                    id: "".into(),
+                }));
+                out.push(Event::Text(inner.to_owned().into()));
+                out.push(Event::End(TagEnd::Link));
+                continue;
+            }
+            Kind::Highlight => ("<mark>", "</mark>"),
+            Kind::Strikethrough => ("<del>", "</del>"),
+            Kind::Subscript => ("<sub>", "</sub>"),
+            Kind::Superscript => ("<sup>", "</sup>"),
+        };
+        out.push(Event::InlineHtml(open.into()));
+        out.push(Event::Text(inner.to_owned().into()));
+        out.push(Event::InlineHtml(close.into()));
     }
     if cursor < text.len() {
-        out.push(Event::Text(CowStr::from(text[cursor..].to_string())));
+        out.push(Event::Text(text[cursor..].to_owned().into()));
     }
 }
 
@@ -1149,6 +1218,59 @@ mod tests {
         assert!(out.contains("checked=\"\""));
         assert!(out.contains("markdown-alert-note"));
         assert!(out.contains("footnote-definition"));
+    }
+
+    #[test]
+    fn labelled_displays_and_forward_refs_render_in_both_exports() {
+        let opts = papyrus_config::DialectOptions {
+            enable_inline_math: true,
+            ..Default::default()
+        };
+        let src = r"见 $\eqref{energy}$ 和 $\ref{missing}$
+
+$$E=mc^2\label{energy}$$";
+        for body in [
+            html_with_options(src, None, &opts).unwrap(),
+            html_without_styles(src, None, &opts).unwrap(),
+        ] {
+            assert_eq!(body.matches("data:image/png;base64,").count(), 2);
+            assert!(body.contains(r#"alt="\text{(1)}""#));
+            assert!(body.contains(r#"alt="E=mc^2\qquad\tag{1}""#));
+            assert!(body.contains(r"$\ref{missing}$"));
+        }
+    }
+
+    #[test]
+    fn shared_dialect_and_safe_blocks_in_both_exports() {
+        let opts = papyrus_config::DialectOptions {
+            enable_subscript: true,
+            enable_highlight: true,
+            enable_auto_link: true,
+            ..Default::default()
+        };
+        let source = "---\ntitle: <unsafe>\n---\n\n# 目标 {#dest onclick=bad}\n\n> - ~~**旧**~~ H~2~O ==新== :rocket: <kbd>K</kbd>\n\n[https://example.org](#dest) https://example.net\n\n<details>\n<summary>数据</summary>\n<table><tr><td>甲<br>乙</td></tr></table>\n</details>\n\n<div onclick=bad>拒绝</div>\n\n![前![内](x) $x$ 后](https://example.org/i)尾";
+        for body in [
+            html_with_options(source, None, &opts).unwrap(),
+            html_without_styles(source, None, &opts).unwrap(),
+        ] {
+            for expected in [
+                "title: &lt;unsafe&gt;",
+                r#"<h1 id="dest">目标</h1>"#,
+                "<del><strong>旧</strong></del>",
+                "H<sub>2</sub>O",
+                "<mark>新</mark>",
+                "🚀",
+                "<kbd>K</kbd>",
+                "<summary>数据</summary>",
+                "<td>甲<br>乙</td>",
+                "&lt;div onclick=bad&gt;",
+                "前内 $x$ 后]尾",
+            ] {
+                assert!(body.contains(expected), "{expected} in {body}");
+            }
+            assert_eq!(body.matches("<a href=").count(), 2);
+            assert!(!body.contains("<div onclick"));
+        }
     }
 
     #[test]

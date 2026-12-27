@@ -76,7 +76,7 @@ pub fn render(kind: Kind, source: &str, ink: [u8; 3]) -> Option<RgbaImage> {
         }
         _ => math_svg(source, kind == Kind::Display, ink)?,
     };
-    crate::vector::generated_pixels(&svg, if kind == Kind::Mermaid { 2. } else { 1. })
+    crate::vector::generated_pixels(&svg, if kind == Kind::Mermaid { 2. } else { 72. / 96. })
 }
 
 #[cfg(test)]

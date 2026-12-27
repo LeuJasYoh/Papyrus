@@ -62,15 +62,67 @@ pub fn adapt<'a>(src: &'a str, d: &DialectOptions, ev: Event<'a>, r: Range<usize
     }
 }
 
+/// pulldown can split an unmatched delimiter off ordinary prose (e.g. x^3^).
+/// Coalesce only contiguous verbatim slices, never decoded entities or escapes.
+/// Keep the secondary scanner's byte budget and avoid allocating joined text.
+pub(crate) fn literal_runs<'a>(
+    src: &'a str,
+    iter: impl Iterator<Item = (Event<'a>, Range<usize>)>,
+    enabled: bool,
+) -> impl Iterator<Item = (Event<'a>, Range<usize>)> {
+    let mut iter = iter.peekable();
+    std::iter::from_fn(move || {
+        let (event, mut range) = iter.next()?;
+        if !enabled
+            || !matches!(&event, Event::Text(t) if src.get(range.clone()) == Some(t.as_ref()))
+            || src[..range.start].ends_with('\\')
+        {
+            return Some((event, range));
+        }
+        let original_end = range.end;
+        while let Some((Event::Text(next), r)) = iter.peek() {
+            if r.start != range.end
+                || r.end - range.start > 32 * 1024
+                || src.get(r.clone()) != Some(next.as_ref())
+            {
+                break;
+            }
+            range.end = r.end;
+            iter.next();
+        }
+        let event = if original_end != range.end {
+            Event::Text(src[range.clone()].into())
+        } else {
+            event
+        };
+        Some((event, range))
+    })
+}
+
 pub fn events<'a>(
     src: &'a str,
     normalized: &'a str,
     opts: Options,
     d: &'a DialectOptions,
 ) -> impl Iterator<Item = Event<'a>> + 'a {
-    Parser::new_ext(normalized, opts)
-        .into_offset_iter()
-        .map(move |(ev, r)| adapt(src, d, ev, r))
+    let mut equations = crate::equations::Equations::default();
+    if src.contains(r"\label{") {
+        for event in Parser::new_ext(normalized, opts) {
+            equations.observe(&event);
+        }
+    }
+    literal_runs(
+        src,
+        Parser::new_ext(normalized, opts).into_offset_iter(),
+        d.enable_subscript || d.enable_superscript,
+    )
+    .map(move |(ev, r)| {
+        let mut event = adapt(src, d, ev, r);
+        if matches!(event, Event::DisplayMath(_) | Event::InlineMath(_)) {
+            equations.apply(&mut event);
+        }
+        event
+    })
 }
 
 #[cfg(test)]

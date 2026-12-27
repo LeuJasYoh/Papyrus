@@ -1509,6 +1509,82 @@ mod tests {
     }
 
     #[test]
+    fn nested_inline_matrix_preserves_styles_and_utf8_mapping() {
+        let dialect = papyrus_config::DialectOptions {
+            enable_subscript: true,
+            enable_highlight: true,
+            enable_superscript: true,
+            enable_alert: true,
+            ..Default::default()
+        };
+        let cancel = AtomicBool::new(false);
+        for container in [
+            "正文 @ 结束",
+            "### 标题 @",
+            "> 引用 @",
+            "> > 深层 @",
+            "> [!NOTE]\n> 提醒 @",
+            "- 任务\n  - [x] @",
+            "3. 序号\n   - @",
+            "1. 第一\n\n   续段 @",
+            "引用[^a]\n\n[^a]: 注释 @",
+            "|列|第二列|\n|---|---|\n|值|@|",
+        ] {
+            for (markup, expected) in [
+                ("**中文**", Style::Strong),
+                ("*中文*", Style::Emphasis),
+                ("~~**中文**~~", Style::Strikethrough),
+                ("~中文~", Style::Subscript),
+                ("^中文^", Style::Superscript),
+                ("==中文==", Style::Highlight),
+                ("<kbd>中文</kbd>", Style::Code),
+                ("<u>中文</u>", Style::Underline),
+                ("[中文](#intro)", Style::Link),
+                ("`中文`", Style::Code),
+            ] {
+                let text = container.replace('@', markup);
+                let doc = Document::new(&text);
+                let parsed = crate::parse_with_dialect(&doc.snapshot(), &dialect, &cancel).unwrap();
+                let projection = project_with_dialect(&parsed, &text, &dialect, &cancel).unwrap();
+                assert_invariants(&text, &projection);
+                let cell = container.starts_with('|').then(|| {
+                    let start = parsed
+                        .events
+                        .iter()
+                        .rposition(|e| matches!(e.event, Event::Start(Tag::TableCell)))
+                        .unwrap();
+                    let end = parsed
+                        .events
+                        .iter()
+                        .rposition(|e| matches!(e.event, Event::End(TagEnd::TableCell)))
+                        .unwrap();
+                    let range = parsed.events[start].source.clone();
+                    assert_eq!(raw(&text, &range), markup);
+                    project_cell_with_dialect(
+                        &text,
+                        range,
+                        &parsed.events[start + 1..end],
+                        &dialect,
+                    )
+                    .unwrap()
+                });
+                assert!(
+                    projection
+                        .blocks
+                        .iter()
+                        .map(AsRef::as_ref)
+                        .chain(cell.iter())
+                        .any(|block| block.styles.iter().any(|run| run.style == expected
+                            && block.display
+                                [run.display.start as usize..run.display.end as usize]
+                                .contains("中文"))),
+                    "{text:?}: missing {expected:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn empty_and_gap_blocks_preserve_source() {
         let projection = project_text("");
         assert!(projection.blocks.is_empty());

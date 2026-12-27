@@ -248,7 +248,20 @@ pub fn project_html_block(block: &Block, source: &str) -> ProjectedBlock {
             }
 
             if let Some(close_name) = parse_close_tag(tag_str) {
-                push_hidden(&mut segments, display.len() as u32, src_range.clone());
+                if close_name == "summary"
+                    && !display.ends_with('\n')
+                    && !source[src_range.end as usize..].starts_with(['\r', '\n'])
+                {
+                    push_text(
+                        &mut display,
+                        &mut segments,
+                        "\n",
+                        src_range.clone(),
+                        SegmentKind::Replaced,
+                    );
+                } else {
+                    push_hidden(&mut segments, display.len() as u32, src_range.clone());
+                }
                 if close_name == "tr" {
                     in_table_row_cells = 0;
                 }
@@ -511,6 +524,11 @@ fn parse_attributes(input: &str) -> Vec<(String, String)> {
         if i >= bytes.len() {
             break;
         }
+        // A stray slash cannot start an attribute. Always advance on malformed input.
+        if bytes[i] == b'/' {
+            i += 1;
+            continue;
+        }
         let k_start = i;
         while i < bytes.len()
             && !bytes[i].is_ascii_whitespace()
@@ -686,9 +704,9 @@ fn is_safe_url(url: &str) -> bool {
         && !lower.starts_with("data:text/html")
 }
 
-fn decode_basic_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
+/// Decode one layer of the named entities shared by preview and export.
+pub fn decode_basic_entities(s: &str) -> String {
+    s.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
@@ -700,6 +718,7 @@ fn decode_basic_entities(s: &str) -> String {
         .replace("&times;", "×")
         .replace("&rarr;", "→")
         .replace("&larr;", "←")
+        .replace("&amp;", "&")
 }
 
 #[inline]
@@ -723,6 +742,13 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     #[test]
+    fn malformed_slashes_do_not_stall_attribute_scanning() {
+        let tag = parse_open_tag(r#"<img / / alt="中文" // src="art.png">"#).unwrap();
+        assert_eq!(tag.alt.as_deref(), Some("中文"));
+        assert_eq!(tag.src.as_deref(), Some("art.png"));
+    }
+
+    #[test]
     fn inline_css_and_color_parsing() {
         let tag = parse_open_tag(r#"<span style="color: #e11d48; background-color: rgb(255, 240, 200); font-weight: bold; text-align: center">"#).unwrap();
         assert_eq!(tag.name, "span");
@@ -730,6 +756,24 @@ mod tests {
         assert!(tag.styles.contains(&Style::BackgroundColor(0xFFF0C8)));
         assert!(tag.styles.contains(&Style::Strong));
         assert!(tag.styles.contains(&Style::AlignCenter));
+    }
+
+    #[test]
+    fn summary_separates_following_text_and_preserves_source() {
+        let md = "<details><summary>记录</summary>测量完成</details>";
+        let doc = Document::new(md);
+        let parsed = parse(&doc.snapshot(), &AtomicBool::new(false)).unwrap();
+        let block = project_html_block(&parsed.blocks[0], md);
+        assert!(block.display.contains("记录\n测量完成"));
+        let split = block
+            .segments
+            .iter()
+            .find(|seg| &md[seg.source.start as usize..seg.source.end as usize] == "</summary>")
+            .unwrap();
+        assert_eq!(
+            &block.display[split.display.start as usize..split.display.end as usize],
+            "\n"
+        );
     }
 
     #[test]

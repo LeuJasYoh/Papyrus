@@ -18,11 +18,10 @@
 //! render as their plain text. Text wraps at word and CJK character boundaries
 //! and flows across pages.
 //!
-//! Not supported (explicitly rejected or skipped): raw HTML blocks and inline
-//! HTML are dropped, never rendered; remote URLs, `data:` URIs and UNC paths
-//! in image references are rejected with `InvalidInput`; image paths that
-//! escape the document directory are rejected; footnotes, definition lists
-//! and metadata blocks are skipped. A missing, undecodable, rejected or
+//! Footnotes retain labels in source order. HTML blocks use preview's
+//! plain-text projection. Inline HTML formatting is omitted.
+//! Remote URLs, data URIs, UNC paths and image paths that escape the
+//! document directory are rejected. A missing, undecodable, rejected or
 //! unrenderable local image renders a visible placeholder with its alt text
 //! instead of failing the export. Unsupported image formats also render a
 //! placeholder.
@@ -49,7 +48,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use image::{ImageFormat, ImageReader};
-use pulldown_cmark::{Alignment, Event, HeadingLevel, Options as MarkdownOptions, Tag, TagEnd};
+use pulldown_cmark::{Alignment, Event, HeadingLevel, Tag, TagEnd};
 use resvg::{tiny_skia, usvg};
 
 use crate::export::{MAX_SVG_EXPORT_PIXELS, MAX_SVG_EXPORT_SIDE, looks_like_svg, rasterize_svg};
@@ -165,22 +164,7 @@ pub fn export_with_options(
         .and_then(|doc| doc.parent())
         .and_then(|dir| fs::canonicalize(dir).ok());
 
-    let mut paginator = Paginator::new();
-    {
-        let mut ctx = LayoutCtx {
-            measurer: &mut measurer,
-            doc_dir,
-            images: 0,
-        };
-        let flow = Flow {
-            x: MARGIN,
-            width: CONTENT_W,
-            color: "#1F1F1F",
-            bar_x: None,
-        };
-        layout_blocks(&mut paginator, &mut ctx, flow, &blocks)?;
-    }
-    let pages = paginator.finish()?;
+    let pages = paginate(&blocks, &mut measurer, doc_dir)?;
 
     if target.exists() {
         return Err(io::Error::new(
@@ -232,6 +216,29 @@ pub fn export_with_options(
     pdf.finish_and_commit(&title, target)
 }
 
+fn paginate(
+    blocks: &[Block],
+    measurer: &mut Measurer,
+    doc_dir: Option<PathBuf>,
+) -> io::Result<Vec<String>> {
+    let mut paginator = Paginator::new();
+    {
+        let mut ctx = LayoutCtx {
+            measurer,
+            doc_dir,
+            images: 0,
+        };
+        let flow = Flow {
+            x: MARGIN,
+            width: CONTENT_W,
+            color: "#1F1F1F",
+            bar_x: None,
+        };
+        layout_blocks(&mut paginator, &mut ctx, flow, blocks)?;
+    }
+    paginator.finish()
+}
+
 fn invalid_input(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
@@ -251,6 +258,13 @@ struct Style {
     italic: bool,
     code: bool,
     strike: bool,
+    script: Option<Script>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Script {
+    Sub,
+    Super,
 }
 
 /// An inline fragment of a paragraph, heading or table cell.
@@ -280,10 +294,6 @@ enum Block {
         aligns: Vec<Alignment>,
         header: Vec<Vec<Inline>>,
         rows: Vec<Vec<Vec<Inline>>>,
-    },
-    Image {
-        dest: String,
-        alt: String,
     },
     Rule,
 }
@@ -343,10 +353,7 @@ fn parse_with_options(
     source: &str,
     dialect: &papyrus_config::DialectOptions,
 ) -> io::Result<Vec<Block>> {
-    let options = MarkdownOptions::ENABLE_TABLES
-        | MarkdownOptions::ENABLE_STRIKETHROUGH
-        | MarkdownOptions::ENABLE_TASKLISTS
-        | MarkdownOptions::ENABLE_MATH;
+    let options = papyrus_markdown::options_from_dialect(dialect);
     let norm = papyrus_markdown::math_input::input(source, options, dialect);
     let iter: Box<dyn Iterator<Item = Event<'_>> + '_> = Box::new(
         papyrus_markdown::math_input::events(source, &norm, options, dialect),
@@ -376,6 +383,15 @@ fn parse_blocks(
                 events.next();
                 budget.block()?;
                 blocks.push(Block::Rule);
+            }
+            // Tight items omit paragraph tags. Stop before nested blocks
+            // and leave the item end for the enclosing list parser.
+            event if is_inline_event(&event) => {
+                let inlines = inline_run(events, budget, None, 0)?;
+                if has_content(&inlines) {
+                    budget.block()?;
+                    blocks.push(Block::Paragraph(inlines));
+                }
             }
             Event::Start(tag) => {
                 events.next();
@@ -443,8 +459,12 @@ fn parse_blocks(
                             items,
                         });
                     }
-                    Tag::BlockQuote(_) => {
-                        let inner = parse_blocks(events, budget, depth + 1)?;
+                    Tag::BlockQuote(kind) => {
+                        let mut inner = parse_blocks(events, budget, depth + 1)?;
+                        if let Some(kind) = kind {
+                            let marker = format!("[!{kind:?}]").to_ascii_uppercase();
+                            prepend_label(&mut inner, &marker, budget)?;
+                        }
                         expect_end(events, |end| matches!(end, TagEnd::BlockQuote(_)))?;
                         budget.block()?;
                         blocks.push(Block::Quote(inner));
@@ -497,28 +517,58 @@ fn parse_blocks(
                             rows,
                         });
                     }
-                    Tag::Image { dest_url, .. } => {
-                        let inner = collect_inlines(events, budget, TagEnd::Image, 0)?;
-                        budget.image()?;
-                        budget.block()?;
-                        blocks.push(Block::Image {
-                            dest: dest_url.to_string(),
-                            alt: flatten_text(&inner),
-                        });
+                    Tag::FootnoteDefinition(label) => {
+                        let mut body = parse_blocks(events, budget, depth + 1)?;
+                        expect_end(events, |end| matches!(end, TagEnd::FootnoteDefinition))?;
+                        prepend_label(&mut body, &format!("[^{label}]:"), budget)?;
+                        blocks.append(&mut body);
                     }
-                    // HTML blocks, footnotes, definition lists and metadata
-                    // are skipped entirely; their content is never rendered.
+                    Tag::MetadataBlock(kind) => {
+                        let mut raw = String::new();
+                        while let Some(Event::Text(_)) = events.peek() {
+                            if let Some(Event::Text(fragment)) = events.next() {
+                                budget.text(&fragment)?;
+                                raw.push_str(&fragment);
+                            }
+                        }
+                        expect_end(events, |end| *end == TagEnd::MetadataBlock(kind))?;
+                        budget.block()?;
+                        blocks.push(Block::Code(raw));
+                    }
+                    Tag::HtmlBlock => {
+                        let mut raw = String::new();
+                        while let Some(Event::Html(_)) = events.peek() {
+                            if let Some(Event::Html(fragment)) = events.next() {
+                                raw.push_str(&fragment);
+                            }
+                        }
+                        expect_end(events, |end| matches!(end, TagEnd::HtmlBlock))?;
+                        let block = papyrus_markdown::Block {
+                            source: 0..raw.len() as u64,
+                            events: 0..0,
+                            kind: papyrus_markdown::BlockKind::Container(TagEnd::HtmlBlock),
+                        };
+                        let projected =
+                            papyrus_markdown::html_block::project_html_block(&block, &raw);
+                        let mut inlines = Vec::new();
+                        for line in projected.display.lines().filter(|s| !s.trim().is_empty()) {
+                            if !inlines.is_empty() {
+                                inlines.push(Inline::Break);
+                            }
+                            push_text(&mut inlines, line, Style::default(), budget)?;
+                        }
+                        if has_content(&inlines) {
+                            budget.block()?;
+                            blocks.push(Block::Paragraph(inlines));
+                        }
+                    }
                     other => {
                         let _ = other;
                         skip_container(events)?;
                     }
                 }
             }
-            // Stray inline events at block level (including all HTML) are
-            // consumed and dropped.
-            _ => {
-                events.next();
-            }
+            _ => return Err(invalid_data("unexpected markdown block event")),
         }
     }
     Ok(blocks)
@@ -556,6 +606,43 @@ fn parse_table_row(
     Ok(if cells.is_empty() { None } else { Some(cells) })
 }
 
+fn prepend_label(body: &mut Vec<Block>, label: &str, budget: &mut Budget) -> io::Result<()> {
+    let mut marker = Vec::new();
+    push_text(
+        &mut marker,
+        &format!("{label} "),
+        Style {
+            bold: true,
+            ..Style::default()
+        },
+        budget,
+    )?;
+    if let Some(Block::Paragraph(first)) = body.first_mut() {
+        first.splice(0..0, marker);
+    } else {
+        budget.block()?;
+        body.insert(0, Block::Paragraph(marker));
+    }
+    Ok(())
+}
+
+fn is_inline_event(event: &Event<'_>) -> bool {
+    match event {
+        Event::End(_) | Event::Rule => false,
+        Event::Start(tag) => matches!(
+            tag,
+            Tag::Emphasis
+                | Tag::Strong
+                | Tag::Strikethrough
+                | Tag::Link { .. }
+                | Tag::Image { .. }
+                | Tag::Superscript
+                | Tag::Subscript
+        ),
+        _ => true,
+    }
+}
+
 /// Collect inline content until (and including) the `stop` end tag.
 fn collect_inlines(
     events: &mut Events<'_>,
@@ -563,15 +650,27 @@ fn collect_inlines(
     stop: TagEnd,
     depth: usize,
 ) -> io::Result<Vec<Inline>> {
+    inline_run(events, budget, Some(stop), depth)
+}
+
+fn inline_run(
+    events: &mut Events<'_>,
+    budget: &mut Budget,
+    stop: Option<TagEnd>,
+    depth: usize,
+) -> io::Result<Vec<Inline>> {
     if depth > MAX_INLINE_NESTING {
         return Err(invalid_input("markdown inline nesting exceeds the limit"));
     }
     let mut out = Vec::new();
-    while let Some(event) = events.next() {
+    while stop.is_some() || events.peek().is_some_and(is_inline_event) {
+        let Some(event) = events.next() else {
+            return Err(invalid_data("unexpected end of markdown events"));
+        };
         match event {
-            Event::End(end) if end == stop => return Ok(out),
+            Event::End(end) if Some(end) == stop => return Ok(out),
             Event::End(_) => return Err(invalid_data("unbalanced markdown events")),
-            Event::Text(text) => push_text(&mut out, &text, Style::default(), budget)?,
+            Event::Text(text) => push_markdown_text(&mut out, &text, budget)?,
             Event::Code(text) => {
                 budget.text(&text)?;
                 let text = sanitize_inline(&text);
@@ -627,11 +726,13 @@ fn collect_inlines(
                 });
             }
             Event::Start(Tag::Superscript) => {
-                let inner = collect_inlines(events, budget, TagEnd::Superscript, depth + 1)?;
+                let mut inner = collect_inlines(events, budget, TagEnd::Superscript, depth + 1)?;
+                apply_style(&mut inner, |style| style.script = Some(Script::Super));
                 out.extend(inner);
             }
             Event::Start(Tag::Subscript) => {
-                let inner = collect_inlines(events, budget, TagEnd::Subscript, depth + 1)?;
+                let mut inner = collect_inlines(events, budget, TagEnd::Subscript, depth + 1)?;
+                apply_style(&mut inner, |style| style.script = Some(Script::Sub));
                 out.extend(inner);
             }
             Event::Start(other) => {
@@ -649,11 +750,27 @@ fn collect_inlines(
                 budget.text(&src)?;
                 out.push(Inline::Rich(crate::rich::Kind::Display, src.to_string()));
             }
-            // Raw HTML and unsupported inline references are never rendered.
-            Event::Html(_) | Event::InlineHtml(_) | Event::FootnoteReference(_) | Event::Rule => {}
+            Event::FootnoteReference(label) => {
+                push_text(&mut out, &format!("[^{label}]"), Style::default(), budget)?;
+            }
+            Event::Html(raw) | Event::InlineHtml(raw) => {
+                if let Some(tag) = papyrus_markdown::html_block::parse_open_tag(&raw) {
+                    match tag.name.as_str() {
+                        "br" => out.push(Inline::Break),
+                        "img" => push_text(
+                            &mut out,
+                            tag.alt.or(tag.src).as_deref().unwrap_or("[image]"),
+                            Style::default(),
+                            budget,
+                        )?,
+                        _ => {}
+                    }
+                }
+            }
+            Event::Rule => return Err(invalid_data("unexpected inline rule")),
         }
     }
-    Err(invalid_data("unexpected end of markdown events"))
+    Ok(out)
 }
 
 /// Skip a container whose start tag was already consumed.
@@ -679,6 +796,36 @@ fn expect_end(events: &mut Events<'_>, matches: impl Fn(&TagEnd) -> bool) -> io:
         Some(Event::End(end)) if matches(&end) => Ok(()),
         _ => Err(invalid_data("unbalanced markdown events")),
     }
+}
+
+/// Intraword scripts (H~2~O, x^2^) are plain text in pulldown-cmark.
+/// Only scan ordinary Markdown text, never code, URLs, math or HTML.
+fn push_markdown_text(out: &mut Vec<Inline>, text: &str, budget: &mut Budget) -> io::Result<()> {
+    use papyrus_markdown::dialect_scan::{InlineExtKind, scan_text_extensions};
+    let mut start = 0;
+    if (budget.dialect.enable_subscript && text.contains('~'))
+        || (budget.dialect.enable_superscript && text.contains('^'))
+    {
+        for item in scan_text_extensions(text, &budget.dialect, true) {
+            let script = match item.kind {
+                InlineExtKind::Subscript => Script::Sub,
+                InlineExtKind::Superscript => Script::Super,
+                _ => continue,
+            };
+            push_text(out, &text[start..item.full.start], Style::default(), budget)?;
+            push_text(
+                out,
+                &text[item.inner],
+                Style {
+                    script: Some(script),
+                    ..Style::default()
+                },
+                budget,
+            )?;
+            start = item.full.end;
+        }
+    }
+    push_text(out, &text[start..], Style::default(), budget)
 }
 
 fn push_text(
@@ -781,7 +928,11 @@ impl FontSpec {
 
     fn with_style(self, style: Style) -> Self {
         Self {
-            size: self.size,
+            size: if style.script.is_some() {
+                self.size * 0.75
+            } else {
+                self.size
+            },
             bold: self.bold || style.bold,
             italic: self.italic || style.italic,
             mono: self.mono || style.code,
@@ -1216,7 +1367,8 @@ impl Paginator {
             let styled = spec.bold != base.bold
                 || spec.italic != base.italic
                 || spec.mono != base.mono
-                || style.strike;
+                || style.strike
+                || style.script.is_some();
             if styled {
                 svg.push_str("<tspan");
                 if spec.bold != base.bold {
@@ -1235,6 +1387,16 @@ impl Paginator {
                 }
                 if spec.mono != base.mono {
                     svg.push_str(&format!(" font-family=\"{}\"", spec.families()));
+                }
+                if let Some(script) = style.script {
+                    let shift = match script {
+                        Script::Sub => "sub",
+                        Script::Super => "super",
+                    };
+                    svg.push_str(&format!(
+                        " font-size=\"{:.2}\" baseline-shift=\"{shift}\"",
+                        spec.size
+                    ));
                 }
                 if style.strike {
                     svg.push_str(" text-decoration=\"line-through\"");
@@ -1293,7 +1455,9 @@ fn layout_blocks(
     flow: Flow,
     blocks: &[Block],
 ) -> io::Result<()> {
-    for block in blocks {
+    // Keep at most one decoded standalone image for the next paragraph.
+    let mut pending = None;
+    for (index, block) in blocks.iter().enumerate() {
         match block {
             Block::Heading { level, inlines } => {
                 let size = HEADING_SIZES[usize::from(level.saturating_sub(1)).min(5)];
@@ -1319,13 +1483,47 @@ fn layout_blocks(
                     })
                     .collect();
                 let lines = wrap_pieces(&tokenize(&inlines), base, flow.width, ctx.measurer)?;
+                let reserve = match blocks.get(index + 1) {
+                    Some(Block::Paragraph(items)) => {
+                        pending = match items.as_slice() {
+                            [Inline::Rich(kind, src)] if *kind != crate::rich::Kind::Inline => {
+                                resolve_rich(ctx, *kind, src)?
+                            }
+                            [Inline::Image { dest, .. }] => {
+                                Some(resolve_image(ctx.doc_dir.as_deref(), dest)?)
+                            }
+                            _ => None,
+                        };
+                        6.0 + match &pending {
+                            Some(ResolvedImage::Loaded { width, height, .. }) => {
+                                image_size(flow, *width, *height).1
+                            }
+                            _ => BODY_LH,
+                        }
+                    }
+                    Some(_) => 6.0 + BODY_LH,
+                    None => 0.0,
+                };
+                let needed = lines.len() as f32 * line_height + reserve;
+                if needed <= CONTENT_H {
+                    paginator.ensure_space(needed)?;
+                }
                 for line in &lines {
                     draw_line(paginator, flow, line, base, line_height)?;
                 }
                 paginator.y += 6.0;
             }
             Block::Paragraph(inlines) => {
-                layout_paragraph(paginator, ctx, flow, inlines)?;
+                if let (Some(image), [item]) = (pending.take(), inlines.as_slice()) {
+                    let (dest, alt) = match item {
+                        Inline::Image { dest, alt } => (dest.as_str(), alt.as_str()),
+                        Inline::Rich(_, src) => ("", src.as_str()),
+                        _ => unreachable!("only standalone media are prepared ahead"),
+                    };
+                    place_resolved(paginator, ctx, flow, image, dest, alt)?;
+                } else {
+                    layout_paragraph(paginator, ctx, flow, inlines)?;
+                }
                 paginator.y += 6.0;
             }
             Block::Code(text) => {
@@ -1411,9 +1609,6 @@ fn layout_blocks(
             } => {
                 layout_table(paginator, ctx, flow, aligns, header, rows)?;
             }
-            Block::Image { dest, alt } => {
-                place_image(paginator, ctx, flow, dest, alt)?;
-            }
             Block::Rule => {
                 paginator.ensure_space(14.0)?;
                 let y = paginator.y + 7.0;
@@ -1438,19 +1633,7 @@ fn layout_paragraph(
         match inline {
             Inline::Rich(crate::rich::Kind::Inline, _) => run.push(inline.clone()),
             Inline::Rich(kind, src) => {
-                if ctx.images < MAX_IMAGES
-                    && let Some(img) = crate::rich::render(*kind, src, [25; 3])
-                {
-                    let scale = if *kind == crate::rich::Kind::Mermaid {
-                        0.5
-                    } else {
-                        0.375
-                    };
-                    let image = ResolvedImage::Loaded {
-                        png_base64: base64_encode(&encode_flattened_png(&img)?),
-                        width: (img.width() as f32 * scale).ceil() as u32,
-                        height: (img.height() as f32 * scale).ceil() as u32,
-                    };
+                if let Some(image) = resolve_rich(ctx, *kind, src)? {
                     flush_paragraph_run(paginator, ctx, flow, &run, base)?;
                     run.clear();
                     place_resolved(paginator, ctx, flow, image, "", src)?;
@@ -1657,7 +1840,40 @@ fn encode_flattened_png(rgba: &image::RgbaImage) -> io::Result<Vec<u8>> {
     Ok(png.into_inner())
 }
 
-/// Place an image (or a placeholder line) into the flow.
+/// Use identical dimensions for heading lookahead and page placement.
+fn image_size(flow: Flow, width: u32, height: u32) -> (f32, f32) {
+    // Natural size at 96 dpi source pixels -> 72 dpi points.
+    let natural_w = width as f32 * 0.75;
+    let natural_h = height as f32 * 0.75;
+    let scale = (flow.width / natural_w).min(CONTENT_H / natural_h).min(1.0);
+    let draw_w = (natural_w * scale).max(1.0);
+    let draw_h = (natural_h * scale).max(1.0);
+    (draw_w, draw_h)
+}
+
+fn resolve_rich(
+    ctx: &LayoutCtx<'_>,
+    kind: crate::rich::Kind,
+    src: &str,
+) -> io::Result<Option<ResolvedImage>> {
+    if ctx.images >= MAX_IMAGES {
+        return Ok(None);
+    }
+    let Some(img) = crate::rich::render(kind, src, [25; 3]) else {
+        return Ok(None);
+    };
+    let scale = if kind == crate::rich::Kind::Mermaid {
+        0.5
+    } else {
+        0.375
+    };
+    Ok(Some(ResolvedImage::Loaded {
+        png_base64: base64_encode(&encode_flattened_png(&img)?),
+        width: (img.width() as f32 * scale).ceil() as u32,
+        height: (img.height() as f32 * scale).ceil() as u32,
+    }))
+}
+
 fn place_image(
     paginator: &mut Paginator,
     ctx: &mut LayoutCtx<'_>,
@@ -1703,15 +1919,7 @@ fn place_resolved(
             if ctx.images > MAX_IMAGES {
                 return Err(invalid_input("rendered image count exceeds the limit"));
             }
-            // Natural size at 96 dpi source pixels -> 72 dpi points.
-            let natural_w = width as f32 * 0.75;
-            let natural_h = height as f32 * 0.75;
-            let scale = (flow.width / natural_w).min(CONTENT_H / natural_h).min(1.0);
-            let draw_w = (natural_w * scale).max(1.0);
-            let draw_h = (natural_h * scale).max(1.0);
-            if paginator.y + draw_h > CONTENT_BOTTOM && paginator.y > CONTENT_TOP + 0.01 {
-                paginator.new_page()?;
-            }
+            let (draw_w, draw_h) = image_size(flow, width, height);
             paginator.ensure_space(draw_h)?;
             let x = flow.x + ((flow.width - draw_w) / 2.0).max(0.0);
             paginator.emit(format!(
@@ -1722,6 +1930,27 @@ fn place_resolved(
             paginator.y += draw_h + 8.0;
             Ok(())
         }
+    }
+}
+
+/// Cap the widest columns first. A single long URL must not squeeze
+/// neighbouring Chinese cells below their padding and glyph width.
+fn fit_columns(widths: &mut [f32], available: f32) {
+    if widths.iter().sum::<f32>() <= available {
+        return;
+    }
+    let mut sorted = widths.to_vec();
+    sorted.sort_unstable_by(f32::total_cmp);
+    let mut remaining = available;
+    for (i, width) in sorted.iter().enumerate() {
+        let share = remaining / (sorted.len() - i) as f32;
+        if *width >= share {
+            for col in widths {
+                *col = col.min(share);
+            }
+            break;
+        }
+        remaining -= width;
     }
 }
 
@@ -1802,44 +2031,47 @@ fn layout_table(
         mono: false,
     };
 
-    // Natural column widths from single-line cell measurements.
-    let mut natural = vec![0.0f32; cols];
+    // Measure the widest hard line using the same weight as the drawing pass.
+    // Include both cell insets so fitting a word does not force a hard split.
+    let header_base = FontSpec { bold: true, ..base };
+    let mut widths = vec![24.0f32; cols];
     let mut measure_cell =
-        |cell: &[Inline], col: usize, measurer: &mut Measurer| -> io::Result<()> {
+        |cell: &[Inline], col: usize, font: FontSpec, measurer: &mut Measurer| -> io::Result<()> {
             let mut width = 0.0;
             for piece in tokenize(cell) {
-                if let Piece::Text { text, style } = piece {
-                    width += measurer.width(&text, base.with_style(style))?;
+                match piece {
+                    Piece::Text { text, style } => {
+                        width += measurer.width(&text, font.with_style(style))?;
+                        widths[col] =
+                            widths[col].max((width * WIDTH_SAFETY).ceil() + 2.0 * CELL_PAD);
+                    }
+                    Piece::Break => width = 0.0,
+                    Piece::Formula(_) => unreachable!("table tokenization uses math source"),
                 }
             }
-            natural[col] = natural[col].max(width);
             Ok(())
         };
     for (col, cell) in header.iter().enumerate() {
-        measure_cell(cell, col, ctx.measurer)?;
+        measure_cell(cell, col, header_base, ctx.measurer)?;
     }
     for row in rows {
         for (col, cell) in row.iter().enumerate() {
-            measure_cell(cell, col, ctx.measurer)?;
+            measure_cell(cell, col, base, ctx.measurer)?;
         }
     }
-    let mut widths: Vec<f32> = natural.iter().map(|width| width.max(24.0)).collect();
-    let total: f32 = widths.iter().sum();
-    if total > flow.width {
-        let factor = flow.width / total;
-        for width in &mut widths {
-            *width *= factor;
-        }
-    }
+    fit_columns(&mut widths, flow.width);
 
-    let wrap_cell =
-        |cell: &[Inline], col: usize, measurer: &mut Measurer| -> io::Result<Vec<Line>> {
-            let inner = (widths[col] - 2.0 * CELL_PAD).max(8.0);
-            wrap_pieces(&tokenize(cell), base, inner, measurer)
-        };
+    let wrap_cell = |cell: &[Inline],
+                     col: usize,
+                     font: FontSpec,
+                     measurer: &mut Measurer|
+     -> io::Result<Vec<Line>> {
+        let inner = (widths[col] - 2.0 * CELL_PAD).max(8.0);
+        wrap_pieces(&tokenize(cell), font, inner, measurer)
+    };
     let mut header_lines: Vec<Vec<Line>> = Vec::new();
     for (col, cell) in header.iter().enumerate() {
-        header_lines.push(wrap_cell(cell, col, ctx.measurer)?);
+        header_lines.push(wrap_cell(cell, col, header_base, ctx.measurer)?);
     }
     let mut row_lines: Vec<Vec<Vec<Line>>> = Vec::new();
     for row in rows {
@@ -1847,7 +2079,7 @@ fn layout_table(
         for col in 0..cols {
             let empty: Vec<Inline> = Vec::new();
             let cell = row.get(col).unwrap_or(&empty);
-            cells.push(wrap_cell(cell, col, ctx.measurer)?);
+            cells.push(wrap_cell(cell, col, base, ctx.measurer)?);
         }
         row_lines.push(cells);
     }
@@ -1855,7 +2087,6 @@ fn layout_table(
     if paginator.y > CONTENT_TOP + 0.01 {
         paginator.y += 4.0;
     }
-    let header_base = FontSpec { bold: true, ..base };
     draw_table_row(
         paginator,
         flow,
@@ -1909,10 +2140,18 @@ fn draw_table_row(
     let header_height = header_lines as f32 * TABLE_LH;
     let header_base = FontSpec { bold: true, ..base };
 
-    if row_height <= CONTENT_H {
+    // A header taller than a page can only be drawn once, in chunks.
+    // Otherwise reserve at least one body line on each continuation page.
+    let repeat_header = !is_header && header_height + TABLE_LH <= CONTENT_H;
+    let available = if repeat_header {
+        CONTENT_H - header_height
+    } else {
+        CONTENT_H
+    };
+    if row_height <= available {
         if paginator.y + row_height > CONTENT_BOTTOM && paginator.y > CONTENT_TOP + 0.01 {
             paginator.new_page()?;
-            if !is_header {
+            if repeat_header {
                 paginator.ensure_space(header_height)?;
                 draw_row_chunk(
                     paginator,
@@ -1946,7 +2185,7 @@ fn draw_table_row(
         while index < total_lines {
             if paginator.y + TABLE_LH > CONTENT_BOTTOM && paginator.y > CONTENT_TOP + 0.01 {
                 paginator.new_page()?;
-                if !is_header {
+                if repeat_header {
                     paginator.ensure_space(header_height)?;
                     draw_row_chunk(
                         paginator,
@@ -2714,6 +2953,189 @@ mod tests {
         let err = export("![x](wide.png)\n", Some(&document), &target).expect_err("wide image");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(!target.exists());
+    }
+
+    #[test]
+    fn tight_list_preserves_inline_runs_around_nested_blocks() {
+        let blocks = parse_document(
+            "3. **首项** 后文\n   - [x] 编码 \x60abc\x60\n   - [ ] 未完成\n4. [末项](#end)\n",
+        )
+        .unwrap();
+        let [
+            Block::List {
+                start: 3, items, ..
+            },
+        ] = blocks.as_slice()
+        else {
+            panic!("ordered list")
+        };
+        let [Block::Paragraph(first), Block::List { items: nested, .. }] = items[0].as_slice()
+        else {
+            panic!("nested list")
+        };
+        assert_eq!(flatten_text(first), "首项 后文");
+        assert!(matches!(
+            first[0],
+            Inline::Text {
+                style: Style { bold: true, .. },
+                ..
+            }
+        ));
+        for (item, want) in [
+            (&nested[0], "[x] 编码 abc"),
+            (&nested[1], "[ ] 未完成"),
+            (&items[1], "末项"),
+        ] {
+            let [Block::Paragraph(body)] = item.as_slice() else {
+                panic!("tight paragraph")
+            };
+            assert_eq!(flatten_text(body), want);
+        }
+    }
+
+    #[test]
+    fn enabled_scripts_and_strikethrough_reach_the_same_page() {
+        let dialect = papyrus_config::DialectOptions {
+            enable_superscript: true,
+            enable_subscript: true,
+            ..Default::default()
+        };
+        let blocks = parse_with_options(r"H~2~O x^3^ ~~old~~ ~4~ ^5^ `H~6~O`", &dialect).unwrap();
+        let mut measurer = Measurer::new(system_fontdb());
+        let pages = paginate(&blocks, &mut measurer, None).unwrap();
+        let svg = &pages[0];
+        for fragment in [
+            "baseline-shift=\"sub\">2",
+            "baseline-shift=\"super\">3",
+            "text-decoration=\"line-through\">old",
+            "baseline-shift=\"sub\">4",
+            "baseline-shift=\"super\">5",
+            "H~6~O",
+        ] {
+            assert!(svg.contains(fragment), "missing {fragment} in {svg}");
+        }
+    }
+
+    #[test]
+    fn table_page_breaks_repeat_only_headers_that_fit() {
+        let mut measurer = Measurer::new(system_fontdb());
+        for (count, repeat) in [(1, true), (60, false)] {
+            let header = "column<br>".repeat(count);
+            let source = format!("|{header}|\n|---|\n{}", "|bodyrow|\n".repeat(105));
+            let blocks = parse_document(&source).unwrap();
+            let pages = paginate(&blocks, &mut measurer, None).unwrap();
+            assert!(pages.len() >= 3);
+            assert_eq!(pages.concat().matches("bodyrow").count(), 105);
+            if repeat {
+                assert!(
+                    pages
+                        .iter()
+                        .all(|page| page.contains("column") && page.contains("bodyrow"))
+                );
+            } else {
+                assert_eq!(pages.concat().matches("column").count(), count);
+            }
+        }
+    }
+
+    #[test]
+    fn long_cell_keeps_neighbouring_columns_and_header_across_pages() {
+        let mut widths = [30., 10000., 40.];
+        fit_columns(&mut widths, 470.);
+        assert_eq!(widths, [30., 400., 40.]);
+        let source = format!(
+            "|编号|说明|状态|\n|---|---|---|\n|甲|{}|已核对|\n|乙|尾行|完成|\n\n$$E=mc^2\\label{{energy}}$$\n\n见 $\\eqref{{energy}}$。[^unit]\n\n[^unit]: 单位核验",
+            "长文本".repeat(1800)
+        );
+        let mut measurer = Measurer::new(system_fontdb());
+        let pages = paginate(&parse_document(&source).unwrap(), &mut measurer, None).unwrap();
+        assert!(pages.len() > 1);
+        let table_pages: Vec<_> = pages
+            .iter()
+            .filter(|page| page.contains('长') || page.contains("尾行"))
+            .collect();
+        assert!(table_pages.len() > 1);
+        assert!(table_pages.iter().all(|page| page.contains("编号")));
+        let drawn = pages.concat();
+        let styled = crate::export::html(&source, None).unwrap();
+        let plain = crate::export::html_without_styles(&source, None, &Default::default()).unwrap();
+        for output in [&drawn, &styled, &plain] {
+            assert_eq!(output.matches('长').count(), 1800);
+            for marker in ["已核对", "尾行", "单位核验"] {
+                assert_eq!(output.matches(marker).count(), 1, "{marker}");
+            }
+            assert_eq!(output.matches("data:image/png;base64,").count(), 2);
+        }
+    }
+
+    #[test]
+    fn heading_stays_with_first_body_line() {
+        let source = format!("{}\n\n# heading\n\nparagraph", "text  \n".repeat(41));
+        let blocks = parse_document(&source).unwrap();
+        let mut measurer = Measurer::new(system_fontdb());
+        let pages = paginate(&blocks, &mut measurer, None).unwrap();
+        assert_eq!(pages.len(), 2);
+        assert!(pages[1].contains("heading") && pages[1].contains("paragraph"));
+    }
+
+    #[test]
+    fn heading_stays_with_a_standalone_diagram() {
+        let source = "## 标题\n\n~~~mermaid\nflowchart TD\n A[起点] --> B[终点]\n B --> C\n~~~\n\n"
+            .repeat(8);
+        let blocks = parse_document(&source).unwrap();
+        let mut measurer = Measurer::new(system_fontdb());
+        let pages = paginate(&blocks, &mut measurer, None).unwrap();
+        assert!(pages.len() > 1);
+        assert_eq!(
+            pages
+                .iter()
+                .map(|p| p.matches("<image ").count())
+                .sum::<usize>(),
+            8
+        );
+        for page in pages {
+            assert_eq!(
+                page.matches("标题").count(),
+                page.matches("<image ").count()
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_content_reaches_pdf_page_drawing() {
+        let source = "---\nkey: metadata\n---\n\n> [!NOTE]\n> alerttext\n\n7. **firstitem**\n   - [x] inneritem\n8. lastitem[^note]\n\n<details><summary>caption</summary>detailsbody</details>\n\n<table><tr><td>leftcell</td><td>rightcell</td></tr></table>\n\n<script>unsafeJS()</script>\n\nlineone<br>linetwo <img alt=\"picturealt\" src=\"https://example.org/x\">\n\n[^note]: **definition**\n\n    continuation\n";
+        let blocks = parse_document(source).unwrap();
+        let mut measurer = Measurer::new(system_fontdb());
+        let pages = paginate(&blocks, &mut measurer, None).unwrap();
+        assert_eq!(pages.len(), 1);
+        let svg = &pages[0];
+        for fragment in [
+            "metadata",
+            "[!NOTE]",
+            "alerttext",
+            "7.",
+            "firstitem",
+            "[x]",
+            "inneritem",
+            "8.",
+            "lastitem",
+            "caption",
+            "detailsbody",
+            "leftcell",
+            "rightcell",
+            "lineone",
+            "linetwo",
+            "picturealt",
+            "definition",
+            "continuation",
+        ] {
+            assert!(svg.contains(fragment), "missing {fragment} in {svg}");
+        }
+        assert_eq!(svg.matches("[^note]").count(), 2);
+        assert!(!svg.contains("unsafeJS") && !svg.contains("example.org"));
+        let temp = TempDir::new("mixed");
+        let pdf = export_ok(source, None, &temp.path().join("mixed.pdf"));
+        assert_eq!(validate_pdf(&pdf), 1);
     }
 
     #[test]

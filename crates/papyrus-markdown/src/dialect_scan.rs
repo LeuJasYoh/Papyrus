@@ -126,26 +126,28 @@ pub fn scan_text_extensions(
             && (text[i..].starts_with("https://") || text[i..].starts_with("http://"))
         {
             let start = i;
-            let mut end = i + if text[i..].starts_with("https://") {
+            let host = i + if text[i..].starts_with("https://") {
                 8
             } else {
                 7
             };
-            while end < bytes.len() {
-                let b = bytes[end];
-                if b.is_ascii_whitespace() || matches!(b, b'<' | b'>' | b'"' | b'\'' | b')' | b']')
-                {
-                    break;
+            let mut end = host;
+            let mut parens = 0usize;
+            for ch in text[host..].chars() {
+                match ch {
+                    '(' => parens += 1,
+                    ')' if parens > 0 => parens -= 1,
+                    ')' | ']' | '<' | '>' | '"' | '\'' | '。' | '，' | '；' | '！' | '？'
+                    | '：' | '、' | '）' | '】' | '》' | '”' | '’' => break,
+                    _ if ch.is_whitespace() => break,
+                    _ => {}
                 }
-                end += 1;
+                end += ch.len_utf8();
             }
-            // Trim trailing sentence punctuation.
-            while end > start + 8
-                && matches!(bytes[end - 1], b'.' | b',' | b';' | b':' | b'!' | b'?')
-            {
+            while end > host && matches!(bytes[end - 1], b'.' | b',' | b';' | b':' | b'!' | b'?') {
                 end -= 1;
             }
-            if end > start + 8 {
+            if end > host {
                 matches.push(InlineExtMatch {
                     kind: InlineExtKind::AutoLink,
                     full: start..end,
@@ -305,6 +307,14 @@ mod tests {
 
         opts.enable_auto_link = false;
         assert!(scan_text_extensions(text, &opts, false).is_empty());
+    }
+
+    #[test]
+    fn autolinks_end_before_chinese_prose_and_balance_parentheses() {
+        let text = "参考（https://example.org/条目_(甲)），另见 http://x。下一句";
+        let found = scan_text_extensions(text, &DialectOptions::default(), false);
+        let links: Vec<_> = found.into_iter().map(|m| &text[m.full]).collect();
+        assert_eq!(links, ["https://example.org/条目_(甲)", "http://x"]);
     }
 
     #[test]

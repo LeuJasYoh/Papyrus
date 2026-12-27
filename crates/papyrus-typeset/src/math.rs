@@ -722,24 +722,17 @@ impl Parser {
             }
             "bmod" => Node::Func("mod".into()),
             "tag" => {
-                if self.peek() == Some('*') {
+                let starred = self.peek() == Some('*');
+                if starred {
                     self.bump();
                 }
                 let raw = self.read_braced_text()?;
-                Node::Group(vec![Node::Space(1.0), Node::Func(format!("({raw})"))])
+                let tag = if starred { raw } else { format!("({raw})") };
+                Node::Group(vec![Node::Space(1.0), Node::Func(tag)])
             }
-            "eqref" => {
-                let raw = self.read_braced_text()?;
-                Node::Func(format!("({raw})"))
-            }
-            "ref" => {
-                let raw = self.read_braced_text()?;
-                Node::Func(raw)
-            }
-            "label" => {
-                let _ = self.read_braced_text()?;
-                Node::Space(0.0)
-            }
+            // Without a document index, preserve the source instead of
+            // dropping a label or presenting its key as a resolved number.
+            "label" | "ref" | "eqref" => return None,
             "hspace" | "vspace" | "kern" | "mkern" => {
                 if self.peek() == Some('*') {
                     self.bump();
@@ -2831,6 +2824,15 @@ mod tests {
     fn unsupported_command_returns_none() {
         assert!(lay(r"\foo").is_none());
         assert!(lay(r"\unknowncmd{x}").is_none());
+    }
+
+    #[test]
+    fn tags_preserve_star_and_unresolved_references_require_source_fallback() {
+        assert!(has_text(&lay(r"x\tag{A}").unwrap(), "(A)"));
+        assert!(has_text(&lay(r"x\tag*{A}").unwrap(), "A"));
+        for source in [r"x\label{eq:a}", r"\ref{eq:a}", r"\eqref{eq:a}"] {
+            assert!(lay(source).is_none(), "{source}");
+        }
     }
 
     #[test]

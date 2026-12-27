@@ -23,6 +23,7 @@ pub(crate) fn next_block_id() -> BlockId {
 }
 
 pub mod dialect_scan;
+mod equations;
 pub mod html_block;
 pub mod incremental;
 pub mod math_input;
@@ -176,7 +177,15 @@ pub fn parse_and_project_window(
     let slice_text = snapshot.read(window_range.clone())?;
     let local_doc = papyrus_core::Document::new(&slice_text);
     let local_snap = local_doc.snapshot();
-    let mut parsed = parse_dialect_text(&local_snap, &slice_text, dialect, cancel)?;
+    // A viewport cannot know the numbering or uniqueness of off-screen labels.
+    let mut parsed = parse_with_options_raw(
+        &local_snap,
+        &slice_text,
+        options_from_dialect(dialect),
+        dialect.options_fingerprint(),
+        Some(dialect),
+        cancel,
+    )?;
     let mut proj = projection::project_with_dialect(&parsed, &slice_text, dialect, cancel)?;
 
     let base = window_range.start;
@@ -237,10 +246,9 @@ pub fn options_from_dialect(dialect: &papyrus_config::DialectOptions) -> Options
     if dialect.enable_superscript {
         options.insert(Options::ENABLE_SUPERSCRIPT);
     }
-    // With subscripts enabled, dialect_scan disambiguates ~sub~ and ~~del~~.
-    if !dialect.enable_subscript {
-        options.insert(Options::ENABLE_STRIKETHROUGH);
-    }
+    // The parser distinguishes single and double tildes when both are enabled.
+    options.insert(Options::ENABLE_STRIKETHROUGH);
+    options.set(Options::ENABLE_SUBSCRIPT, dialect.enable_subscript);
     options
 }
 
@@ -273,14 +281,26 @@ fn parse_dialect_text(
     dialect: &papyrus_config::DialectOptions,
     cancel: &AtomicBool,
 ) -> io::Result<ParsedDocument> {
-    parse_with_options_raw(
+    let mut parsed = parse_with_options_raw(
         snapshot,
         text,
         options_from_dialect(dialect),
         dialect.options_fingerprint(),
         Some(dialect),
         cancel,
-    )
+    )?;
+    if text.contains(r"\label{") {
+        let mut equations = equations::Equations::default();
+        for e in &parsed.events {
+            check_cancel(cancel)?;
+            equations.observe(&e.event);
+        }
+        for e in &mut parsed.events {
+            check_cancel(cancel)?;
+            equations.apply(&mut e.event);
+        }
+    }
+    Ok(parsed)
 }
 
 fn validate_range(range: &Range<usize>, text: &str) -> io::Result<()> {
@@ -449,7 +469,8 @@ fn parse_with_options_raw(
     let mut open: Option<OpenBlock> = None;
     let mut stack: Vec<TagEnd> = Vec::new();
 
-    for (event, range) in parser.by_ref() {
+    let join = dialect.is_some_and(|d| d.enable_subscript || d.enable_superscript);
+    for (event, range) in math_input::literal_runs(text, parser.by_ref(), join) {
         check_cancel(cancel)?;
         validate_range(&range, text)?;
         let event = if let Some(d) = dialect {
