@@ -306,14 +306,16 @@ fn mapped_path(plan: &RenamePlanPreview, rel: &str) -> String {
 
 /// Execute a verified [`RenamePlanPreview`] atomically with pre-flight conflict
 /// checks and automatic rollback on any mid-flight I/O error.
-pub fn execute_rename_plan<W>(
+pub fn execute_rename_plan<W, M>(
     root: &Path,
     plan: &RenamePlanPreview,
     current_dirty: &HashMap<String, String>,
+    move_exclusive: M,
     atomic_writer: W,
 ) -> Result<RefactorOutcome, RefactorError>
 where
-    W: Fn(&Path, &[u8]) -> io::Result<()>,
+    M: Fn(&Path, &Path) -> io::Result<()>,
+    W: Fn(&Path, &[u8], &[u8]) -> io::Result<()>,
 {
     if !plan.can_apply() {
         return Err(RefactorError::Validation(plan.conflicts.join("；")));
@@ -416,7 +418,7 @@ where
             rolled_back_files: 0,
         });
     }
-    if let Err(err) = fs::rename(&old_abs, &new_abs) {
+    if let Err(err) = move_exclusive(&old_abs, &new_abs) {
         return Err(RefactorError::IoRolledBack {
             reason: format!("重命名失败：{err}"),
             rolled_back_files: 0,
@@ -424,22 +426,26 @@ where
     }
 
     // 3. Apply atomic writes to every affected disk file, tracking backups for rollback.
-    let mut written: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(prepared_disk.len());
+    let mut written: Vec<(PathBuf, Vec<u8>, Vec<u8>)> = Vec::with_capacity(prepared_disk.len());
     for (_rel, abs, orig_bytes, next_bytes) in prepared_disk {
-        if let Err(err) = atomic_writer(&abs, &next_bytes) {
+        if let Err(err) = atomic_writer(&abs, &orig_bytes, &next_bytes) {
             let reason = format!("写入 {} 失败：{err}", abs.display());
             let mut rollback_errors = Vec::new();
             let mut rolled_back = 0usize;
-            for (prev_path, prev_bytes) in written.into_iter().rev() {
-                match atomic_writer(&prev_path, &prev_bytes) {
+            for (prev_path, prev_bytes, published) in written.into_iter().rev() {
+                match atomic_writer(&prev_path, &published, &prev_bytes) {
                     Ok(()) => rolled_back += 1,
                     Err(rb_err) => {
                         rollback_errors.push(format!("恢复 {} 失败：{rb_err}", prev_path.display()))
                     }
                 }
             }
-            if let Err(mv_err) = fs::rename(&new_abs, &old_abs) {
-                rollback_errors.push(format!("回滚重命名失败：{mv_err}"));
+            if let Err(mv_err) = move_exclusive(&new_abs, &old_abs) {
+                rollback_errors.push(format!(
+                    "回滚 {} 到 {} 失败：{mv_err}",
+                    new_abs.display(),
+                    old_abs.display()
+                ));
             } else {
                 rolled_back += 1;
             }
@@ -454,7 +460,7 @@ where
                 rollback_errors,
             });
         }
-        written.push((abs, orig_bytes));
+        written.push((abs, orig_bytes, next_bytes));
     }
 
     Ok(RefactorOutcome {
@@ -498,7 +504,16 @@ mod tests {
         }
     }
 
-    fn simple_writer(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    fn move_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+        if to.try_exists()? {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        fs::rename(from, to)
+    }
+    fn simple_writer(path: &Path, expected: &[u8], bytes: &[u8]) -> io::Result<()> {
+        if fs::read(path)? != expected {
+            return Err(io::Error::other("external edit"));
+        }
         fs::write(path, bytes)
     }
 
@@ -537,7 +552,8 @@ mod tests {
         assert_eq!(preview.file_diffs.len(), 3);
         assert!(preview.total_rewrites >= 4);
 
-        let outcome = execute_rename_plan(root, &preview, &dirty, simple_writer).unwrap();
+        let outcome =
+            execute_rename_plan(root, &preview, &dirty, move_exclusive, simple_writer).unwrap();
         assert_eq!(outcome.updated_disk_files, 2);
         assert_eq!(outcome.updated_memory_tabs.len(), 1);
         assert_eq!(outcome.updated_memory_tabs[0].0, "其他/未保存.md");
@@ -575,7 +591,8 @@ mod tests {
         // Simulate external edit after preview
         fs::write(root.join("ref.md"), "Externally edited [[a]]!\n").unwrap();
 
-        let err = execute_rename_plan(root, &preview, &dirty, simple_writer).unwrap_err();
+        let err =
+            execute_rename_plan(root, &preview, &dirty, move_exclusive, simple_writer).unwrap_err();
         assert!(matches!(err, RefactorError::Conflict(_)));
         assert!(root.join("a.md").exists());
         assert!(!root.join("b.md").exists());
@@ -604,13 +621,19 @@ mod tests {
         assert_eq!(preview.file_diffs.len(), 2);
 
         let writes = AtomicUsize::new(0);
-        let err = execute_rename_plan(root, &preview, &dirty, |path, bytes| {
-            let n = writes.fetch_add(1, Ordering::SeqCst);
-            if n == 1 {
-                return Err(io::Error::other("simulated disk full on 2nd write"));
-            }
-            fs::write(path, bytes)
-        })
+        let err = execute_rename_plan(
+            root,
+            &preview,
+            &dirty,
+            move_exclusive,
+            |path, expected, bytes| {
+                let n = writes.fetch_add(1, Ordering::SeqCst);
+                if n == 1 {
+                    return Err(io::Error::other("simulated disk full on 2nd write"));
+                }
+                simple_writer(path, expected, bytes)
+            },
+        )
         .unwrap_err();
 
         match err {
@@ -629,5 +652,54 @@ mod tests {
             fs::read_to_string(root.join("r2.md")).unwrap(),
             "Second [[a]]\n"
         );
+    }
+
+    #[test]
+    fn concurrent_writes_survive_forward_update_and_rollback() {
+        for rollback in [false, true] {
+            let dir = TempDir::new("interleaved");
+            let root = dir.path();
+            let mut idx = FolderIndex::new();
+            for (path, text) in [("a.md", "original"), ("r1.md", "[[a]]"), ("r2.md", "[[a]]")] {
+                fs::write(root.join(path), text).unwrap();
+                idx.upsert_markdown(path, text);
+            }
+            let dirty = HashMap::new();
+            let plan = build_rename_preview(root, &idx, "a.md", "b.md", true, &dirty);
+            let first = root.join(&plan.file_diffs[0].rel_path);
+            let second = root.join(&plan.file_diffs[1].rel_path);
+            let n = std::cell::Cell::new(0);
+            let err =
+                execute_rename_plan(root, &plan, &dirty, move_exclusive, |p, expected, bytes| {
+                    let i = n.get();
+                    n.set(i + 1);
+                    if i == 0 && !rollback {
+                        fs::write(&second, "external")?;
+                    }
+                    if i == 1 && rollback {
+                        fs::write(&first, "external")?;
+                        fs::write(root.join("a.md"), "new occupant")?;
+                        return Err(io::Error::other("disk full"));
+                    }
+                    simple_writer(p, expected, bytes)
+                })
+                .unwrap_err();
+            if rollback {
+                assert!(matches!(err, RefactorError::IoPartialRollbackFailed { .. }));
+                assert!(err.to_string().contains(&first.display().to_string()));
+                assert!(err.to_string().contains("a.md"));
+                assert_eq!(
+                    fs::read_to_string(root.join("a.md")).unwrap(),
+                    "new occupant"
+                );
+                assert_eq!(fs::read_to_string(root.join("b.md")).unwrap(), "original");
+                assert_eq!(fs::read_to_string(first).unwrap(), "external");
+            } else {
+                assert!(matches!(err, RefactorError::IoRolledBack { .. }));
+                assert_eq!(fs::read_to_string(root.join("a.md")).unwrap(), "original");
+                assert_eq!(fs::read_to_string(first).unwrap(), "[[a]]");
+                assert_eq!(fs::read_to_string(second).unwrap(), "external");
+            }
+        }
     }
 }

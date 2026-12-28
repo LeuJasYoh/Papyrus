@@ -625,9 +625,13 @@ impl Papyrus {
             return;
         }
         let current_dirty = self.collect_dirty_workspace_buffers(cx);
-        let result = execute_rename_plan(&root, &plan, &current_dirty, |path, bytes| {
-            papyrus_platform::atomic_write(path, path.exists(), |f| f.write_all(bytes), || Ok(()))
-        });
+        let result = execute_rename_plan(
+            &root,
+            &plan,
+            &current_dirty,
+            papyrus_platform::move_exclusive,
+            write_reference,
+        );
         match result {
             Ok(outcome) => {
                 // 1. Repoint any open tab that was moved/renamed.
@@ -673,7 +677,13 @@ impl Papyrus {
                 cx.notify();
             }
             Err(err) => {
-                self.knowledge.rename.error = Some(err.to_string());
+                if matches!(
+                    err,
+                    papyrus_workspace::refactor::RefactorError::IoPartialRollbackFailed { .. }
+                ) {
+                    self.trigger_workspace_scan(cx);
+                    self.rescan(cx);
+                }
                 self.refresh_rename_preview(cx);
                 self.knowledge.rename.error = Some(err.to_string());
                 cx.notify();
@@ -1715,5 +1725,55 @@ fn suggest_new_note_rel(source_rel: &str, raw_target: &str) -> Option<String> {
         Some(resolved)
     } else {
         Some(format!("{resolved}.md"))
+    }
+}
+
+// The same check protects both publication and compensation. On rollback
+// the expected bytes are exactly the version this operation published.
+fn write_reference(path: &Path, expected: &[u8], replacement: &[u8]) -> std::io::Result<()> {
+    use std::io::{self, Read};
+    papyrus_platform::atomic_write(
+        path,
+        true,
+        |f| f.write_all(replacement),
+        || {
+            let mut file = papyrus_platform::open_stable(path)?;
+            let stamp = papyrus_platform::file_stamp(&file)?;
+            if stamp.links != 1 || stamp.readonly || stamp.len != expected.len() as u64 {
+                return Err(io::Error::other("文件已变化、只读或存在硬链接"));
+            }
+            let mut buffer = [0u8; 16384];
+            for chunk in expected.chunks(buffer.len()) {
+                file.read_exact(&mut buffer[..chunk.len()])?;
+                if &buffer[..chunk.len()] != chunk {
+                    return Err(io::Error::other("文件已被外部修改"));
+                }
+            }
+            if papyrus_platform::file_stamp(&papyrus_platform::open_regular(path)?)? != stamp {
+                return Err(io::Error::other("文件在校验期间发生变化"));
+            }
+            Ok(())
+        },
+    )
+}
+
+#[cfg(test)]
+mod refactor_io_tests {
+    use super::*;
+    #[test]
+    fn protect_external_edits_during_rewrite_and_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("引用.md");
+        let old = dir.path().join("旧.md");
+        std::fs::write(&path, b"[[a]]").unwrap();
+        write_reference(&path, b"[[a]]", b"[[b]]").unwrap();
+        std::fs::write(&path, b"[[x]]").unwrap();
+        assert!(write_reference(&path, b"[[b]]", b"[[a]]").is_err());
+        assert!(write_reference(&path, b"[[a]]", b"[[b]]").is_err());
+        std::fs::write(&old, b"external").unwrap();
+        assert!(papyrus_platform::move_exclusive(&path, &old).is_err());
+        assert_eq!(std::fs::read(old).unwrap(), b"external");
+        assert_eq!(std::fs::read(path).unwrap(), b"[[x]]");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 }

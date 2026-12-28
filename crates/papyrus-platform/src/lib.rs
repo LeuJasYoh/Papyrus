@@ -107,6 +107,38 @@ pub fn open_stable(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// Never use a replace-existing move for a workspace rename or its rollback.
+#[cfg(windows)]
+pub fn move_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+    fn wide(path: &Path) -> io::Result<Vec<u16>> {
+        let mut units: Vec<_> = path.as_os_str().encode_wide().collect();
+        if units.contains(&0) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        units.push(0);
+        Ok(units)
+    }
+    let from = wide(from)?;
+    let to = wide(to)?;
+    // SAFETY: both UTF-16 buffers are NUL terminated and live for the call.
+    if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn move_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+    // No portable exclusive directory rename in std. Fail closed on unsupported moves.
+    if !fs::symlink_metadata(from)?.is_file() {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    fs::hard_link(from, to)?;
+    fs::remove_file(from)
+}
+
 /// Keep the original pathname intact until the complete temporary file is
 /// flushed and the caller has revalidated its destination. No-clobber is used
 /// for new files. Existing files are replaced atomically within the filesystem.
