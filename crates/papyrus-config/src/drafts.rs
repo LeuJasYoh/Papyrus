@@ -1,6 +1,5 @@
 //! Local crash-recovery draft storage and auto-save eligibility predicate.
-//! 100% safe Rust. Drafts live in `%LOCALAPPDATA%\Papyrus\drafts\` (plaintext
-//! local recovery blobs + JSON sidecar metadata with BLAKE3 integrity hash).
+//! One atomic file per draft: JSON header, newline, then UTF-8 source.
 
 use crate::store::StoragePaths;
 use serde::{Deserialize, Serialize};
@@ -79,49 +78,119 @@ impl DraftStore {
             content_blake3: hash,
             saved_at_unix_ms,
         };
-        let blob_path = self.dir.join(format!("{draft_id}.draft"));
-        let meta_path = self.dir.join(format!("{draft_id}.json"));
+        let path = self.path(draft_id)?;
+        let header = serde_json::to_vec(&sidecar)?;
         papyrus_platform::atomic_write(
-            &blob_path,
-            blob_path.exists(),
-            |f| f.write_all(content.as_bytes()),
-            || Ok(()),
-        )?;
-        let meta_bytes = serde_json::to_vec_pretty(&sidecar)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        papyrus_platform::atomic_write(
-            &meta_path,
-            meta_path.exists(),
-            |f| f.write_all(&meta_bytes),
+            &path,
+            path.try_exists()?,
+            |f| {
+                f.write_all(&header)?;
+                f.write_all(b"\n")?;
+                f.write_all(content.as_bytes())
+            },
             || Ok(()),
         )?;
         Ok(sidecar)
     }
 
-    /// Loads and integrity-checks a stored draft via BLAKE3.
-    pub fn load_draft(&self, draft_id: &str) -> io::Result<Option<RecoveredDraft>> {
-        let blob_path = self.dir.join(format!("{draft_id}.draft"));
-        let meta_path = self.dir.join(format!("{draft_id}.json"));
-        if !blob_path.exists() || !meta_path.exists() {
-            return Ok(None);
+    fn path(&self, id: &str) -> io::Result<PathBuf> {
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid draft id",
+            ));
         }
-        let meta_raw = fs::read_to_string(&meta_path)?;
-        let sidecar: DraftSidecar = serde_json::from_str(&meta_raw)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let content = fs::read_to_string(&blob_path)?;
-        let actual_hash = blake3::hash(content.as_bytes()).to_hex().to_string();
-        if actual_hash != sidecar.content_blake3 {
+        Ok(self.dir.join(format!("{id}.recovery")))
+    }
+
+    pub fn ids(&self) -> io::Result<Vec<String>> {
+        if !self.dir.try_exists()? {
+            return Ok(vec![]);
+        }
+        let mut ids = Vec::new();
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_file()
+                && matches!(
+                    path.extension().and_then(|e| e.to_str()),
+                    Some("recovery" | "draft")
+                )
+                && let Some(id) = path.file_stem().and_then(|s| s.to_str())
+                && self.path(id).is_ok()
+            {
+                ids.push(id.to_owned());
+            }
+        }
+        ids.sort();
+        ids.dedup();
+        Ok(ids)
+    }
+
+    /// Hold across writes and prompts so other windows and processes skip live drafts.
+    pub fn claim(&self, id: &str) -> io::Result<Option<fs::File>> {
+        let path = self.path(id)?.with_extension("lock");
+        fs::create_dir_all(&self.dir)?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
+
+    pub fn load_draft(&self, id: &str) -> io::Result<Option<RecoveredDraft>> {
+        let path = self.path(id)?;
+        let (header, content) = if path.try_exists()? {
+            let mut raw = fs::read_to_string(path)?;
+            let end = raw.find('\n').ok_or(io::ErrorKind::InvalidData)?;
+            let content = raw.split_off(end + 1);
+            (raw, content)
+        } else {
+            let blob = path.with_extension("draft");
+            if !blob.try_exists()? {
+                return Ok(None);
+            }
+            (
+                fs::read_to_string(path.with_extension("json"))?,
+                fs::read_to_string(blob)?,
+            )
+        };
+        let sidecar: DraftSidecar = serde_json::from_str(&header)?;
+        if sidecar.draft_id != id
+            || blake3::hash(content.as_bytes()).to_hex().as_str() != sidecar.content_blake3
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "draft integrity hash mismatch",
+                "draft integrity mismatch",
             ));
         }
         Ok(Some(RecoveredDraft { sidecar, content }))
     }
 
-    pub fn remove_draft(&self, draft_id: &str) {
-        let _ = fs::remove_file(self.dir.join(format!("{draft_id}.draft")));
-        let _ = fs::remove_file(self.dir.join(format!("{draft_id}.json")));
+    pub fn remove_draft(&self, id: &str) -> io::Result<()> {
+        let path = self.path(id)?;
+        let legacy = path.with_extension("draft").try_exists()?;
+        for ext in ["draft", "json", "recovery", "lock"] {
+            if !legacy && matches!(ext, "draft" | "json") {
+                continue;
+            }
+            if let Err(e) = fs::remove_file(path.with_extension(ext))
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     pub fn dir(&self) -> &Path {
@@ -186,7 +255,22 @@ mod tests {
         assert_eq!(rec.sidecar.original_path, Some(PathBuf::from("notes.md")));
 
         // Tampering with the blob triggers an integrity error.
-        fs::write(store.dir().join("doc-1.draft"), "tampered").unwrap();
+        let lock = store.claim("doc-1").unwrap().unwrap();
+        assert!(store.claim("doc-1").unwrap().is_none());
+        drop(lock);
+        assert!(store.claim("doc-1").unwrap().is_some());
+        assert!(store.remove_draft("../outside").is_err());
+        store.save_draft("doc-2", None, 0, "").unwrap();
+        assert_eq!(store.ids().unwrap(), ["doc-1", "doc-2"]);
+        fs::OpenOptions::new()
+            .append(true)
+            .open(store.path("doc-1").unwrap())
+            .unwrap()
+            .write_all(b"tampered")
+            .unwrap();
+        assert_eq!(store.load_draft("doc-2").unwrap().unwrap().content, "");
+        store.remove_draft("doc-2").unwrap();
+        assert_eq!(store.ids().unwrap(), ["doc-1"]);
         assert!(store.load_draft("doc-1").is_err());
     }
 }

@@ -453,8 +453,9 @@ impl Papyrus {
                                 .child(action_btn(
                                     "pref-recover-drafts",
                                     "恢复未保存的草稿",
-                                    Box::new(|this, _, c| {
-                                        this.open_logs_directory(c);
+                                    Box::new(|this, w, c| {
+ this.close_preferences(w,c);
+ this.recover_drafts(w,c);
                                     }),
                                 ))
                                 .into_any_element(),

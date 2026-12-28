@@ -11,6 +11,7 @@ impl Papyrus {
         match navigation {
             Navigation::CloseWindow => {
                 self.cancel_index();
+                self.recovery.clear();
                 window.remove_window();
             }
             Navigation::Close => {

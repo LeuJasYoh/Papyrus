@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod file_ops;
+mod recovery;
 mod save;
 mod shell;
 use gpui::Focusable;
@@ -119,6 +120,7 @@ enum SaveMode {
 }
 
 struct Papyrus {
+    recovery: recovery::Recovery,
     editor: Entity<Editor>,
     file: FileSession,
     busy: bool,
@@ -173,10 +175,11 @@ impl Papyrus {
                     this.navigate(Navigation::CloseWindow, window, cx);
                     false
                 } else {
+                    this.recovery.clear();
                     true
                 }
             })
-            .unwrap_or(true)
+            .unwrap_or(false)
         });
         let settings = if safe_mode {
             AppSettings::default()
@@ -222,6 +225,7 @@ impl Papyrus {
         let workspace = WorkspaceIndexState::new(window, cx);
         let knowledge = KnowledgeUiState::new(window, cx);
         let mut this = Self {
+            recovery: Default::default(),
             editor,
             file: FileSession::new(),
             busy: false,
@@ -260,6 +264,7 @@ impl Papyrus {
         };
         if !safe_mode {
             this.start_watcher(window, cx);
+            this.start_recovery(window, cx);
         }
         if let Some(path) = path {
             this.open_path(path, window, cx);
@@ -381,6 +386,14 @@ impl Papyrus {
         let Some(path) = self.file.path().map(PathBuf::from) else {
             return;
         };
+        if self.busy
+            || self.editor.read(cx).document.is_dirty()
+            || self.editor.read(cx).is_composing()
+        {
+            self.status = "请先完成编辑并保存，再移入回收站".into();
+            cx.notify();
+            return;
+        }
         match papyrus_platform::trash::move_to_recycle_bin(&path) {
             Ok(()) => {
                 self.status = "已移入 Windows 回收站".into();

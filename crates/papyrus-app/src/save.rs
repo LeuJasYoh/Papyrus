@@ -123,6 +123,9 @@ impl Papyrus {
                                     editor.document.mark_saved(content_id);
                                     cx.notify();
                                 });
+                                if !this.editor.read(cx).document.is_dirty() {
+                                    this.recovery.forget(this.editor.entity_id());
+                                }
                                 if let Some(saved_path) = this.file.path().map(PathBuf::from) {
                                     this.session_state.record_recent(
                                         saved_path,

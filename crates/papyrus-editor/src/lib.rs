@@ -423,6 +423,9 @@ impl Editor {
             || self.pictures.has_resources()
     }
 
+    pub fn is_composing(&self) -> bool {
+        self.composition.is_some()
+    }
     pub fn caret_offset(&self) -> u64 {
         self.caret
     }
