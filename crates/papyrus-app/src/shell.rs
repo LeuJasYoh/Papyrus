@@ -355,6 +355,16 @@ impl Render for Papyrus {
                                 .text_color(muted)
                                 .child(encoding_label(self.file.encoding())),
                         )
+                        .when(self.export_cancel.is_some(), |d| {
+                            d.child(
+                                themed_button("cancel-export", "取消导出", hover_bg, hover_fg)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_export();
+                                        this.status = "正在取消导出…".into();
+                                        cx.notify();
+                                    })),
+                            )
+                        })
                         .when(self.indexing.is_some(), |d| {
                             d.child(
                                 themed_button("cancel-index", "取消索引", hover_bg, hover_fg)

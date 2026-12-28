@@ -44,6 +44,7 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use image::{ImageFormat, ImageReader};
@@ -151,10 +152,37 @@ pub fn export_with_options(
     target: &Path,
     dialect: &papyrus_config::DialectOptions,
 ) -> io::Result<()> {
+    let never = AtomicBool::new(false);
+    export_with_options_cancellable(source, document, target, dialect, &never, |_, _| {})
+}
+
+pub fn export_with_options_cancellable<F>(
+    source: &str,
+    document: Option<&Path>,
+    target: &Path,
+    dialect: &papyrus_config::DialectOptions,
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> io::Result<()>
+where
+    F: FnMut(usize, usize),
+{
+    fn check_cancel(cancel: &AtomicBool) -> io::Result<()> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "export canceled",
+            ));
+        }
+        Ok(())
+    }
+
+    check_cancel(cancel)?;
     if source.len() > MAX_SOURCE_BYTES {
         return Err(invalid_input("markdown source exceeds the size limit"));
     }
     let blocks = parse_with_options(source, dialect)?;
+    check_cancel(cancel)?;
     let title = document_title(&blocks);
 
     let fontdb = system_fontdb();
@@ -164,6 +192,7 @@ pub fn export_with_options(
         .and_then(|dir| fs::canonicalize(dir).ok());
 
     let pages = paginate(&blocks, &mut measurer, doc_dir)?;
+    check_cancel(cancel)?;
 
     if target.exists() {
         return Err(io::Error::new(
@@ -171,8 +200,11 @@ pub fn export_with_options(
             "target PDF already exists",
         ));
     }
+    let total_pages = pages.len();
+    on_progress(0, total_pages);
     let mut pdf = StreamingPdf::create_temp_for(target)?;
     let mut total: usize = 0;
+    let mut done_pages: usize = 0;
     let options = measurer.options();
     let batch_size = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -180,15 +212,19 @@ pub fn export_with_options(
         .clamp(1, 8);
     if pages.len() <= 1 || batch_size <= 1 {
         for body in &pages {
+            check_cancel(cancel)?;
             let (jpeg, width, height) = render_page(body, options)?;
             total = total.saturating_add(jpeg.len());
             if total > MAX_PDF_BYTES {
                 return Err(invalid_input("PDF output exceeds the size limit"));
             }
             pdf.add_page(&jpeg, width, height)?;
+            done_pages += 1;
+            on_progress(done_pages, total_pages);
         }
     } else {
         for chunk in pages.chunks(batch_size) {
+            check_cancel(cancel)?;
             let rendered: Vec<io::Result<(Vec<u8>, u32, u32)>> = std::thread::scope(|scope| {
                 let handles: Vec<_> = chunk
                     .iter()
@@ -203,15 +239,19 @@ pub fn export_with_options(
                     .collect()
             });
             for page_result in rendered {
+                check_cancel(cancel)?;
                 let (jpeg, width, height) = page_result?;
                 total = total.saturating_add(jpeg.len());
                 if total > MAX_PDF_BYTES {
                     return Err(invalid_input("PDF output exceeds the size limit"));
                 }
                 pdf.add_page(&jpeg, width, height)?;
+                done_pages += 1;
+                on_progress(done_pages, total_pages);
             }
         }
     }
+    check_cancel(cancel)?;
     pdf.finish_and_commit(&title, target)
 }
 
@@ -3293,5 +3333,47 @@ mod tests {
         let unicode = pdf_string("中文");
         assert!(unicode.starts_with("<FEFF"));
         assert!(unicode.ends_with('>'));
+    }
+
+    #[test]
+    fn cancellable_pdf_export_reports_progress_and_cleans_temp_on_cancel() {
+        let dir = std::env::temp_dir().join(format!(
+            "papyrus-pdf-cancel-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("out.pdf");
+        let md = "# 章节\n\n测试中文段落。\n\n".repeat(40);
+        let cancel = AtomicBool::new(false);
+        let mut saw_progress = false;
+        let err = export_with_options_cancellable(
+            &md,
+            None,
+            &target,
+            &Default::default(),
+            &cancel,
+            |done, total| {
+                if total > 0 {
+                    saw_progress = true;
+                }
+                if done == 0 {
+                    cancel.store(true, Ordering::Release);
+                }
+            },
+        )
+        .expect_err("mid-export cancel must return Interrupted");
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(saw_progress);
+        assert!(!target.exists());
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            0,
+            "canceled PDF export must leave zero temp files behind"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -20,7 +20,9 @@ use std::io::{self, Cursor, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
 #[cfg(test)]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 #[cfg(test)]
 use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(test)]
@@ -117,6 +119,23 @@ fn render_html_body(
 /// the native HTML export. Temporary files are created next to the target and
 /// removed on every exit path.
 pub fn pandoc(source: &str, target: &Path, dir: Option<&Path>) -> io::Result<()> {
+    let never = AtomicBool::new(false);
+    pandoc_cancellable(source, target, dir, &never, Duration::from_secs(120))
+}
+
+pub fn pandoc_cancellable(
+    source: &str,
+    target: &Path,
+    dir: Option<&Path>,
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> io::Result<()> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "export canceled",
+        ));
+    }
     let extension = target
         .extension()
         .and_then(|e| e.to_str())
@@ -177,14 +196,61 @@ pub fn pandoc(source: &str, target: &Path, dir: Option<&Path>) -> io::Result<()>
     if let Some(dir) = dir {
         command.current_dir(dir);
     }
-    let output = command
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .output()
+        .spawn()
         .map_err(map_spawn_error)?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut collected = Vec::new();
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = pipe.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if collected.len() < MAX_PANDOC_STDERR * 4 {
+                    collected.extend_from_slice(&buf[..n]);
+                }
+            }
+            collected
+        })
+    });
+    let started = Instant::now();
+    let status = loop {
+        if cancel.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "export canceled",
+            ));
+        }
+        if started.elapsed() > timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "pandoc export timed out",
+            ));
+        }
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         let tail: String = stderr
             .chars()
             .rev()
@@ -194,9 +260,14 @@ pub fn pandoc(source: &str, target: &Path, dir: Option<&Path>) -> io::Result<()>
             .rev()
             .collect();
         return Err(io::Error::other(format!(
-            "pandoc failed ({}): {tail}",
-            output.status
+            "pandoc failed ({status}): {tail}"
         )));
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "export canceled",
+        ));
     }
     if !output_tmp.is_file() || output_tmp.metadata()?.len() == 0 {
         return Err(io::Error::new(
@@ -1566,5 +1637,17 @@ $$E=mc^2\label{energy}$$";
         let plain = html_without_styles("# Title\n\n<u>text</u>", None, &opts).unwrap();
         assert!(!plain.contains("<style>"));
         assert!(plain.contains("<u>text</u>"));
+    }
+
+    #[test]
+    fn pandoc_cancellable_aborts_cleanly_without_leaving_temp_files() {
+        let temp = TempDir::new("pandoc-cancel");
+        let target = temp.path().join("canceled.docx");
+        let cancel = AtomicBool::new(true);
+        let err = pandoc_cancellable("# 你好", &target, None, &cancel, Duration::from_secs(5))
+            .expect_err("canceled export must return Interrupted");
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(!target.exists());
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
     }
 }

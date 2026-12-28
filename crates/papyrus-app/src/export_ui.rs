@@ -1,5 +1,7 @@
 use super::*;
 use std::io::{self, Write};
+use std::sync::atomic::AtomicUsize;
+use std::time::Duration;
 
 #[derive(Clone, Copy)]
 pub(super) enum Format {
@@ -16,10 +18,29 @@ impl Format {
             Self::Pandoc => "docx",
         }
     }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Html => "HTML",
+            Self::PlainHtml => "无样式 HTML",
+            Self::Pdf => "PDF",
+            Self::Pandoc => "DOCX (Pandoc)",
+        }
+    }
 }
 impl Papyrus {
+    pub(super) fn cancel_export(&mut self) {
+        if let Some(cancel) = self.export_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+    }
+
     pub(super) fn export_to(&mut self, format: Format, w: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
+            return;
+        }
+        if self.export_cancel.is_some() {
+            self.status = "已有导出任务正在进行，可点击状态栏“取消导出”".into();
+            cx.notify();
             return;
         }
         let snap = self.editor.read(cx).document.snapshot();
@@ -62,15 +83,42 @@ impl Papyrus {
                 });
                 return;
             };
-            let _ = cx.update(|_, cx| {
-                view.update(cx, |this, cx| {
-                    this.status = "正在导出…".into();
-                    cx.notify();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let done_pages = Arc::new(AtomicUsize::new(0));
+            let total_pages = Arc::new(AtomicUsize::new(0));
+            let installed = cx
+                .update(|_, cx| {
+                    view.update(cx, |this, cx| {
+                        // Release `busy` immediately once the frozen snapshot starts exporting
+                        // in the background so the user can keep editing without interruption.
+                        this.busy = false;
+                        this.export_cancel = Some(cancel.clone());
+                        this.status = format!("正在导出 {}…", format.label());
+                        cx.notify();
+                    })
                 })
-            });
+                .is_ok();
+            if !installed {
+                return;
+            }
             let version = snap.version();
+            let worker_cancel = cancel.clone();
+            let worker_done = done_pages.clone();
+            let worker_total = total_pages.clone();
             let task = cx.background_executor().spawn(async move {
+                if worker_cancel.load(Ordering::Acquire) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "export canceled",
+                    ));
+                }
                 let text = snap.read(0..snap.len())?;
+                if worker_cancel.load(Ordering::Acquire) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "export canceled",
+                    ));
+                }
                 match format {
                     Format::Html | Format::PlainHtml => {
                         let render = match format {
@@ -78,27 +126,92 @@ impl Papyrus {
                             _ => papyrus_media::export::html_with_options,
                         };
                         let html = render(&text, document.as_deref(), &dialect)?;
+                        if worker_cancel.load(Ordering::Acquire) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "export canceled",
+                            ));
+                        }
                         exclusive_write(&path, html.as_bytes())
                     }
-                    Format::Pdf => papyrus_media::pdf::export_with_options(
+                    Format::Pdf => papyrus_media::pdf::export_with_options_cancellable(
                         &text,
                         document.as_deref(),
                         &path,
                         &dialect,
+                        &worker_cancel,
+                        |done, total| {
+                            worker_done.store(done, Ordering::Release);
+                            worker_total.store(total, Ordering::Release);
+                        },
                     ),
-                    Format::Pandoc => papyrus_media::export::pandoc(
+                    Format::Pandoc => papyrus_media::export::pandoc_cancellable(
                         &text,
                         &path,
                         document.as_deref().and_then(|p| p.parent()),
+                        &worker_cancel,
+                        Duration::from_secs(120),
                     ),
                 }
             });
+
+            // Poll export progress while the background job runs.
+            let poll_cancel = cancel.clone();
+            let poll_done = done_pages.clone();
+            let poll_total = total_pages.clone();
+            let poll_view = view.clone();
+            let poll_bg = cx.background_executor().clone();
+            cx.spawn(async move |cx| {
+                loop {
+                    poll_bg.timer(Duration::from_millis(120)).await;
+                    let active = cx
+                        .update(|_, cx| {
+                            poll_view.update(cx, |this, cx| {
+                                if !this
+                                    .export_cancel
+                                    .as_ref()
+                                    .is_some_and(|cur| Arc::ptr_eq(cur, &poll_cancel))
+                                {
+                                    return false;
+                                }
+                                let total = poll_total.load(Ordering::Acquire);
+                                if total > 0 {
+                                    let done = poll_done.load(Ordering::Acquire);
+                                    let next = format!(
+                                        "正在导出 {} · {done} / {total} 页…",
+                                        format.label()
+                                    );
+                                    if this.status != next {
+                                        this.status = next;
+                                        cx.notify();
+                                    }
+                                }
+                                true
+                            })
+                        })
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or(false);
+                    if !active {
+                        break;
+                    }
+                }
+            })
+            .detach();
+
             let result = task.await;
             let _ = cx.update(|_, cx| {
                 view.update(cx, |this, cx| {
-                    this.busy = false;
+                    if this
+                        .export_cancel
+                        .as_ref()
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &cancel))
+                    {
+                        this.export_cancel = None;
+                    }
                     this.status = match result {
-                        Ok(()) => format!("已导出文档版本 {version}"),
+                        Ok(()) => format!("已导出 {}（文档版本 {version}）", format.label()),
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => "已取消导出".into(),
                         Err(e) => format!("导出失败 · {e}"),
                     };
                     cx.notify()

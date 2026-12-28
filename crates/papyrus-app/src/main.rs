@@ -134,6 +134,7 @@ struct Papyrus {
     busy: bool,
     status: String,
     indexing: Option<Arc<AtomicBool>>,
+    export_cancel: Option<Arc<AtomicBool>>,
     tabs: Vec<Tab>,
     active_slot: usize,
     tab_clock: u64,
@@ -255,6 +256,7 @@ impl Papyrus {
                 String::new()
             },
             indexing: None,
+            export_cancel: None,
             tabs: vec![],
             active_slot: 0,
             tab_clock: 0,
