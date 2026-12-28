@@ -119,9 +119,15 @@ enum SaveMode {
     Utf8,
 }
 
+#[derive(Clone, Copy)]
+struct AutoSaveAttempt {
+    content_id: u64,
+    retry_after: Option<std::time::Instant>,
+}
+
 struct Papyrus {
     saving: std::collections::HashMap<gpui::EntityId, Option<papyrus_core::Snapshot>>,
-    last_auto_attempt: std::collections::HashMap<gpui::EntityId, u64>,
+    last_auto_attempt: std::collections::HashMap<gpui::EntityId, AutoSaveAttempt>,
     recovery: recovery::Recovery,
     editor: Entity<Editor>,
     file: FileSession,
@@ -449,8 +455,11 @@ impl Papyrus {
         }
         match papyrus_platform::trash::move_to_recycle_bin(&path) {
             Ok(()) => {
-                self.status = "已移入 Windows 回收站".into();
                 self.close_tab(window, cx);
+                self.trigger_workspace_scan(cx);
+                self.rescan(cx);
+                self.status = "已移入 Windows 回收站".into();
+                cx.notify();
             }
             Err(err) => {
                 self.status = format!("移入回收站失败 · {err}");

@@ -497,6 +497,20 @@ fn newline_style(text: &str) -> &'static str {
     }
 }
 
+pub fn load_large_slice(path: impl AsRef<Path>, offset: u64) -> io::Result<Document> {
+    let path = absolute_destination(path.as_ref())?;
+    let file = open_stable(&path)?;
+    let stamp = file_stamp(&file)?;
+    if offset > stamp.len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "slice offset exceeds file length",
+        ));
+    }
+    let source = Arc::new(DiskSource::new(file, stamp, offset));
+    Document::from_large(source)
+}
+
 pub fn load(path: impl AsRef<Path>) -> io::Result<LoadedDocument> {
     let path = absolute_destination(path.as_ref())?;
     let mut file = open_regular(&path)?;

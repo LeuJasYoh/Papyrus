@@ -7,8 +7,8 @@ pub mod trash;
 
 use std::fs::{self, File};
 use std::io;
-use std::path::Path;
-use std::time::SystemTime;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileStamp {
@@ -191,6 +191,47 @@ fn same_directory_entry(a: &Path, b: &Path) -> bool {
 #[cfg(not(any(windows, unix)))]
 fn same_directory_entry(_: &Path, _: &Path) -> bool {
     false
+}
+
+/// Locate regular non-symlink `.papyrus-*` temporary save files left behind in
+/// `dir` after an interrupted atomic write. Files newer than `min_age` or
+/// belonging to export/write-probe helpers are skipped to avoid touching active work.
+pub fn find_orphaned_save_temps(dir: &Path, min_age: Duration) -> io::Result<Vec<PathBuf>> {
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let now = SystemTime::now();
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(".papyrus-")
+            || name_str.starts_with(".papyrus-write-probe-")
+            || name_str.starts_with(".papyrus-pdf-")
+            || name_str.starts_with(".papyrus-pandoc-")
+        {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        if !min_age.is_zero()
+            && let Ok(modified) = meta.modified()
+            && now.duration_since(modified).unwrap_or_default() < min_age
+        {
+            continue;
+        }
+        found.push(path);
+    }
+    found.sort();
+    Ok(found)
 }
 
 /// Keep the original pathname intact until the complete temporary file is
@@ -513,5 +554,28 @@ mod tests {
         move_exclusive(&dir_a, &dir_b).unwrap();
         assert!(!dir_a.exists());
         assert_eq!(fs::read(dir_b.join("note.md")).unwrap(), b"inside");
+    }
+
+    #[test]
+    fn find_orphaned_save_temps_filters_probes_exports_and_recent_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let save_tmp = dir.path().join(".papyrus-abc123");
+        let probe = dir.path().join(".papyrus-write-probe-1");
+        let pdf_tmp = dir.path().join(".papyrus-pdf-123");
+        let pandoc_tmp = dir.path().join(".papyrus-pandoc-in-123.md");
+        let normal = dir.path().join("notes.md");
+        for p in [&save_tmp, &probe, &pdf_tmp, &pandoc_tmp, &normal] {
+            fs::write(p, b"data").unwrap();
+        }
+        assert_eq!(
+            find_orphaned_save_temps(dir.path(), Duration::ZERO).unwrap(),
+            vec![save_tmp.clone()]
+        );
+        // Freshly written file is skipped when min_age is positive.
+        assert!(
+            find_orphaned_save_temps(dir.path(), Duration::from_secs(60))
+                .unwrap()
+                .is_empty()
+        );
     }
 }

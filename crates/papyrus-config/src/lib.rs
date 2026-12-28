@@ -6,7 +6,9 @@ pub mod settings;
 pub mod store;
 
 pub use dialect::{DefaultCodeLangOption, DialectOptions, SmartPunctuationMode};
-pub use drafts::{AutoSaveCheck, DraftSidecar, DraftStore, RecoveredDraft, can_auto_save};
+pub use drafts::{
+    AutoSaveCheck, DraftSidecar, DraftStore, DraftSummary, RecoveredDraft, can_auto_save,
+};
 pub use reducer::{SettingsMutation, SettingsReducer, SettingsSideEffect};
 pub use session::{SessionState, SessionStore};
 pub use settings::{

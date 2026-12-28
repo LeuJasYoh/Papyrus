@@ -442,3 +442,32 @@ fn background_save_keeps_path_and_rechecks_external_changes() {
     assert!(loaded.document.is_dirty());
     assert_eq!(fs::read_to_string(&path).unwrap(), "外部修改");
 }
+
+#[test]
+fn load_large_slice_recovers_disk_backed_draft_without_modifying_original() {
+    let dir = tempfile::tempdir().unwrap();
+    let draft_path = dir.path().join("big.recovery");
+    let header = b"{\"draft_id\":\"big\"}\n";
+    let body = "第一行中文\r\n第二行测试\r\n";
+    let mut raw = Vec::with_capacity(header.len() + body.len());
+    raw.extend_from_slice(header);
+    raw.extend_from_slice(body.as_bytes());
+    fs::write(&draft_path, &raw).unwrap();
+
+    let mut doc = papyrus_vfs::load_large_slice(&draft_path, header.len() as u64).unwrap();
+    assert!(doc.is_large());
+    assert_eq!(doc.len(), body.len() as u64);
+    assert_eq!(doc.read(0..doc.len()).unwrap(), body);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let idx = doc.snapshot().index(&cancel).unwrap();
+    doc.accept_index(&idx).unwrap();
+    doc.replace(0..0, "恢复后继续编辑").unwrap();
+    assert!(doc.is_dirty());
+    assert!(
+        doc.read(0..doc.len())
+            .unwrap()
+            .starts_with("恢复后继续编辑第一行中文")
+    );
+    // Original draft file bytes stay untouched until explicitly re-saved.
+    assert_eq!(fs::read(&draft_path).unwrap(), raw);
+}

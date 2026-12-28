@@ -699,19 +699,9 @@ impl Papyrus {
         _w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let canon_old = std::fs::canonicalize(old_abs).unwrap_or_else(|_| old_abs.to_path_buf());
         let canon_new = std::fs::canonicalize(new_abs).unwrap_or_else(|_| new_abs.to_path_buf());
-        let remap = |p: &Path| -> Option<PathBuf> {
-            let cp = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-            if !is_dir {
-                (cp == canon_old || p == old_abs).then(|| canon_new.clone())
-            } else {
-                cp.strip_prefix(&canon_old)
-                    .or_else(|_| p.strip_prefix(old_abs))
-                    .ok()
-                    .map(|rest| canon_new.join(rest))
-            }
-        };
+        let remap =
+            |p: &Path| -> Option<PathBuf> { remap_renamed_path(p, old_abs, &canon_new, is_dir) };
         if let Some(cur) = self.file.path().map(PathBuf::from)
             && let Some(next_path) = remap(&cur)
             && let Ok(loaded) = papyrus_vfs::load(&next_path)
@@ -750,11 +740,12 @@ impl Papyrus {
         };
         if self.file.path().is_some_and(matches_path) {
             let len = self.editor.read(cx).document.len();
-            let caret = self
+            let raw_caret = self
                 .editor
                 .read(cx)
                 .caret_offset()
-                .min(new_text.len() as u64);
+                .min(new_text.len() as u64) as usize;
+            let caret = new_text.floor_char_boundary(raw_caret) as u64;
             let _ = self.editor.update(cx, |e, c| {
                 e.replace_range_undoable(0..len, new_text, caret, w, c)
             });
@@ -764,11 +755,12 @@ impl Papyrus {
         for tab in &self.tabs {
             if tab.file.path().is_some_and(matches_path) {
                 let len = tab.editor.read(cx).document.len();
-                let caret = tab
+                let raw_caret = tab
                     .editor
                     .read(cx)
                     .caret_offset()
-                    .min(new_text.len() as u64);
+                    .min(new_text.len() as u64) as usize;
+                let caret = new_text.floor_char_boundary(raw_caret) as u64;
                 let _ = tab.editor.update(cx, |e, c| {
                     e.replace_range_undoable(0..len, new_text, caret, w, c)
                 });
@@ -1728,6 +1720,50 @@ fn suggest_new_note_rel(source_rel: &str, raw_target: &str) -> Option<String> {
     }
 }
 
+fn normalize_compare_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let unified = trimmed.replace('\\', "/");
+    let unified = unified.trim_end_matches('/');
+    #[cfg(windows)]
+    {
+        unified.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        unified.to_owned()
+    }
+}
+
+fn remap_renamed_path(
+    open_path: &Path,
+    old_abs: &Path,
+    new_abs: &Path,
+    is_dir: bool,
+) -> Option<PathBuf> {
+    let norm_open = normalize_compare_path(open_path);
+    let norm_old = normalize_compare_path(old_abs);
+    if !is_dir {
+        (norm_open == norm_old).then(|| new_abs.to_path_buf())
+    } else {
+        let prefix = format!("{norm_old}/");
+        if !norm_open.starts_with(&prefix) {
+            return None;
+        }
+        let open_raw = open_path.to_string_lossy();
+        let open_clean = open_raw
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&open_raw)
+            .replace('\\', "/");
+        let rel = open_clean.get(prefix.len()..)?;
+        let mut out = new_abs.to_path_buf();
+        for seg in rel.split('/').filter(|s| !s.is_empty()) {
+            out.push(seg);
+        }
+        Some(out)
+    }
+}
+
 // The same check protects both publication and compensation. On rollback
 // the expected bytes are exactly the version this operation published.
 fn write_reference(path: &Path, expected: &[u8], replacement: &[u8]) -> std::io::Result<()> {
@@ -1775,5 +1811,24 @@ mod refactor_io_tests {
         assert_eq!(std::fs::read(old).unwrap(), b"external");
         assert_eq!(std::fs::read(path).unwrap(), b"[[x]]");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn remap_renamed_path_handles_windows_verbatim_prefix_and_moved_dir() {
+        let open_file = Path::new(r"\\?\D:\Notes\sub\旧名.md");
+        let old_abs = Path::new(r"D:\Notes\sub/旧名.md");
+        let new_abs = Path::new(r"\\?\D:\Notes\sub\新名.md");
+        assert_eq!(
+            remap_renamed_path(open_file, old_abs, new_abs, false),
+            Some(PathBuf::from(r"\\?\D:\Notes\sub\新名.md"))
+        );
+
+        let old_dir = Path::new(r"D:\Notes\sub");
+        let new_dir = Path::new(r"\\?\D:\Notes\archive");
+        let remapped = remap_renamed_path(open_file, old_dir, new_dir, true).unwrap();
+        assert_eq!(
+            remapped,
+            PathBuf::from(r"\\?\D:\Notes\archive").join("旧名.md")
+        );
     }
 }

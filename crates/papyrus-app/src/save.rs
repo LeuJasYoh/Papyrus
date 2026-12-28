@@ -206,10 +206,21 @@ impl Papyrus {
             }
             return;
         }
-        if !switching && self.last_auto_attempt.get(&id) == Some(&content) {
+        let now = std::time::Instant::now();
+        if !switching
+            && let Some(attempt) = self.last_auto_attempt.get(&id)
+            && attempt.content_id == content
+            && attempt.retry_after.is_none_or(|at| now < at)
+        {
             return;
         }
-        self.last_auto_attempt.insert(id, content);
+        self.last_auto_attempt.insert(
+            id,
+            AutoSaveAttempt {
+                content_id: content,
+                retry_after: None,
+            },
+        );
         self.saving.insert(id, None);
         let mut file = self.file.take_for_save();
         cx.spawn_in(w, async move |view, cx| {
@@ -229,6 +240,19 @@ impl Papyrus {
                         let queued = this.saving.remove(&id)?;
                         let active = this.editor == editor;
                         if let Err(err) = result {
+                            let transient = is_transient_save_error(&err);
+                            if transient {
+                                this.last_auto_attempt.insert(
+                                    id,
+                                    AutoSaveAttempt {
+                                        content_id: saved,
+                                        retry_after: Some(
+                                            std::time::Instant::now()
+                                                + std::time::Duration::from_secs(4),
+                                        ),
+                                    },
+                                );
+                            }
                             this.status =
                                 format!("自动保存失败 · {} · {err}", file.path()?.display());
                         } else {
@@ -268,6 +292,13 @@ impl Papyrus {
         })
         .detach();
     }
+}
+
+fn is_transient_save_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+    ) || matches!(err.raw_os_error(), Some(32 | 33))
 }
 
 #[cfg(test)]
@@ -390,5 +421,53 @@ mod tests {
                 assert!(app.status.is_empty());
             })
         });
+    }
+
+    #[gpui::test]
+    fn auto_save_retries_after_transient_lock_clears(cx: &mut gpui::TestAppContext) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 0x0000_0001;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("locked.md");
+            std::fs::write(&path, "初始").unwrap();
+            let (app, cx) = cx.add_window_view(|w, cx| Papyrus::new(w, cx, None, true));
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&path)
+                .unwrap();
+            cx.update(|w, cx| {
+                app.update(cx, |app, cx| {
+                    app.safe_mode = false;
+                    app.settings.auto_save_enabled = true;
+                    let loaded = papyrus_vfs::load(&path).unwrap();
+                    app.file = loaded.file;
+                    app.editor.update(cx, |e, _| {
+                        e.document = loaded.document;
+                        e.document.replace(0..0, "修改").unwrap();
+                    });
+                    app.auto_save(false, w, cx);
+                })
+            });
+            cx.run_until_parked();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "初始");
+            drop(held);
+            cx.update(|w, cx| {
+                app.update(cx, |app, cx| {
+                    let id = app.editor.entity_id();
+                    let attempt = app.last_auto_attempt.get_mut(&id).unwrap();
+                    assert!(
+                        attempt.retry_after.is_some(),
+                        "transient sharing violation must schedule a retry"
+                    );
+                    attempt.retry_after = Some(std::time::Instant::now());
+                    app.auto_save(false, w, cx);
+                })
+            });
+            cx.run_until_parked();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "修改初始");
+        }
     }
 }

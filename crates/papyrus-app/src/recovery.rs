@@ -2,11 +2,18 @@
 use super::*;
 use papyrus_config::DraftStore;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
     sync::Mutex,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+const MEDIUM_DRAFT_BYTES: u64 = 4 * 1024 * 1024;
+const SMALL_BACKUP_INTERVAL: Duration = Duration::from_secs(2);
+const MEDIUM_BACKUP_INTERVAL: Duration = Duration::from_secs(5);
+const LARGE_MIN_BACKUP_INTERVAL: Duration = Duration::from_secs(15);
+const LARGE_MAX_BACKUP_INTERVAL: Duration = Duration::from_secs(60);
+const ORPHAN_TEMP_MIN_AGE: Duration = Duration::from_secs(2);
 
 struct Lease {
     store: Arc<DraftStore>,
@@ -54,22 +61,31 @@ impl Drop for Lease {
     }
 }
 
+struct LiveDraft {
+    lease: Arc<Lease>,
+    last_content_id: Option<u64>,
+    in_flight: bool,
+    next_allowed_at: Option<Instant>,
+}
+
 #[derive(Default)]
 pub(super) struct Recovery {
     store: Option<Arc<DraftStore>>,
-    live: HashMap<gpui::EntityId, (Arc<Lease>, Option<u64>)>,
+    live: HashMap<gpui::EntityId, LiveDraft>,
     reviewing: bool,
+    checked_temp_dirs: HashSet<PathBuf>,
+    reviewing_temps: bool,
 }
 
 impl Recovery {
     pub(super) fn forget(&mut self, id: gpui::EntityId) {
-        if let Some((lease, _)) = self.live.remove(&id) {
-            lease.remove.store(true, Ordering::Release);
+        if let Some(entry) = self.live.remove(&id) {
+            entry.lease.remove.store(true, Ordering::Release);
         }
     }
     pub(super) fn clear(&mut self) {
-        for (lease, _) in self.live.values() {
-            lease.remove.store(true, Ordering::Release);
+        for entry in self.live.values() {
+            entry.lease.remove.store(true, Ordering::Release);
         }
         self.live.clear();
     }
@@ -80,6 +96,20 @@ impl Recovery {
         let store = Arc::new(DraftStore::from_paths(&StoragePaths::resolve()?));
         self.store = Some(store.clone());
         Ok(store)
+    }
+}
+
+fn backup_cooldown(doc_bytes: u64, write_elapsed: Duration) -> Duration {
+    if doc_bytes >= papyrus_vfs::LARGE_THRESHOLD {
+        write_elapsed
+            .saturating_mul(4)
+            .clamp(LARGE_MIN_BACKUP_INTERVAL, LARGE_MAX_BACKUP_INTERVAL)
+    } else if doc_bytes >= MEDIUM_DRAFT_BYTES {
+        write_elapsed
+            .saturating_mul(2)
+            .clamp(MEDIUM_BACKUP_INTERVAL, LARGE_MIN_BACKUP_INTERVAL)
+    } else {
+        SMALL_BACKUP_INTERVAL
     }
 }
 
@@ -102,7 +132,7 @@ impl Papyrus {
         let mut startup = !STARTED.swap(true, Ordering::Relaxed);
         cx.spawn_in(w, async move |view, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_secs(2)).await;
+                cx.background_executor().timer(SMALL_BACKUP_INTERVAL).await;
                 let Ok(Ok(jobs)) = cx.update(|w, cx| {
                     view.update(cx, |this, cx| {
                         if startup && !this.busy {
@@ -110,6 +140,7 @@ impl Papyrus {
                             this.review(w, cx, true);
                         }
                         this.auto_save(false, w, cx);
+                        let now = Instant::now();
                         let mut jobs = vec![];
                         for editor in
                             std::iter::once(&this.editor).chain(this.tabs.iter().map(|t| &t.editor))
@@ -128,21 +159,28 @@ impl Papyrus {
                                     break;
                                 }
                             };
-                            let (lease, last) = this.recovery.live.entry(id).or_insert_with(|| {
-                                (
-                                    Arc::new(Lease {
-                                        store,
-                                        id: new_id(),
-                                        lock: Mutex::new(None),
-                                        remove: AtomicBool::new(false),
-                                    }),
-                                    None,
-                                )
+                            let entry = this.recovery.live.entry(id).or_insert_with(|| LiveDraft {
+                                lease: Arc::new(Lease {
+                                    store,
+                                    id: new_id(),
+                                    lock: Mutex::new(None),
+                                    remove: AtomicBool::new(false),
+                                }),
+                                last_content_id: None,
+                                in_flight: false,
+                                next_allowed_at: None,
                             });
-                            if *last != Some(e.document.content_id()) {
+                            if entry.in_flight {
+                                continue;
+                            }
+                            if entry.next_allowed_at.is_some_and(|allowed| now < allowed) {
+                                continue;
+                            }
+                            if entry.last_content_id != Some(e.document.content_id()) {
+                                entry.in_flight = true;
                                 jobs.push((
                                     id,
-                                    lease.clone(),
+                                    entry.lease.clone(),
                                     e.document.snapshot(),
                                     e.path.clone(),
                                 ));
@@ -153,41 +191,54 @@ impl Papyrus {
                 }) else {
                     break;
                 };
+                // Spawn each tab's streaming backup independently so a large disk-backed
+                // tab never delays 2-second backups of smaller tabs.
                 for (id, lease, snap, path) in jobs {
                     let version = snap.content_id();
+                    let doc_bytes = snap.len();
                     let worker = lease.clone();
-                    let result = cx
-                        .background_executor()
-                        .spawn(async move {
-                            if !worker.claim()? {
-                                return Err(io::Error::other("草稿正在使用"));
-                            }
-                            let source = snap.read(0..snap.len())?;
-                            let len = path
-                                .as_ref()
-                                .and_then(|p| p.metadata().ok())
-                                .map_or(0, |m| m.len());
-                            worker
-                                .store
-                                .save_draft(&worker.id, path, len, &source)
-                                .map(|_| ())
-                        })
-                        .await;
-                    let _ = cx.update(|_, cx| {
-                        view.update(cx, |this, cx| {
-                            if let Some((current, last)) = this.recovery.live.get_mut(&id)
-                                && Arc::ptr_eq(current, &lease)
-                            {
-                                match result {
-                                    Ok(()) => *last = Some(version),
-                                    Err(e) => {
-                                        this.status = format!("草稿备份失败 · {e}");
-                                        cx.notify();
+                    let view = view.clone();
+                    let bg = cx.background_executor().clone();
+                    cx.spawn(async move |cx| {
+                        let started = Instant::now();
+                        let result = bg
+                            .spawn(async move {
+                                if !worker.claim()? {
+                                    return Err(io::Error::other("草稿正在使用"));
+                                }
+                                let len = path
+                                    .as_ref()
+                                    .and_then(|p| p.metadata().ok())
+                                    .map_or(0, |m| m.len());
+                                worker
+                                    .store
+                                    .save_draft_stream(&worker.id, path, len, |mut w| {
+                                        snap.write_to(&mut w)
+                                    })
+                                    .map(|_| ())
+                            })
+                            .await;
+                        let elapsed = started.elapsed();
+                        let cooldown = backup_cooldown(doc_bytes, elapsed);
+                        let _ = cx.update(|_, cx| {
+                            view.update(cx, |this, cx| {
+                                if let Some(entry) = this.recovery.live.get_mut(&id)
+                                    && Arc::ptr_eq(&entry.lease, &lease)
+                                {
+                                    entry.in_flight = false;
+                                    entry.next_allowed_at = Some(Instant::now() + cooldown);
+                                    match result {
+                                        Ok(()) => entry.last_content_id = Some(version),
+                                        Err(e) => {
+                                            this.status = format!("草稿备份失败 · {e}");
+                                            cx.notify();
+                                        }
                                     }
                                 }
-                            }
-                        })
-                    });
+                            })
+                        });
+                    })
+                    .detach();
                 }
             }
         })
@@ -231,30 +282,40 @@ impl Papyrus {
                     remove: AtomicBool::new(false),
                 });
                 let reader = lease.clone();
-                let draft = match cx
+                let summary = match cx
                     .background_executor()
                     .spawn(async move {
                         if !reader.claim()? {
                             return Ok(None);
                         }
-                        reader.store.load_draft(&reader.id)
+                        reader.store.inspect_draft(&reader.id, 160)
                     })
                     .await
                 {
-                    Ok(Some(d)) => d,
+                    Ok(Some(s)) => s,
                     Ok(None) => continue,
                     Err(_) => {
                         errors += 1;
                         continue;
                     }
                 };
-                let name = draft
+                let name = summary
                     .sidecar
                     .original_path
                     .as_ref()
                     .map_or_else(|| "未命名文档".to_string(), |p| p.display().to_string());
-                let preview: String = draft.content.chars().take(160).collect();
-                let detail = format!("{name}\n{preview}\n恢复将新建未保存的标签，保留磁盘原件。");
+                let size_hint = if summary.content_len >= papyrus_vfs::LARGE_THRESHOLD {
+                    format!(
+                        " ({:.1} MiB)",
+                        summary.content_len as f64 / (1024.0 * 1024.0)
+                    )
+                } else {
+                    String::new()
+                };
+                let detail = format!(
+                    "{name}{size_hint}\n{}\n恢复将新建未保存的标签，保留磁盘原件。",
+                    summary.preview
+                );
                 let Ok(Ok(Some(answer))) = cx.update(|w, cx| {
                     view.update(cx, |this, cx| {
                         if this.busy {
@@ -278,37 +339,76 @@ impl Papyrus {
                 };
                 shown = true;
                 let choice = answer.await;
-                let _ = cx.update(|w, cx| {
-                    view.update(cx, |this, cx| {
-                        this.busy = false;
-                        match choice {
-                            Ok(0) => {
-                                this.new_tab(w, cx);
-                                let mut doc = Document::new(&draft.content);
-                                // Content IDs start at 1. Even an empty recovered file has no save point.
-                                doc.mark_saved(0);
-                                let content = doc.content_id();
-                                this.editor.update(cx, |e, cx| {
-                                    e.replace_document(doc, w, cx);
-                                    if draft.content.contains("\r\n") {
-                                        e.preferred_newline = "\r\n".into();
-                                    }
-                                });
-                                this.recovery
-                                    .live
-                                    .insert(this.editor.entity_id(), (lease, Some(content)));
-                                this.status = format!("已恢复副本 · {name}");
+                if choice == Ok(0) {
+                    let load_store = store.clone();
+                    let load_summary = summary.clone();
+                    let doc_result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            if load_summary.content_len >= papyrus_vfs::LARGE_THRESHOLD {
+                                papyrus_vfs::load_large_slice(
+                                    &load_summary.path,
+                                    load_summary.content_offset,
+                                )
+                            } else {
+                                let text = load_store.read_draft_text(&load_summary)?;
+                                Ok(Document::new(&text))
                             }
-                            Ok(1) => {
-                                if let Err(e) = lease.discard() {
-                                    this.status = format!("丢弃失败 · {e}")
+                        })
+                        .await;
+                    let _ = cx.update(|w, cx| {
+                        view.update(cx, |this, cx| {
+                            this.busy = false;
+                            match doc_result {
+                                Ok(mut doc) => {
+                                    let is_large = doc.is_large();
+                                    this.new_tab(w, cx);
+                                    // Content IDs start at 1. Even an empty recovered file has no save point.
+                                    doc.mark_saved(0);
+                                    let content = doc.content_id();
+                                    this.editor.update(cx, |e, cx| {
+                                        e.replace_document(doc, w, cx);
+                                        if is_large {
+                                            e.read_only = true;
+                                        }
+                                        if summary.has_crlf {
+                                            e.preferred_newline = "\r\n".into();
+                                        }
+                                    });
+                                    this.recovery.live.insert(
+                                        this.editor.entity_id(),
+                                        LiveDraft {
+                                            lease,
+                                            last_content_id: Some(content),
+                                            in_flight: false,
+                                            next_allowed_at: None,
+                                        },
+                                    );
+                                    if is_large {
+                                        this.start_index(w, cx);
+                                    }
+                                    this.status = format!("已恢复副本 · {name}");
+                                }
+                                Err(e) => {
+                                    this.status = format!("恢复草稿失败 · {e}");
                                 }
                             }
-                            _ => {}
-                        }
-                        cx.notify();
-                    })
-                });
+                            cx.notify();
+                        })
+                    });
+                } else {
+                    let _ = cx.update(|_, cx| {
+                        view.update(cx, |this, cx| {
+                            this.busy = false;
+                            if choice == Ok(1)
+                                && let Err(e) = lease.discard()
+                            {
+                                this.status = format!("丢弃失败 · {e}");
+                            }
+                            cx.notify();
+                        })
+                    });
+                }
             }
             let _ = cx.update(|_, cx| {
                 view.update(cx, |this, cx| {
@@ -319,6 +419,155 @@ impl Papyrus {
                         this.status = "没有可恢复的草稿".into();
                     }
                     cx.notify();
+                })
+            });
+        })
+        .detach();
+    }
+
+    /// Inspect `dir` once per session for orphaned `.papyrus-*` save temporary files
+    /// left behind by an interrupted save. Never auto-deletes user content.
+    pub(super) fn check_orphaned_save_temps(
+        &mut self,
+        dir: PathBuf,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.safe_mode
+            || self.recovery.reviewing_temps
+            || !self.recovery.checked_temp_dirs.insert(dir.clone())
+        {
+            return;
+        }
+        self.recovery.reviewing_temps = true;
+        cx.spawn_in(w, async move |view, cx| {
+            let temps = cx
+                .background_executor()
+                .spawn(async move {
+                    papyrus_platform::find_orphaned_save_temps(&dir, ORPHAN_TEMP_MIN_AGE)
+                        .unwrap_or_default()
+                })
+                .await;
+            for temp_path in temps {
+                let probe_path = temp_path.clone();
+                let preview_info = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let meta = std::fs::symlink_metadata(&probe_path).ok()?;
+                        if meta.file_type().is_symlink() || !meta.is_file() {
+                            return None;
+                        }
+                        let len = meta.len();
+                        let mut file = std::fs::File::open(&probe_path).ok()?;
+                        let mut buf = vec![0u8; len.min(4096) as usize];
+                        use std::io::Read;
+                        let n = file.read(&mut buf).ok()?;
+                        buf.truncate(n);
+                        let preview = match std::str::from_utf8(&buf) {
+                            Ok(s) => s.chars().take(160).collect::<String>(),
+                            Err(err) if err.valid_up_to() > 0 => {
+                                String::from_utf8_lossy(&buf[..err.valid_up_to()])
+                                    .chars()
+                                    .take(160)
+                                    .collect::<String>()
+                            }
+                            Err(_) => "（非 UTF-8 或二进制内容）".into(),
+                        };
+                        Some((len, preview))
+                    })
+                    .await;
+                let Some((len, preview)) = preview_info else {
+                    continue;
+                };
+                let detail = format!(
+                    "{} ({len} B)\n{preview}\n该文件可能是上次保存中断时留下的临时副本。未经确认不会自动删除。",
+                    temp_path.display()
+                );
+                let Ok(Ok(Some(answer))) = cx.update(|w, cx| {
+                    view.update(cx, |this, cx| {
+                        if this.busy {
+                            return None;
+                        }
+                        this.busy = true;
+                        Some(w.prompt(
+                            PromptLevel::Warning,
+                            "发现未完成的保存临时文件",
+                            Some(&detail),
+                            &[
+                                gpui::PromptButton::new("打开副本检查"),
+                                gpui::PromptButton::new("移入回收站"),
+                                gpui::PromptButton::cancel("稍后处理"),
+                            ],
+                            cx,
+                        ))
+                    })
+                }) else {
+                    break;
+                };
+                let choice = answer.await;
+                if choice == Ok(0) {
+                    let open_path = temp_path.clone();
+                    let loaded = cx
+                        .background_executor()
+                        .spawn(async move { papyrus_vfs::load(&open_path) })
+                        .await;
+                    let _ = cx.update(|w, cx| {
+                        view.update(cx, |this, cx| {
+                            this.busy = false;
+                            match loaded {
+                                Ok(loaded) => {
+                                    let is_large = loaded.document.is_large();
+                                    let newline = loaded.file.preferred_newline().to_owned();
+                                    let mut doc = loaded.document;
+                                    this.new_tab(w, cx);
+                                    doc.mark_saved(0);
+                                    this.editor.update(cx, |e, cx| {
+                                        e.replace_document(doc, w, cx);
+                                        if is_large {
+                                            e.read_only = true;
+                                        }
+                                        e.preferred_newline = newline;
+                                    });
+                                    if is_large {
+                                        this.start_index(w, cx);
+                                    }
+                                    this.status = format!(
+                                        "已以未保存副本打开临时文件 · {}",
+                                        temp_path.display()
+                                    );
+                                }
+                                Err(err) => {
+                                    this.status = format!("无法读取临时文件 · {err}");
+                                }
+                            }
+                            cx.notify();
+                        })
+                    });
+                } else {
+                    let _ = cx.update(|_, cx| {
+                        view.update(cx, |this, cx| {
+                            this.busy = false;
+                            if choice == Ok(1) {
+                                match papyrus_platform::trash::move_to_recycle_bin(&temp_path) {
+                                    Ok(()) => {
+                                        this.status = format!(
+                                            "已将残留临时文件移入回收站 · {}",
+                                            temp_path.display()
+                                        );
+                                    }
+                                    Err(err) => {
+                                        this.status = format!("移入回收站失败 · {err}");
+                                    }
+                                }
+                            }
+                            cx.notify();
+                        })
+                    });
+                }
+            }
+            let _ = cx.update(|_, cx| {
+                view.update(cx, |this, _| {
+                    this.recovery.reviewing_temps = false;
                 })
             });
         })

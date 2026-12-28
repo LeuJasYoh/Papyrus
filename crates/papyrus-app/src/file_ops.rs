@@ -159,6 +159,9 @@ impl Papyrus {
         });
         self.open_workspace_parent(window, cx);
         if let Some(path) = self.file.path().map(PathBuf::from) {
+            if let Some(parent) = path.parent() {
+                self.check_orphaned_save_temps(parent.to_path_buf(), window, cx);
+            }
             self.session_state
                 .borrow_mut()
                 .record_recent(path.clone(), self.record_history.get());

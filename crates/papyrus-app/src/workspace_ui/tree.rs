@@ -67,7 +67,7 @@ impl Papyrus {
         }
     }
 
-    pub(super) fn rescan(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn rescan(&mut self, cx: &mut Context<Self>) {
         let Some(folder) = self.sidebar.folder.clone() else {
             return;
         };
