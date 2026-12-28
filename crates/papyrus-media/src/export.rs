@@ -250,7 +250,21 @@ pub fn pandoc_cancellable_with_program(
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     // Absolute paths keep temporary file arguments from looking like options.
+    // On Windows, strip the `\\?\` verbatim prefix from standard drive paths so
+    // external tools (including Pandoc and shell wrappers) accept the paths.
     let parent = fs::canonicalize(parent)?;
+    #[cfg(windows)]
+    let parent = {
+        let s = parent.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\")
+            && !stripped.starts_with("UNC\\")
+            && stripped.len() < 240
+        {
+            std::path::PathBuf::from(stripped)
+        } else {
+            parent
+        }
+    };
 
     let input_tmp = tempfile::Builder::new()
         .prefix(".papyrus-pandoc-in-")
@@ -285,6 +299,8 @@ pub fn pandoc_cancellable_with_program(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(map_spawn_error)?;
+    #[cfg(windows)]
+    let job_guard = ProcessTreeGuard::attach(&child);
     let stderr_handle = child.stderr.take().map(|mut pipe| {
         std::thread::spawn(move || {
             let mut collected = Vec::new();
@@ -303,6 +319,10 @@ pub fn pandoc_cancellable_with_program(
     let started = Instant::now();
     let status = loop {
         if cancel.load(Ordering::Acquire) {
+            #[cfg(windows)]
+            if let Some(ref g) = job_guard {
+                g.terminate();
+            }
             let _ = child.kill();
             let _ = child.wait();
             if let Some(h) = stderr_handle {
@@ -314,6 +334,10 @@ pub fn pandoc_cancellable_with_program(
             ));
         }
         if started.elapsed() > timeout {
+            #[cfg(windows)]
+            if let Some(ref g) = job_guard {
+                g.terminate();
+            }
             let _ = child.kill();
             let _ = child.wait();
             if let Some(h) = stderr_handle {
@@ -364,6 +388,66 @@ pub fn pandoc_cancellable_with_program(
         .open(&output_tmp)?
         .sync_all()?;
     output_tmp.persist_noclobber(target).map_err(|e| e.error)
+}
+
+#[cfg(windows)]
+struct ProcessTreeGuard {
+    job: *mut std::ffi::c_void,
+}
+
+#[cfg(windows)]
+impl ProcessTreeGuard {
+    fn attach(child: &std::process::Child) -> Option<Self> {
+        use std::ffi::c_void;
+        use std::os::windows::io::AsRawHandle;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateJobObjectW(attrs: *const c_void, name: *const u16) -> *mut c_void;
+            fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+
+        // SAFETY: Standard Win32 Job Object lifecycle scoped to the spawned Pandoc child handle.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            if AssignProcessToJobObject(job, child.as_raw_handle()) == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(Self { job })
+        }
+    }
+
+    fn terminate(&self) {
+        use std::ffi::c_void;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn TerminateJobObject(job: *mut c_void, exit_code: u32) -> i32;
+        }
+        // SAFETY: `self.job` is a valid Win32 Job Object handle owned by `self`.
+        unsafe {
+            let _ = TerminateJobObject(self.job, 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcessTreeGuard {
+    fn drop(&mut self) {
+        use std::ffi::c_void;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+        // SAFETY: `self.job` is a valid handle owned exclusively by `self`.
+        unsafe {
+            let _ = CloseHandle(self.job);
+        }
+    }
 }
 
 /// Running total of embedded image bytes and count.

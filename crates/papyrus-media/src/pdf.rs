@@ -1635,6 +1635,15 @@ fn layout_blocks(
                             _ => BODY_LH,
                         }
                     }
+                    Some(Block::Table { .. }) => 6.0 + TABLE_LH * 2.0 + CELL_PAD * 4.0 + 4.0,
+                    Some(Block::Code(_)) => 6.0 + CODE_PAD * 2.0 + CODE_LH + 6.0,
+                    Some(Block::Heading {
+                        level: next_level, ..
+                    }) => {
+                        let next_sz =
+                            HEADING_SIZES[usize::from(next_level.saturating_sub(1)).min(5)];
+                        6.0 + 10.0 + next_sz * 1.35 + 6.0 + BODY_LH
+                    }
                     Some(_) => 6.0 + BODY_LH,
                     None => 0.0,
                 };
