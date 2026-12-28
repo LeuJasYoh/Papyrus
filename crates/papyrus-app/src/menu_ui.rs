@@ -868,6 +868,34 @@ impl Papyrus {
                 self.editor
                     .update(cx, |e, c| e.insert_default_table(window, c));
             }
+            CommandId::ParagraphTableAddRowAbove => {
+                self.editor
+                    .update(cx, |e, c| e.table_add_row(false, window, c));
+            }
+            CommandId::ParagraphTableAddRowBelow => {
+                self.editor
+                    .update(cx, |e, c| e.table_add_row(true, window, c));
+            }
+            CommandId::ParagraphTableAddColBefore => {
+                self.editor
+                    .update(cx, |e, c| e.table_add_col(false, window, c));
+            }
+            CommandId::ParagraphTableAddColAfter => {
+                self.editor
+                    .update(cx, |e, c| e.table_add_col(true, window, c));
+            }
+            CommandId::ParagraphTableDeleteRow => {
+                self.editor.update(cx, |e, c| e.table_delete_row(window, c));
+            }
+            CommandId::ParagraphTableDeleteCol => {
+                self.editor.update(cx, |e, c| e.table_delete_col(window, c));
+            }
+            CommandId::ParagraphTablePrettify => {
+                self.editor.update(cx, |e, c| e.table_prettify(window, c));
+            }
+            CommandId::ParagraphTableDelete => {
+                self.editor.update(cx, |e, c| e.table_delete(window, c));
+            }
             CommandId::ParagraphOrderedList => {
                 let prefix = self.ol_prefix();
                 self.editor
@@ -1381,6 +1409,35 @@ impl Papyrus {
                 );
             }
             children.push(sep());
+        }
+
+        if !ctx.source_mode && ctx.in_table {
+            children.extend([
+                render_strip(
+                    "ctx-tbl-row",
+                    &[
+                        (CommandId::ParagraphTableAddRowAbove, "+上方行"),
+                        (CommandId::ParagraphTableAddRowBelow, "+下方行"),
+                        (CommandId::ParagraphTableDeleteRow, "删行"),
+                    ],
+                ),
+                render_strip(
+                    "ctx-tbl-col",
+                    &[
+                        (CommandId::ParagraphTableAddColBefore, "+左列"),
+                        (CommandId::ParagraphTableAddColAfter, "+右列"),
+                        (CommandId::ParagraphTableDeleteCol, "删列"),
+                    ],
+                ),
+                render_strip(
+                    "ctx-tbl-ops",
+                    &[
+                        (CommandId::ParagraphTablePrettify, "对齐表格"),
+                        (CommandId::ParagraphTableDelete, "删除表格"),
+                    ],
+                ),
+                sep(),
+            ]);
         }
 
         if ctx.source_mode {

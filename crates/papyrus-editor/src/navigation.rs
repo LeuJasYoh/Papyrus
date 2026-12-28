@@ -54,6 +54,29 @@ impl Editor {
         };
         self.move_to(next, extend, window, cx);
     }
+    pub(super) fn move_word(
+        &mut self,
+        forward: bool,
+        extend: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = format_ops::word_step(&self.document, self.caret, forward);
+        self.move_to(next, extend, window, cx);
+    }
+    pub(super) fn delete_word(&mut self, forward: bool, window: &Window, cx: &mut Context<Self>) {
+        self.cancel();
+        let selection = self.range();
+        if !selection.is_empty() {
+            self.edit(selection, "", None, window, cx);
+            return;
+        }
+        let other = format_ops::word_step(&self.document, self.caret, forward);
+        let range = self.caret.min(other)..self.caret.max(other);
+        if !range.is_empty() {
+            self.edit(range, "", None, window, cx);
+        }
+    }
     pub(super) fn code_block_at(&self, pos: u64) -> Option<Range<u64>> {
         let (_, parsed, _) = self.parsed.as_ref()?;
         let idx = parsed.blocks.partition_point(|b| b.source.end <= pos);
@@ -85,6 +108,15 @@ impl Editor {
             if (forward && self.caret >= cell.end) || (!forward && self.caret <= cell.start) {
                 return;
             }
+        }
+        if !forward
+            && selection.is_empty()
+            && !self.single_line
+            && (self.auto_pair_brackets || self.auto_pair_markdown)
+            && let Some(pair_range) = self.empty_auto_pair_around_caret()
+        {
+            self.edit(pair_range, "", None, window, cx);
+            return;
         }
         if !forward
             && selection.is_empty()
@@ -122,6 +154,36 @@ impl Editor {
             );
         }
     }
+    fn empty_auto_pair_around_caret(&self) -> Option<Range<u64>> {
+        let caret = self.caret;
+        if caret == 0 || caret >= self.document.len() {
+            return None;
+        }
+        let prev = self.document.previous_grapheme(caret).ok()?;
+        let next = self.document.next_grapheme(caret).ok()?;
+        let left = self.document.read(prev..caret).ok()?;
+        let right = self.document.read(caret..next).ok()?;
+        let matched = (self.auto_pair_brackets
+            && matches!(
+                (left.as_str(), right.as_str()),
+                ("(", ")")
+                    | ("[", "]")
+                    | ("{", "}")
+                    | ("\"", "\"")
+                    | ("（", "）")
+                    | ("【", "】")
+                    | ("「", "」")
+                    | ("《", "》")
+                    | ("“", "”")
+            ))
+            || (self.auto_pair_markdown
+                && matches!(
+                    (left.as_str(), right.as_str()),
+                    ("`", "`") | ("*", "*") | ("_", "_") | ("~", "~")
+                ));
+        matched.then_some(prev..next)
+    }
+
     pub fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.history(false, window, cx);
     }

@@ -32,13 +32,18 @@ pub(super) enum ImageKey {
 impl ImageKey {
     fn resolve(doc: Option<&Path>, dest: &str) -> Option<Self> {
         let trimmed = dest.trim();
+        let trimmed = trimmed
+            .strip_prefix('<')
+            .and_then(|s| s.strip_suffix('>'))
+            .unwrap_or(trimmed)
+            .trim();
         if trimmed.is_empty() {
             return None;
         }
         if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
             return Some(Self::Remote(trimmed.to_string()));
         }
-        let clean = trimmed.replace("%20", " ");
+        let clean = percent_decode_path(trimmed);
         let path = Path::new(&clean);
         if path.is_absolute() {
             return Some(Self::Local(path.to_path_buf()));
@@ -49,6 +54,33 @@ impl ImageKey {
         let parent = doc?.parent()?;
         Some(Self::Local(parent.join(clean)))
     }
+}
+
+fn percent_decode_path(input: &str) -> String {
+    fn hex(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
 }
 
 #[derive(Default)]
@@ -409,6 +441,9 @@ impl Editor {
             return;
         };
         if let Some(text) = item.text() {
+            if self.grid_paste_tsv(&text, w, cx) {
+                return;
+            }
             self.update_text(self.range(), &text, w, cx);
             return;
         }
@@ -660,6 +695,24 @@ mod tests {
             ImageKey::resolve(Some(std::path::Path::new("C:/docs/a.md")), "relative.png"),
             Some(ImageKey::Local(std::path::PathBuf::from(
                 "C:/docs/relative.png"
+            )))
+        );
+        assert_eq!(
+            ImageKey::resolve(
+                Some(std::path::Path::new("C:/docs/a.md")),
+                "assets/%E4%B8%AD%E6%96%87%20%281%29.png"
+            ),
+            Some(ImageKey::Local(std::path::PathBuf::from(
+                "C:/docs/assets/中文 (1).png"
+            )))
+        );
+        assert_eq!(
+            ImageKey::resolve(
+                Some(std::path::Path::new("C:/docs/a.md")),
+                "<assets/中文 图.png>"
+            ),
+            Some(ImageKey::Local(std::path::PathBuf::from(
+                "C:/docs/assets/中文 图.png"
             )))
         );
     }

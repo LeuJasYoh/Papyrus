@@ -33,12 +33,28 @@ impl Render for Editor {
             .on_action(
                 cx.listener(|e: &mut Self, _: &Right, w, c| e.move_horizontal(true, false, w, c)),
             )
+            .on_action(
+                cx.listener(|e: &mut Self, _: &WordLeft, w, c| e.move_word(false, false, w, c)),
+            )
+            .on_action(
+                cx.listener(|e: &mut Self, _: &WordRight, w, c| e.move_word(true, false, w, c)),
+            )
             .on_action(cx.listener(|e: &mut Self, _: &SelectLeft, w, c| {
                 e.move_horizontal(false, true, w, c)
             }))
             .on_action(cx.listener(|e: &mut Self, _: &SelectRight, w, c| {
                 e.move_horizontal(true, true, w, c)
             }))
+            .on_action(
+                cx.listener(|e: &mut Self, _: &SelectWordLeft, w, c| {
+                    e.move_word(false, true, w, c)
+                }),
+            )
+            .on_action(
+                cx.listener(|e: &mut Self, _: &SelectWordRight, w, c| {
+                    e.move_word(true, true, w, c)
+                }),
+            )
             .on_action(cx.listener(|e: &mut Self, _: &Up, w, c| {
                 if e.completion_active {
                     c.emit(CompletionKey(CompletionAction::Up));
@@ -95,6 +111,14 @@ impl Render for Editor {
                 cx.listener(|e: &mut Self, _: &Backspace, w, c| e.delete_direction(false, w, c)),
             )
             .on_action(cx.listener(|e: &mut Self, _: &Delete, w, c| e.delete_direction(true, w, c)))
+            .on_action(
+                cx.listener(|e: &mut Self, _: &DeleteWordBackward, w, c| {
+                    e.delete_word(false, w, c)
+                }),
+            )
+            .on_action(
+                cx.listener(|e: &mut Self, _: &DeleteWordForward, w, c| e.delete_word(true, w, c)),
+            )
             .on_action(cx.listener(|e: &mut Self, _: &Newline, w, c| {
                 if e.completion_active {
                     c.emit(CompletionKey(CompletionAction::Accept));
@@ -139,6 +163,20 @@ impl Render for Editor {
                     if !e.single_line
                         && e.code_block_at(e.caret).is_some()
                         && let Some(plan) = format_ops::indent_line(&e.document, e.caret, 4, false)
+                    {
+                        let _ = e.apply_edit_plan(plan, w, c);
+                        return;
+                    }
+                    if !e.single_line
+                        && e.is_preview()
+                        && e.is_in_list()
+                        && let Some(plan) = format_ops::indent_line_aligned(
+                            &e.document,
+                            e.caret,
+                            e.indent_size,
+                            e.align_list_indent,
+                            false,
+                        )
                     {
                         let _ = e.apply_edit_plan(plan, w, c);
                         return;
@@ -236,9 +274,27 @@ impl Render for Editor {
                     }
                     e.selecting = true;
                     if let Some(at) = e.hit(m.position) {
-                        let y = e.row_for(at).map(|i| e.rows[i].origin.y);
-                        e.move_to(e.source_offset(at), m.modifiers.shift, w, c);
-                        e.pin = y.map(|y| (e.caret, y));
+                        let offset = e.source_offset(at);
+                        if m.click_count >= 3 {
+                            e.selecting = false;
+                            if let Some(line_range) =
+                                format_ops::select_line_range(&e.document, offset)
+                            {
+                                e.anchor = line_range.start;
+                                e.move_to(line_range.end, true, w, c);
+                            }
+                        } else if m.click_count == 2 {
+                            e.selecting = false;
+                            if let Some(word_range) = format_ops::word_range_at(&e.document, offset)
+                            {
+                                e.anchor = word_range.start;
+                                e.move_to(word_range.end, true, w, c);
+                            }
+                        } else {
+                            let y = e.row_for(at).map(|i| e.rows[i].origin.y);
+                            e.move_to(offset, m.modifiers.shift, w, c);
+                            e.pin = y.map(|y| (e.caret, y));
+                        }
                     }
                 }),
             )
@@ -277,10 +333,19 @@ impl Render for Editor {
                     e.scrollbar_hovered = hovered;
                     c.notify();
                 }
-                if e.selecting
-                    && let Some(at) = e.hit(m.position)
-                {
-                    e.move_to(e.source_offset(at), true, w, c);
+                if e.selecting {
+                    let vp_h = e.viewport.max(100.);
+                    let my = f32::from(m.position.y);
+                    let top_edge = 54.0;
+                    let bot_edge = vp_h - 18.0;
+                    if my < top_edge {
+                        e.scroll_pixels(-((top_edge - my).clamp(6., 48.)));
+                    } else if my > bot_edge {
+                        e.scroll_pixels((my - bot_edge).clamp(6., 48.));
+                    }
+                    if let Some(at) = e.hit(m.position) {
+                        e.move_to(e.source_offset(at), true, w, c);
+                    }
                 }
             }))
             .on_scroll(cx.listener(|e: &mut Self, event: &ScrollEvent, _, c| {

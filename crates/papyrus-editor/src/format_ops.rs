@@ -969,6 +969,155 @@ pub fn select_line_range(doc: &Document, caret: u64) -> Option<Range<u64>> {
     Some(start..end)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CharClass {
+    Space,
+    WordAscii,
+    Cjk,
+    Punct,
+}
+
+fn char_class(ch: char) -> CharClass {
+    if ch.is_whitespace() {
+        CharClass::Space
+    } else if ch.is_ascii_alphanumeric() || ch == '_' {
+        CharClass::WordAscii
+    } else if matches!(
+        ch as u32,
+        0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF | 0x3040..=0x30FF | 0xAC00..=0xD7AF
+    ) {
+        CharClass::Cjk
+    } else {
+        CharClass::Punct
+    }
+}
+
+/// Returns the word range around `caret` for double-click selection, respecting
+/// ASCII identifier runs, CJK runs, punctuation runs, and UTF-8 / Emoji boundaries.
+pub fn word_range_at(doc: &Document, caret: u64) -> Option<Range<u64>> {
+    let (start, _end, line) = line_bounds(doc, caret)?;
+    if line.is_empty() {
+        return Some(start..start);
+    }
+    let rel = (caret.saturating_sub(start) as usize).min(line.len());
+    let chars: Vec<(usize, usize, char)> = line
+        .char_indices()
+        .map(|(i, c)| (i, i + c.len_utf8(), c))
+        .collect();
+    if chars.is_empty() {
+        return Some(start..start);
+    }
+    let idx = chars
+        .iter()
+        .position(|&(s, e, _)| rel >= s && rel < e)
+        .unwrap_or(chars.len() - 1);
+    let cls = char_class(chars[idx].2);
+    let mut lo = idx;
+    while lo > 0 && char_class(chars[lo - 1].2) == cls {
+        lo -= 1;
+    }
+    let mut hi = idx;
+    while hi + 1 < chars.len() && char_class(chars[hi + 1].2) == cls {
+        hi += 1;
+    }
+    Some(start + chars[lo].0 as u64..start + chars[hi].1 as u64)
+}
+
+/// Computes the next or previous word boundary from `caret` (`Ctrl+Left` / `Ctrl+Right`).
+pub fn word_step(doc: &Document, caret: u64, forward: bool) -> u64 {
+    let len = doc.len();
+    let clamped = caret.min(len);
+    if forward {
+        if clamped >= len {
+            return len;
+        }
+        let win_end = (clamped + 512).min(len);
+        let Ok((actual, text)) = doc.read_window(clamped..win_end) else {
+            return doc.next_grapheme(clamped).unwrap_or(clamped);
+        };
+        let rel = (clamped - actual.start) as usize;
+        let slice = &text[rel..];
+        let mut iter = slice.char_indices().peekable();
+        let Some((_, first_ch)) = iter.next() else {
+            return clamped;
+        };
+        if first_ch == '\r' || first_ch == '\n' {
+            return doc.next_grapheme(clamped).unwrap_or(clamped);
+        }
+        let mut cur_class = char_class(first_ch);
+        let mut offset = first_ch.len_utf8();
+        if cur_class == CharClass::Space {
+            while let Some(&(_, ch)) = iter.peek() {
+                if ch == '\r' || ch == '\n' || char_class(ch) != CharClass::Space {
+                    break;
+                }
+                offset += ch.len_utf8();
+                iter.next();
+            }
+            if let Some(&(_, ch)) = iter.peek()
+                && ch != '\r'
+                && ch != '\n'
+            {
+                cur_class = char_class(ch);
+            } else {
+                return clamped + offset as u64;
+            }
+        }
+        while let Some(&(_, ch)) = iter.peek() {
+            if ch == '\r' || ch == '\n' || char_class(ch) != cur_class {
+                break;
+            }
+            offset += ch.len_utf8();
+            iter.next();
+        }
+        (clamped + offset as u64).min(len)
+    } else {
+        if clamped == 0 {
+            return 0;
+        }
+        let win_start = clamped.saturating_sub(512);
+        let Ok((actual, text)) = doc.read_window(win_start..clamped) else {
+            return doc.previous_grapheme(clamped).unwrap_or(clamped);
+        };
+        let rel_end = (clamped - actual.start) as usize;
+        let slice = &text[..rel_end];
+        let mut chars = slice.char_indices().rev().peekable();
+        let Some((pos, first_ch)) = chars.next() else {
+            return clamped;
+        };
+        if first_ch == '\n' || first_ch == '\r' {
+            return doc.previous_grapheme(clamped).unwrap_or(clamped);
+        }
+        let mut target = pos;
+        let mut cur_class = char_class(first_ch);
+        if cur_class == CharClass::Space {
+            while let Some(&(p, ch)) = chars.peek() {
+                if ch == '\n' || ch == '\r' || char_class(ch) != CharClass::Space {
+                    break;
+                }
+                target = p;
+                chars.next();
+            }
+            if let Some(&(_, ch)) = chars.peek()
+                && ch != '\n'
+                && ch != '\r'
+            {
+                cur_class = char_class(ch);
+            } else {
+                return actual.start + target as u64;
+            }
+        }
+        while let Some(&(p, ch)) = chars.peek() {
+            if ch == '\n' || ch == '\r' || char_class(ch) != cur_class {
+                break;
+            }
+            target = p;
+            chars.next();
+        }
+        actual.start + target as u64
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1117,5 +1266,23 @@ mod tests {
         let (_, msel) = mdoc.apply_plan(m1).unwrap();
         assert_eq!(mdoc.read(0..mdoc.len()).unwrap(), "$$\n\n$$");
         assert_eq!(msel.unwrap().1.0, 3);
+    }
+
+    #[test]
+    fn word_selection_and_word_step_handle_cjk_ascii_and_emoji() {
+        let doc = Document::new("hello 中文测试 😀 world_123");
+        let r_hello = word_range_at(&doc, 2).unwrap();
+        assert_eq!(doc.read(r_hello).unwrap(), "hello");
+
+        let zh_pos = "hello ".len() as u64 + 3;
+        let r_zh = word_range_at(&doc, zh_pos).unwrap();
+        assert_eq!(doc.read(r_zh).unwrap(), "中文测试");
+
+        let s1 = word_step(&doc, 0, true);
+        assert_eq!(doc.read(0..s1).unwrap(), "hello");
+        let s2 = word_step(&doc, s1, true);
+        assert_eq!(doc.read(s1..s2).unwrap(), " 中文测试");
+        let back = word_step(&doc, doc.len(), false);
+        assert_eq!(doc.read(back..doc.len()).unwrap(), "world_123");
     }
 }

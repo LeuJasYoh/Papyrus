@@ -512,6 +512,239 @@ impl Table {
         }
         (self.source.clone(), out)
     }
+
+    /// Insert an empty row above or below `at_row` (clamping above header to below header
+    /// so the GFM header + delimiter structure remains valid).
+    pub fn insert_row(&self, text: &str, at_row: usize, below: bool) -> (Range<u64>, String, u64) {
+        let target_row = at_row.min(self.rows.len().saturating_sub(1));
+        if below && target_row + 1 == self.rows.len() {
+            let (pos, ins, caret) = self.append_row();
+            return (pos..pos, ins, caret);
+        }
+        let eol = self.default_eol();
+        let ref_line = &self.lines[*self.row_line.last().expect("table has rows")];
+        let mut new_row = String::new();
+        new_row.push_str(&ref_line.indent_text);
+        new_row.push('|');
+        for _ in 0..self.cols {
+            new_row.push_str("  |");
+        }
+        // Row 0 is the header; inserting "above" row 0 inserts a new first body row right
+        // after the delimiter, or if `target_row > 0` inserts directly before `row_line[target_row]`.
+        let insert_pos = if below {
+            let line_idx = if target_row == 0 {
+                1 // delimiter line
+            } else {
+                self.row_line[target_row]
+            };
+            self.lines[line_idx].eol.end
+        } else if target_row == 0 {
+            self.lines[1].eol.end
+        } else {
+            self.lines[self.row_line[target_row]].raw.start
+        };
+        let _ = text;
+        let insert_text = format!("{new_row}{eol}");
+        let caret = insert_pos + ref_line.indent_text.len() as u64 + 2;
+        (insert_pos..insert_pos, insert_text, caret)
+    }
+
+    /// Insert an empty column before or after `at_col` across header, delimiter, and all body rows.
+    pub fn insert_col(&self, text: &str, at_col: usize, after: bool) -> (Range<u64>, String, u64) {
+        let insert_at = if after {
+            (at_col + 1).min(self.cols)
+        } else {
+            at_col.min(self.cols)
+        };
+        let base = self.source.start;
+        let mut out = String::new();
+        let mut caret = self.source.start;
+        for (li, line) in self.lines.iter().enumerate() {
+            out.push_str(&line.indent_text);
+            out.push('|');
+            for c in 0..=self.cols {
+                if c == insert_at {
+                    if li == 0 {
+                        caret = self.source.start + out.len() as u64 + 1;
+                    }
+                    if line.delimiter {
+                        out.push_str(" --- |");
+                    } else {
+                        out.push_str("  |");
+                    }
+                }
+                if c < self.cols {
+                    let slot = &line.slots[c];
+                    out.push_str(substr(text, base, slot.start, slot.end));
+                    out.push('|');
+                }
+            }
+            out.push_str(&line.eol_text);
+        }
+        (self.source.clone(), out, caret)
+    }
+
+    /// Delete a single row (`at_row`). If only one row exists, deletes the whole table.
+    pub fn delete_single_row(
+        &self,
+        text: &str,
+        at_row: usize,
+    ) -> Option<(Range<u64>, String, u64)> {
+        if at_row >= self.rows.len() {
+            return None;
+        }
+        if self.rows.len() <= 1 {
+            return Some((self.source.clone(), String::new(), self.source.start));
+        }
+        if at_row == 0 {
+            let promoted = &self.lines[self.row_line[1]];
+            let delimiter = &self.lines[1];
+            let base = self.source.start;
+            let mut out = String::new();
+            out.push_str(substr(text, base, promoted.raw.start, promoted.raw.end));
+            out.push_str(&self.lines[0].eol_text);
+            out.push_str(substr(text, base, delimiter.raw.start, delimiter.eol.end));
+            let range = self.lines[0].raw.start..promoted.eol.end;
+            let caret = self.source.start + promoted.indent_text.len() as u64 + 2;
+            return Some((range, out, caret));
+        }
+        let (range, repl) = self.delete_rows(at_row, at_row);
+        let prev_row = at_row.saturating_sub(1);
+        let caret = self.rows[prev_row][0].start;
+        Some((range, repl, caret))
+    }
+
+    /// Delete a single column (`at_col`) when the table has more than 1 column.
+    pub fn delete_single_col(
+        &self,
+        text: &str,
+        at_col: usize,
+    ) -> Option<(Range<u64>, String, u64)> {
+        if at_col >= self.cols || self.cols <= 1 {
+            return None;
+        }
+        let (range, out) = self.delete_cols(text, at_col, at_col);
+        Some((range, out, self.source.start + 2))
+    }
+
+    /// Prettify/align all columns cleanly while preserving alignment markers and line endings.
+    pub fn prettify(&self, text: &str) -> (Range<u64>, String) {
+        let base = self.source.start;
+        let mut widths = vec![3usize; self.cols];
+        for row in &self.rows {
+            for (c, cell) in row.iter().enumerate() {
+                let s = substr(text, base, cell.start, cell.end);
+                let w: usize = s.chars().map(|ch| if ch.is_ascii() { 1 } else { 2 }).sum();
+                widths[c] = widths[c].max(w);
+            }
+        }
+        let mut out = String::new();
+        let mut row_iter = self.rows.iter();
+        for line in &self.lines {
+            out.push_str(&line.indent_text);
+            out.push('|');
+            if line.delimiter {
+                for (c, &w) in widths.iter().enumerate() {
+                    let align = self.alignments.get(c).copied().unwrap_or(ColumnAlign::Left);
+                    let dashes = match align {
+                        ColumnAlign::Center => {
+                            format!(":{}:", "-".repeat(w.saturating_sub(2).max(1)))
+                        }
+                        ColumnAlign::Right => {
+                            format!("{}:", "-".repeat(w.saturating_sub(1).max(2)))
+                        }
+                        ColumnAlign::Left => "-".repeat(w.max(3)),
+                    };
+                    out.push(' ');
+                    out.push_str(&dashes);
+                    out.push_str(" |");
+                }
+            } else if let Some(cells) = row_iter.next() {
+                for (c, cell) in cells.iter().enumerate() {
+                    let s = substr(text, base, cell.start, cell.end);
+                    let w: usize = s.chars().map(|ch| if ch.is_ascii() { 1 } else { 2 }).sum();
+                    let pad = widths[c].saturating_sub(w);
+                    out.push(' ');
+                    out.push_str(s);
+                    for _ in 0..pad {
+                        out.push(' ');
+                    }
+                    out.push_str(" |");
+                }
+            }
+            out.push_str(&line.eol_text);
+        }
+        (self.source.clone(), out)
+    }
+
+    /// Paste a tab/newline-separated TSV grid starting at `(start_row, start_col)`,
+    /// automatically appending rows if needed and escaping literal `|` as `\|`.
+    pub fn paste_tsv(
+        &self,
+        text: &str,
+        start_row: usize,
+        start_col: usize,
+        tsv: &str,
+    ) -> Option<(Range<u64>, String)> {
+        if start_row >= self.rows.len() || start_col >= self.cols {
+            return None;
+        }
+        let tsv_rows: Vec<Vec<String>> = tsv
+            .lines()
+            .map(|line| {
+                line.split('\t')
+                    .map(|cell| cell.trim().replace('|', r"\|"))
+                    .collect()
+            })
+            .collect();
+        if tsv_rows.is_empty() {
+            return None;
+        }
+        let base = self.source.start;
+        let total_rows = self.rows.len().max(start_row + tsv_rows.len());
+        let mut grid: Vec<Vec<String>> = self
+            .rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|c| substr(text, base, c.start, c.end).to_string())
+                    .collect()
+            })
+            .collect();
+        while grid.len() < total_rows {
+            grid.push(vec![String::new(); self.cols]);
+        }
+        for (dr, rvals) in tsv_rows.into_iter().enumerate() {
+            for (dc, val) in rvals.into_iter().enumerate() {
+                let tc = start_col + dc;
+                if tc < self.cols {
+                    grid[start_row + dr][tc] = val;
+                }
+            }
+        }
+        let eol = self.default_eol();
+        let indent = &self.lines[0].indent_text;
+        let delim_raw = substr(text, base, self.lines[1].raw.start, self.lines[1].raw.end);
+        let trailing_eol = !self.lines.last().unwrap().eol_text.is_empty();
+        let mut out = String::new();
+        for (r, cells) in grid.iter().enumerate() {
+            out.push_str(indent);
+            out.push('|');
+            for val in cells {
+                out.push(' ');
+                out.push_str(val);
+                out.push_str(" |");
+            }
+            if r + 1 < grid.len() || trailing_eol {
+                out.push_str(&eol);
+            }
+            if r == 0 {
+                out.push_str(delim_raw);
+                out.push_str(&eol);
+            }
+        }
+        Some((self.source.clone(), out))
+    }
 }
 
 #[cfg(test)]
@@ -965,5 +1198,51 @@ mod tests {
                 ColumnAlign::Left,
             ]
         );
+    }
+
+    #[test]
+    fn structural_table_ops_insert_delete_prettify_and_paste_tsv() {
+        let src = "| A | B |\n| :--- | ---: |\n| 1 | 2 |\n";
+        let t = Table::parse(src, 0).unwrap();
+
+        // Insert row below
+        let (r, repl, _) = t.insert_row(src, 1, true);
+        let s1 = apply(src, 0, &r, &repl);
+        let t1 = Table::parse(&s1, 0).unwrap();
+        assert_eq!(t1.rows.len(), 3);
+
+        // Insert column after col 0
+        let (r, repl, _) = t1.insert_col(&s1, 0, true);
+        let s2 = apply(&s1, 0, &r, &repl);
+        let t2 = Table::parse(&s2, 0).unwrap();
+        assert_eq!(t2.cols(), 3);
+
+        // Paste 2x2 TSV at (1, 0) with a pipe character inside a cell
+        let (r, repl) = t2
+            .paste_tsv(&s2, 1, 0, "中文|管道\t42\n第三行\t99")
+            .unwrap();
+        let s3 = apply(&s2, 0, &r, &repl);
+        let t3 = Table::parse(&s3, 0).unwrap();
+        assert_eq!(cell(&s3, &t3, 1, 0), r"中文\|管道");
+        assert_eq!(cell(&s3, &t3, 1, 1), "42");
+        assert_eq!(cell(&s3, &t3, 2, 0), "第三行");
+
+        // Prettify keeps alignments and valid table structure
+        let (r, repl) = t3.prettify(&s3);
+        let s4 = apply(&s3, 0, &r, &repl);
+        let t4 = Table::parse(&s4, 0).unwrap();
+        assert_eq!(t4.cols(), 3);
+        assert_eq!(t4.rows.len(), 3);
+
+        // Delete row & delete col
+        let (r, repl, _) = t4.delete_single_row(&s4, 2).unwrap();
+        let s5 = apply(&s4, 0, &r, &repl);
+        let t5 = Table::parse(&s5, 0).unwrap();
+        assert_eq!(t5.rows.len(), 2);
+
+        let (r, repl, _) = t5.delete_single_col(&s5, 1).unwrap();
+        let s6 = apply(&s5, 0, &r, &repl);
+        let t6 = Table::parse(&s6, 0).unwrap();
+        assert_eq!(t6.cols(), 2);
     }
 }

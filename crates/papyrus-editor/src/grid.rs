@@ -371,6 +371,130 @@ impl Editor {
         }
         true
     }
+
+    pub fn table_add_row(&mut self, below: bool, w: &Window, cx: &mut Context<Self>) -> bool {
+        let Some((t, r, _)) = self.active_grid() else {
+            return false;
+        };
+        let Some(text) = self.display_read(t.source.clone()) else {
+            return false;
+        };
+        let (range, repl, caret) = t.insert_row(&text, r, below);
+        let plan = papyrus_core::EditPlan {
+            base_version: self.document.version(),
+            edits: vec![papyrus_core::Edit { range, text: repl }],
+            selection_after: Some((papyrus_core::BytePos(caret), papyrus_core::BytePos(caret))),
+        };
+        self.apply_edit_plan(plan, w, cx).is_ok()
+    }
+
+    pub fn table_add_col(&mut self, after: bool, w: &Window, cx: &mut Context<Self>) -> bool {
+        let Some((t, _, c)) = self.active_grid() else {
+            return false;
+        };
+        let Some(text) = self.display_read(t.source.clone()) else {
+            return false;
+        };
+        let (range, repl, caret) = t.insert_col(&text, c, after);
+        let plan = papyrus_core::EditPlan {
+            base_version: self.document.version(),
+            edits: vec![papyrus_core::Edit { range, text: repl }],
+            selection_after: Some((papyrus_core::BytePos(caret), papyrus_core::BytePos(caret))),
+        };
+        self.apply_edit_plan(plan, w, cx).is_ok()
+    }
+
+    pub fn table_delete_row(&mut self, w: &Window, cx: &mut Context<Self>) -> bool {
+        let Some((t, r, _)) = self.active_grid() else {
+            return false;
+        };
+        let Some(text) = self.display_read(t.source.clone()) else {
+            return false;
+        };
+        let Some((range, repl, caret)) = t.delete_single_row(&text, r) else {
+            return false;
+        };
+        let plan = papyrus_core::EditPlan {
+            base_version: self.document.version(),
+            edits: vec![papyrus_core::Edit { range, text: repl }],
+            selection_after: Some((papyrus_core::BytePos(caret), papyrus_core::BytePos(caret))),
+        };
+        self.apply_edit_plan(plan, w, cx).is_ok()
+    }
+
+    pub fn table_delete_col(&mut self, w: &Window, cx: &mut Context<Self>) -> bool {
+        let Some((t, _, c)) = self.active_grid() else {
+            return false;
+        };
+        let Some(text) = self.display_read(t.source.clone()) else {
+            return false;
+        };
+        let Some((range, repl, caret)) = t.delete_single_col(&text, c) else {
+            return false;
+        };
+        let plan = papyrus_core::EditPlan {
+            base_version: self.document.version(),
+            edits: vec![papyrus_core::Edit { range, text: repl }],
+            selection_after: Some((papyrus_core::BytePos(caret), papyrus_core::BytePos(caret))),
+        };
+        self.apply_edit_plan(plan, w, cx).is_ok()
+    }
+
+    pub fn table_prettify(&mut self, w: &Window, cx: &mut Context<Self>) -> bool {
+        let Some((t, _, _)) = self.active_grid() else {
+            return false;
+        };
+        let Some(text) = self.display_read(t.source.clone()) else {
+            return false;
+        };
+        let (range, repl) = t.prettify(&text);
+        let caret = range.start + 2;
+        let plan = papyrus_core::EditPlan {
+            base_version: self.document.version(),
+            edits: vec![papyrus_core::Edit { range, text: repl }],
+            selection_after: Some((papyrus_core::BytePos(caret), papyrus_core::BytePos(caret))),
+        };
+        self.apply_edit_plan(plan, w, cx).is_ok()
+    }
+
+    pub fn table_delete(&mut self, w: &Window, cx: &mut Context<Self>) -> bool {
+        let Some((t, _, _)) = self.active_grid() else {
+            return false;
+        };
+        let range = t.source.clone();
+        let caret = range.start;
+        let plan = papyrus_core::EditPlan {
+            base_version: self.document.version(),
+            edits: vec![papyrus_core::Edit {
+                range,
+                text: String::new(),
+            }],
+            selection_after: Some((papyrus_core::BytePos(caret), papyrus_core::BytePos(caret))),
+        };
+        self.apply_edit_plan(plan, w, cx).is_ok()
+    }
+
+    pub(super) fn grid_paste_tsv(&mut self, tsv: &str, w: &Window, cx: &mut Context<Self>) -> bool {
+        if !tsv.contains('\t') && !tsv.contains('\n') {
+            return false;
+        }
+        let Some((t, r, c)) = self.active_grid() else {
+            return false;
+        };
+        let Some(text) = self.display_read(t.source.clone()) else {
+            return false;
+        };
+        let Some((range, repl)) = t.paste_tsv(&text, r, c, tsv) else {
+            return false;
+        };
+        let caret = range.start + 2;
+        let plan = papyrus_core::EditPlan {
+            base_version: self.document.version(),
+            edits: vec![papyrus_core::Edit { range, text: repl }],
+            selection_after: Some((papyrus_core::BytePos(caret), papyrus_core::BytePos(caret))),
+        };
+        self.apply_edit_plan(plan, w, cx).is_ok()
+    }
 }
 
 #[cfg(test)]
