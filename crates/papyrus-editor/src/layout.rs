@@ -770,8 +770,10 @@ impl Editor {
         let next = at + (after - display);
         let end = at + text.len() as u64;
 
-        let is_editing_line =
-            !self.single_line && self.editing_line == Some(at) && at <= caret && caret <= end;
+        let is_editing_line = !self.single_line
+            && at <= caret
+            && caret <= end
+            && (self.editing_line == Some(at) || self.auto_expand_simple_blocks);
         let projection = self
             .parsed
             .as_ref()
@@ -1097,6 +1099,27 @@ impl Editor {
                 for diag in &row_diags {
                     let lo = diag.source.start.max(row.start);
                     let hi = diag.source.end.min(row.end);
+                    if lo < hi {
+                        let rect = row.rect(lo, hi);
+                        if rect.size.width > px(0.) {
+                            state
+                                .decorations
+                                .push(Decoration::DiagnosticUnderline { bounds: rect });
+                        }
+                    }
+                }
+            }
+        }
+        if self.spelling_version == Some((self.document.version(), self.document.content_id()))
+            && !self.spelling_issues.is_empty()
+        {
+            for row in &state.rows[row_start_idx..] {
+                for issue in &self.spelling_issues {
+                    if issue.range.end <= row.start || issue.range.start >= row.end {
+                        continue;
+                    }
+                    let lo = issue.range.start.max(row.start);
+                    let hi = issue.range.end.min(row.end);
                     if lo < hi {
                         let rect = row.rect(lo, hi);
                         if rect.size.width > px(0.) {

@@ -1,8 +1,8 @@
 use crate::{
-    ActualSize, ClearFormat, CloseFile, ExportDocx, ExportHtml, ExportHtmlPlain, ExportPdf,
-    ExportWithPrevious, Find, NewFile, NewWindow, NextTab, OpenFile, OpenFolder, OpenPreferences,
-    OpenQuickly, Papyrus, ReopenClosed, Replace, SaveAs, SaveAsUtf8, SaveFile, SaveMode,
-    SidebarTab, SourceMode, ToggleSidebar, ToggleStatusBar, ZoomIn, ZoomOut,
+    ActualSize, CloseFile, ExportDocx, ExportHtml, ExportHtmlPlain, ExportPdf, ExportWithPrevious,
+    Find, NewFile, NewWindow, NextTab, OpenFile, OpenFolder, OpenPreferences, OpenQuickly, Papyrus,
+    ReopenClosed, Replace, SaveAs, SaveAsUtf8, SaveFile, SaveMode, SidebarTab, SourceMode,
+    ToggleSidebar, ToggleStatusBar, ZoomIn, ZoomOut,
 };
 use gpui::{
     AnyElement, App, Context, InteractiveElement, ParentElement, SharedString, Styled, Window, div,
@@ -63,6 +63,11 @@ fn menu_items(group: MenuGroup) -> &'static [MenuRow] {
                 implemented: true,
             },
             MenuRow::Item {
+                id: CommandId::FileOpenRecent,
+                label: "最近打开的文件 ▸",
+                implemented: true,
+            },
+            MenuRow::Item {
                 id: CommandId::FileReopenClosed,
                 label: "重新打开关闭的文件",
                 implemented: true,
@@ -71,6 +76,11 @@ fn menu_items(group: MenuGroup) -> &'static [MenuRow] {
             MenuRow::Item {
                 id: CommandId::FileSave,
                 label: "保存",
+                implemented: true,
+            },
+            MenuRow::Item {
+                id: CommandId::FileSaveAll,
+                label: "保存全部打开的文件",
                 implemented: true,
             },
             MenuRow::Item {
@@ -205,6 +215,12 @@ fn menu_items(group: MenuGroup) -> &'static [MenuRow] {
             MenuRow::Item {
                 id: CommandId::EditMoveRowDown,
                 label: "下移该行",
+                implemented: true,
+            },
+            MenuRow::Separator,
+            MenuRow::Item {
+                id: CommandId::EditSpellCheck,
+                label: "拼写检查",
                 implemented: true,
             },
             MenuRow::Separator,
@@ -546,9 +562,137 @@ fn format_shortcut_display(raw: &str) -> String {
         .join("+")
 }
 
+fn menu_group_label(group: MenuGroup, lang: papyrus_commands::ResolvedLang) -> &'static str {
+    use papyrus_commands::{Catalog, MsgKey};
+    let key = match group {
+        MenuGroup::File => MsgKey::MenuFile,
+        MenuGroup::Edit => MsgKey::MenuEdit,
+        MenuGroup::Paragraph => MsgKey::MenuParagraph,
+        MenuGroup::Format => MsgKey::MenuFormat,
+        MenuGroup::View => MsgKey::MenuView,
+        MenuGroup::Themes => MsgKey::MenuThemes,
+        MenuGroup::Help => MsgKey::MenuHelp,
+    };
+    Catalog::raw(lang, key)
+}
+
+fn menu_item_label(
+    id: CommandId,
+    zh_label: &'static str,
+    lang: papyrus_commands::ResolvedLang,
+) -> &'static str {
+    if lang == papyrus_commands::ResolvedLang::ZhHans {
+        return zh_label;
+    }
+    match id {
+        CommandId::FileNew => "New",
+        CommandId::FileNewWindow => "New Window",
+        CommandId::FileOpen => "Open…",
+        CommandId::FileOpenFolder => "Open Folder…",
+        CommandId::FileOpenQuickly => "Open Quickly…",
+        CommandId::FileOpenRecent => "Open Recent ▸",
+        CommandId::FileReopenClosed => "Reopen Closed File",
+        CommandId::FileSave => "Save",
+        CommandId::FileSaveAll => "Save All",
+        CommandId::FileSaveAs => "Save As…",
+        CommandId::FileSaveAsUtf8 => "Save As UTF-8…",
+        CommandId::FileMoveTo => "Rename / Move…",
+        CommandId::FileOpenLocation => "Open File Location…",
+        CommandId::FileDelete => "Move to Recycle Bin…",
+        CommandId::FileExportHtml => "Export HTML…",
+        CommandId::FileExportHtmlPlain => "Export HTML (No Styles)…",
+        CommandId::FileExportPdf => "Export PDF…",
+        CommandId::FileExport => "Export DOCX (Pandoc)…",
+        CommandId::FileExportWithPrevious => "Export With Previous",
+        CommandId::FilePreferences => "Preferences…",
+        CommandId::FileClose => "Close",
+        CommandId::EditUndo => "Undo",
+        CommandId::EditRedo => "Redo",
+        CommandId::EditCut => "Cut",
+        CommandId::EditCopy => "Copy",
+        CommandId::EditPaste => "Paste",
+        CommandId::EditCopyAsPlainText => "Copy as Plain Text",
+        CommandId::EditCopyAsMarkdown => "Copy as Markdown",
+        CommandId::EditCopyAsHtml => "Copy as HTML",
+        CommandId::EditPasteAsPlain => "Paste as Plain Text",
+        CommandId::EditSelectAll => "Select All",
+        CommandId::EditSelectLine => "Select Line",
+        CommandId::EditMoveRowUp => "Move Line Up",
+        CommandId::EditMoveRowDown => "Move Line Down",
+        CommandId::EditSpellCheck => "Spell Check",
+        CommandId::EditFind => "Find…",
+        CommandId::EditReplace => "Find and Replace…",
+        CommandId::ParagraphH1 => "Heading 1",
+        CommandId::ParagraphH2 => "Heading 2",
+        CommandId::ParagraphH3 => "Heading 3",
+        CommandId::ParagraphH4 => "Heading 4",
+        CommandId::ParagraphH5 => "Heading 5",
+        CommandId::ParagraphH6 => "Heading 6",
+        CommandId::ParagraphBody => "Paragraph",
+        CommandId::ParagraphHeadingUp => "Increase Heading Level",
+        CommandId::ParagraphHeadingDown => "Decrease Heading Level",
+        CommandId::ParagraphTableInsert => "Table",
+        CommandId::ParagraphOrderedList => "Ordered List",
+        CommandId::ParagraphUnorderedList => "Unordered List",
+        CommandId::ParagraphTaskList => "Task List",
+        CommandId::ParagraphTaskToggle => "Toggle Task Status",
+        CommandId::ParagraphListIndent => "Indent",
+        CommandId::ParagraphListOutdent => "Outdent",
+        CommandId::ParagraphQuote => "Quote",
+        CommandId::ParagraphCodeFences => "Code Fences",
+        CommandId::ParagraphMathBlock => "Math Block",
+        CommandId::ParagraphHr => "Horizontal Rule",
+        CommandId::ParagraphAlert => "Alert Block",
+        CommandId::FormatStrong => "Bold",
+        CommandId::FormatEmphasis => "Italic",
+        CommandId::FormatUnderline => "Underline",
+        CommandId::FormatCode => "Inline Code",
+        CommandId::FormatInlineMath => "Inline Math",
+        CommandId::FormatStrike => "Strikethrough",
+        CommandId::FormatHighlight => "Highlight",
+        CommandId::FormatSuperscript => "Superscript",
+        CommandId::FormatSubscript => "Subscript",
+        CommandId::FormatComment => "Comment",
+        CommandId::FormatHyperlink => "Hyperlink",
+        CommandId::FormatImageInsert => "Image",
+        CommandId::FormatClear => "Clear Format",
+        CommandId::ViewToggleSidebar => "Toggle Sidebar",
+        CommandId::ViewOutline => "Outline",
+        CommandId::ViewArticles => "Articles",
+        CommandId::ViewFileTree => "File Tree",
+        CommandId::ViewSearch => "Search",
+        CommandId::ViewSourceMode => "Source Code Mode",
+        CommandId::ViewStatusBar => "Status Bar",
+        CommandId::ViewActualSize => "Actual Size",
+        CommandId::ViewZoomIn => "Zoom In",
+        CommandId::ViewZoomOut => "Zoom Out",
+        CommandId::ViewSwitchDocuments => "Switch Documents",
+        CommandId::HelpShortcuts => "Keyboard Shortcuts",
+        CommandId::HelpOpenLogs => "Open Logs Folder",
+        CommandId::HelpCopyDiagnostics => "Copy Diagnostics",
+        CommandId::HelpAbout => "About Papyrus",
+        _ => zh_label,
+    }
+}
+
 impl Papyrus {
+    pub(super) fn active_shortcut_display(&self, id: CommandId) -> String {
+        let Some(spec) = CommandCatalog::spec(id) else {
+            return String::new();
+        };
+        if let Some(custom) = self.settings.custom_keybindings.get(spec.canonical_id)
+            && !custom.trim().is_empty()
+        {
+            return format_shortcut_display(custom.trim());
+        }
+        spec.default_shortcut
+            .map(format_shortcut_display)
+            .unwrap_or_default()
+    }
+
     pub(super) fn command_context(&self, cx: &App) -> CommandContext {
         let editor = self.editor.read(cx);
+        let session = self.session_state.borrow();
         CommandContext {
             has_active_doc: true,
             has_disk_path: self.file.path().is_some(),
@@ -556,14 +700,19 @@ impl Papyrus {
             is_dirty: editor.document.is_dirty(),
             any_dirty: self.any_dirty(cx),
             source_mode: !editor.is_preview(),
-            ime_composing: false,
-            in_list: true,
-            in_task_list: true,
+            ime_composing: editor.is_composing(),
+            in_table: editor.is_in_table(),
+            in_code_block: editor.is_in_code_block(),
+            in_list: editor.is_in_list(),
+            in_task_list: editor.is_in_task_list(),
+            on_link: editor.is_on_link(),
+            on_image: editor.is_on_image(),
             has_selection: editor.has_selection(),
             has_last_export: self.last_export.is_some(),
-            has_recent_files: !self.session_state.borrow().recent_files.is_empty(),
-            can_undo: true,
-            can_redo: true,
+            has_recent_files: !session.recent_files.is_empty(),
+            has_closed_files: !session.closed_files.is_empty(),
+            can_undo: editor.document.can_undo(),
+            can_redo: editor.document.can_redo(),
             show_status_bar: self.settings.show_status_bar,
             show_toolbar: self.settings.show_editor_toolbar,
             active_theme_id: self.active_theme.id().to_string(),
@@ -608,6 +757,7 @@ impl Papyrus {
 
     pub(super) fn close_menus(&mut self, cx: &mut Context<Self>) {
         self.open_menu = None;
+        self.recent_submenu_open = false;
         self.context_menu_pos = None;
         self.overlays.close(OverlayId::TopMenu);
         self.overlays.close(OverlayId::ContextMenu);
@@ -624,6 +774,11 @@ impl Papyrus {
         if !state.visible || !state.enabled {
             return;
         }
+        if id == CommandId::FileOpenRecent {
+            self.recent_submenu_open = !self.recent_submenu_open;
+            cx.notify();
+            return;
+        }
         self.close_menus(cx);
         match id {
             CommandId::FileNew => window.dispatch_action(Box::new(NewFile), cx),
@@ -633,6 +788,7 @@ impl Papyrus {
             CommandId::FileOpenQuickly => window.dispatch_action(Box::new(OpenQuickly), cx),
             CommandId::FileReopenClosed => window.dispatch_action(Box::new(ReopenClosed), cx),
             CommandId::FileSave => window.dispatch_action(Box::new(SaveFile), cx),
+            CommandId::FileSaveAll => self.save_all_dirty_tabs(window, cx),
             CommandId::FileSaveAs => window.dispatch_action(Box::new(SaveAs), cx),
             CommandId::FileSaveAsUtf8 => window.dispatch_action(Box::new(SaveAsUtf8), cx),
             CommandId::FileMoveTo => self.open_rename_modal_for_active(window, cx),
@@ -676,7 +832,7 @@ impl Papyrus {
                     .update(cx, |e, c| e.paste_as_plain_text(window, c));
             }
             CommandId::EditSelectAll => {
-                window.dispatch_action(Box::new(papyrus_editor::SelectAll), cx);
+                self.editor.update(cx, |e, c| e.select_all(window, c));
             }
             CommandId::EditSelectLine => {
                 self.editor
@@ -690,6 +846,7 @@ impl Papyrus {
                 self.editor
                     .update(cx, |e, c| e.move_current_line(false, window, c));
             }
+            CommandId::EditSpellCheck => self.run_spell_check(window, cx),
             CommandId::EditFind => window.dispatch_action(Box::new(Find), cx),
             CommandId::EditReplace => window.dispatch_action(Box::new(Replace), cx),
             CommandId::ParagraphH1 => self.editor.update(cx, |e, c| e.set_heading(1, window, c)),
@@ -804,7 +961,9 @@ impl Papyrus {
                 self.editor
                     .update(cx, |e, c| e.insert_link(true, window, c));
             }
-            CommandId::FormatClear => window.dispatch_action(Box::new(ClearFormat), cx),
+            CommandId::FormatClear => {
+                self.editor.update(cx, |e, c| e.clear_format(window, c));
+            }
             CommandId::ViewToggleSidebar => window.dispatch_action(Box::new(ToggleSidebar), cx),
             CommandId::ViewOutline => {
                 self.show_sidebar_mode(SidebarTab::Outline, false, window, cx)
@@ -818,13 +977,13 @@ impl Papyrus {
             CommandId::ViewZoomIn => window.dispatch_action(Box::new(ZoomIn), cx),
             CommandId::ViewZoomOut => window.dispatch_action(Box::new(ZoomOut), cx),
             CommandId::ViewSwitchDocuments => window.dispatch_action(Box::new(NextTab), cx),
-            CommandId::ThemeSelectGithub => self.select_theme(ThemeId::Github, cx),
-            CommandId::ThemeSelectFl => self.select_theme(ThemeId::PapyrusTexFl, cx),
-            CommandId::ThemeSelectNl => self.select_theme(ThemeId::PapyrusTexNl, cx),
-            CommandId::ThemeSelectFd => self.select_theme(ThemeId::PapyrusTexFd, cx),
-            CommandId::ThemeSelectNd => self.select_theme(ThemeId::PapyrusTexNd, cx),
+            CommandId::ThemeSelectGithub => self.select_theme(ThemeId::Github, window, cx),
+            CommandId::ThemeSelectFl => self.select_theme(ThemeId::PapyrusTexFl, window, cx),
+            CommandId::ThemeSelectNl => self.select_theme(ThemeId::PapyrusTexNl, window, cx),
+            CommandId::ThemeSelectFd => self.select_theme(ThemeId::PapyrusTexFd, window, cx),
+            CommandId::ThemeSelectNd => self.select_theme(ThemeId::PapyrusTexNd, window, cx),
             CommandId::HelpShortcuts => {
-                self.status = "快捷键：Ctrl+N 新建 · Ctrl+O 打开 · Ctrl+S 保存 · Ctrl+/ 源码 · Ctrl+\\ 清除样式 · Ctrl+Shift+L 侧栏".into();
+                self.shortcuts_open = true;
                 cx.notify();
             }
             CommandId::HelpOpenLogs => self.open_logs_directory(cx),
@@ -847,6 +1006,7 @@ impl Papyrus {
         let hover_bg = rgb(theme.active_item_bg.to_u32_rgb());
         let hover_fg = rgb(theme.active_item_fg.to_u32_rgb());
         let open_group = self.open_menu;
+        let lang = self.lang();
 
         div()
             .h(px(30.))
@@ -859,37 +1019,34 @@ impl Papyrus {
             .text_color(fg)
             .border_b_1()
             .border_color(border)
-            .children(
-                TOP_MENUS
-                    .into_iter()
-                    .enumerate()
-                    .map(|(idx, (group, label))| {
-                        let is_open = open_group == Some(group);
-                        div()
-                            .id(("top-menu", idx))
-                            .px_2()
-                            .py(px(3.))
-                            .rounded_sm()
-                            .text_sm()
-                            .cursor_pointer()
-                            .when(is_open, |d| d.bg(hover_bg).text_color(hover_fg))
-                            .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.toggle_menu(group, cx);
-                                }),
-                            )
-                            .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                                if this.open_menu.is_some() && this.open_menu != Some(group) {
-                                    this.open_menu = Some(group);
-                                    cx.notify();
-                                }
-                            }))
-                            .child(SharedString::from(label))
-                    }),
-            )
+            .children(TOP_MENUS.into_iter().enumerate().map(|(idx, (group, _))| {
+                let label = menu_group_label(group, lang);
+                let is_open = open_group == Some(group);
+                div()
+                    .id(("top-menu", idx))
+                    .px_2()
+                    .py(px(3.))
+                    .rounded_sm()
+                    .text_sm()
+                    .cursor_pointer()
+                    .when(is_open, |d| d.bg(hover_bg).text_color(hover_fg))
+                    .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_menu(group, cx);
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                        if this.open_menu.is_some() && this.open_menu != Some(group) {
+                            this.open_menu = Some(group);
+                            this.recent_submenu_open = false;
+                            cx.notify();
+                        }
+                    }))
+                    .child(SharedString::from(label))
+            }))
             .into_any_element()
     }
 
@@ -925,12 +1082,25 @@ impl Papyrus {
             rows.pop();
         }
 
+        let lang = self.lang();
         let left_offset = px(8. + group_idx as f32 * 48.);
+        let recent_files: Vec<std::path::PathBuf> =
+            if group == MenuGroup::File && self.recent_submenu_open {
+                self.session_state
+                    .borrow()
+                    .recent_files
+                    .iter()
+                    .take(8)
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
         let dropdown = div()
             .absolute()
             .top(px(30.))
             .left(left_offset)
-            .w(px(260.))
+            .w(px(268.))
             .py_1()
             .rounded_md()
             .bg(panel_bg)
@@ -949,10 +1119,8 @@ impl Papyrus {
                 } => {
                     let state = evaluate_command(id, &ctx);
                     let active = implemented && state.enabled;
-                    let shortcut = CommandCatalog::spec(id)
-                        .and_then(|s| s.default_shortcut)
-                        .map(format_shortcut_display)
-                        .unwrap_or_default();
+                    let shortcut = self.active_shortcut_display(id);
+                    let display_label = menu_item_label(id, label, lang);
                     let is_radio = CommandCatalog::spec(id)
                         .and_then(|s| s.radio_group)
                         .is_some();
@@ -987,7 +1155,7 @@ impl Papyrus {
                                 .items_center()
                                 .gap_2()
                                 .child(div().w(px(12.)).text_xs().child(mark))
-                                .child(SharedString::from(label)),
+                                .child(SharedString::from(display_label)),
                         )
                         .child(
                             div()
@@ -998,6 +1166,72 @@ impl Papyrus {
                         .into_any_element()
                 }
             }));
+        let recent_panel = (!recent_files.is_empty()).then(|| {
+            div()
+                .id("recent-files-submenu")
+                .absolute()
+                .top(px(140.))
+                .left(left_offset + px(266.))
+                .w(px(280.))
+                .py_1()
+                .rounded_md()
+                .bg(panel_bg)
+                .border_1()
+                .border_color(border)
+                .shadow_md()
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .children(recent_files.into_iter().enumerate().map(|(idx, p)| {
+                    let display = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| p.display().to_string());
+                    div()
+                        .id(("recent-item", idx))
+                        .px_3()
+                        .py(px(5.))
+                        .text_xs()
+                        .text_color(fg)
+                        .truncate()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                        .child(display)
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |this, _, w, cx| {
+                                cx.stop_propagation();
+                                this.close_menus(cx);
+                                this.open_path(p.clone(), w, cx);
+                            }),
+                        )
+                }))
+                .child(div().h(px(1.)).my_1().mx_2().bg(border))
+                .child(
+                    div()
+                        .id("recent-clear-all")
+                        .px_3()
+                        .py(px(5.))
+                        .text_xs()
+                        .text_color(muted)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                        .child(if lang == papyrus_commands::ResolvedLang::En {
+                            "Clear Recent Files"
+                        } else {
+                            "清除最近打开记录"
+                        })
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.close_menus(cx);
+                                this.clear_history();
+                                cx.notify();
+                            }),
+                        ),
+                )
+        });
 
         Some(
             div()
@@ -1012,6 +1246,7 @@ impl Papyrus {
                     }),
                 )
                 .child(dropdown)
+                .when_some(recent_panel, |d, p| d.child(p))
                 .into_any_element(),
         )
     }
@@ -1108,16 +1343,56 @@ impl Papyrus {
 
         let sep = || div().h(px(1.)).my_1().mx_2().bg(border).into_any_element();
 
-        let children: Vec<AnyElement> = if ctx.source_mode {
-            vec![
+        let spell_issue = self.editor.read(cx).spelling_issue_at_caret().cloned();
+        let mut children: Vec<AnyElement> = Vec::new();
+        if let Some(issue) = spell_issue
+            && !issue.suggestions.is_empty()
+        {
+            for (si, sug) in issue.suggestions.iter().take(4).enumerate() {
+                let rep = sug.clone();
+                let range = issue.range.clone();
+                children.push(
+                    div()
+                        .id(("ctx-spell", si))
+                        .px_3()
+                        .py(px(5.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(fg)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                        .child(rep.clone())
+                        .child(div().text_xs().text_color(muted).child("拼写建议"))
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.close_menus(cx);
+                                let _ = this.editor.update(cx, |e, c| {
+                                    e.replace_spelling_issue(range.clone(), &rep, window, c)
+                                });
+                                this.run_spell_check(window, cx);
+                            }),
+                        )
+                        .into_any_element(),
+                );
+            }
+            children.push(sep());
+        }
+
+        if ctx.source_mode {
+            children.extend([
                 render_row(0, CommandId::EditCut, "剪切"),
                 render_row(1, CommandId::EditCopy, "复制"),
                 render_row(2, CommandId::EditPaste, "粘贴"),
                 sep(),
                 render_row(3, CommandId::EditSelectAll, "全选"),
-            ]
+            ]);
         } else {
-            vec![
+            children.extend([
                 render_strip(
                     "ctx-clip",
                     &[
@@ -1155,8 +1430,8 @@ impl Papyrus {
                 render_row(21, CommandId::ParagraphCodeFences, "代码块"),
                 render_row(22, CommandId::ParagraphMathBlock, "公式块"),
                 render_row(23, CommandId::FormatClear, "清除样式"),
-            ]
-        };
+            ]);
+        }
 
         let est_height = if ctx.source_mode { 160. } else { 340. };
         let vp = window.viewport_size();

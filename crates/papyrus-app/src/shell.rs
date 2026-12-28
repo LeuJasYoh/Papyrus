@@ -98,6 +98,10 @@ impl Render for Papyrus {
                     cx.notify();
                 } else if this.knowledge.completion.open {
                     this.dismiss_wikilink_completion(cx);
+                } else if this.shortcuts_open {
+                    this.shortcuts_open = false;
+                    this.editor.read(cx).focus_handle(cx).focus(w, cx);
+                    cx.notify();
                 } else if this.about_open {
                     this.about_open = false;
                     this.editor.read(cx).focus_handle(cx).focus(w, cx);
@@ -311,6 +315,7 @@ impl Render for Papyrus {
             .when(!self.tabs.is_empty(), |d| d.child(self.tab_bar(cx)))
             .child(self.workspace_body(window, cx))
             .when(self.settings.show_status_bar, |d| {
+                let is_en = self.lang() == papyrus_commands::ResolvedLang::En;
                 d.child(
                     div()
                         .h(px(30.))
@@ -322,15 +327,26 @@ impl Render for Papyrus {
                         .bg(if footer_transparent { page_bg } else { bar_bg })
                         .when(!footer_transparent, |d| d.border_t_1().border_color(border))
                         .child(
-                            themed_button("status-sidebar", "侧栏", hover_bg, hover_fg)
-                                .on_click(cx.listener(|this, _, w, c| this.toggle_sidebar(w, c))),
+                            themed_button(
+                                "status-sidebar",
+                                if is_en { "Sidebar" } else { "侧栏" },
+                                hover_bg,
+                                hover_fg,
+                            )
+                            .on_click(cx.listener(|this, _, w, c| this.toggle_sidebar(w, c))),
                         )
                         .when(preview_available, |d| {
                             d.child(
                                 themed_button(
                                     "status-source-mode",
                                     if is_source_mode {
-                                        "退出源代码模式"
+                                        if is_en {
+                                            "Exit Source Mode"
+                                        } else {
+                                            "退出源代码模式"
+                                        }
+                                    } else if is_en {
+                                        "Source"
                                     } else {
                                         "源代码"
                                     },
@@ -455,6 +471,7 @@ impl Render for Papyrus {
             })
             .when_some(self.quick_open_overlay(cx), |d, overlay| d.child(overlay))
             .when_some(self.preferences_overlay(cx), |d, overlay| d.child(overlay))
+            .when_some(self.shortcuts_overlay(cx), |d, overlay| d.child(overlay))
             .when_some(self.about_overlay(cx), |d, overlay| d.child(overlay))
             .when_some(self.menu_dropdown_overlay(cx), |d, overlay| {
                 d.child(overlay)

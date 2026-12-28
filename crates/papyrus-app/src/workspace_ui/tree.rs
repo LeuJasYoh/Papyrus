@@ -45,17 +45,29 @@ fn scan(
     depth: usize,
     expanded: &HashSet<PathBuf>,
     show_hidden: bool,
+    include_all: bool,
+    custom_patterns: &[String],
     out: &mut Vec<(usize, Entry)>,
 ) {
     if depth > 8 || out.len() >= 1500 {
         return;
     }
-    if let Ok(entries) = papyrus_workspace::directory_with_options(path, show_hidden) {
+    if let Ok(entries) =
+        papyrus_workspace::directory_with_filter(path, show_hidden, include_all, custom_patterns)
+    {
         for e in entries {
             let child = (e.directory && expanded.contains(&e.path)).then(|| e.path.clone());
             out.push((depth, e));
             if let Some(child) = child {
-                scan(&child, depth + 1, expanded, show_hidden, out)
+                scan(
+                    &child,
+                    depth + 1,
+                    expanded,
+                    show_hidden,
+                    include_all,
+                    custom_patterns,
+                    out,
+                )
             }
             if out.len() >= 1500 {
                 break;
@@ -85,12 +97,28 @@ impl Papyrus {
         tree.running = true;
         let expanded = tree.expanded.clone();
         let show_hidden = self.settings.show_hidden_files;
+        let include_all =
+            self.settings.tree_file_filter_mode == papyrus_config::FileFilterMode::All;
+        let custom_patterns =
+            if self.settings.tree_file_filter_mode == papyrus_config::FileFilterMode::Custom {
+                self.settings.tree_file_filter_patterns.clone()
+            } else {
+                Vec::new()
+            };
         let worker = cx.background_executor().spawn(async move {
             // Establish the next watch before taking the snapshot. A failed
             // registration falls back to the regular workspace heartbeat.
             let watch = DirectoryWatch::open(&folder).ok();
             let mut entries = Vec::new();
-            scan(&folder, 0, &expanded, show_hidden, &mut entries);
+            scan(
+                &folder,
+                0,
+                &expanded,
+                show_hidden,
+                include_all,
+                &custom_patterns,
+                &mut entries,
+            );
             (folder, entries, watch)
         });
         cx.spawn(async move |view, cx| {

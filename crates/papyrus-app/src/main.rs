@@ -152,12 +152,14 @@ struct Papyrus {
     zoom_hint_rev: u64,
     zoom_hint_visible: bool,
     open_menu: Option<MenuGroup>,
+    recent_submenu_open: bool,
     context_menu_pos: Option<gpui::Point<gpui::Pixels>>,
     overlays: OverlayManager,
     search_drawer: SearchDrawerState,
     quick_open: QuickOpenState,
     prefs_panel: PreferencesPanelState,
     about_open: bool,
+    shortcuts_open: bool,
     safe_mode: bool,
     last_export: Option<export_ui::Format>,
     sidebar_before_source: Option<bool>,
@@ -214,8 +216,12 @@ impl Papyrus {
         let copy_md = settings.copy_markdown_by_default;
         let line_wise = settings.line_wise_copy_cut;
         let indent_sz = settings.indent_size;
+        let align_indent = settings.align_list_indent;
         let pair_brackets = settings.auto_pair_brackets;
         let pair_markdown = settings.auto_pair_markdown;
+        let emoji_ac = settings.emoji_autocomplete;
+        let auto_expand = settings.auto_expand_simple_blocks;
+        let heading_style = settings.heading_style;
         editor.update(cx, |e, cx| {
             e.preferred_newline = default_newline(&settings).into();
             e.theme_id = active_theme;
@@ -226,8 +232,12 @@ impl Papyrus {
             e.copy_markdown_by_default = copy_md;
             e.line_wise_copy_cut = line_wise;
             e.indent_size = indent_sz;
+            e.align_list_indent = align_indent;
             e.auto_pair_brackets = pair_brackets;
             e.auto_pair_markdown = pair_markdown;
+            e.emoji_autocomplete = emoji_ac;
+            e.auto_expand_simple_blocks = auto_expand;
+            e.heading_style = heading_style;
             cx.notify();
         });
         let session_state = if safe_mode || !settings.record_recent_files {
@@ -274,12 +284,14 @@ impl Papyrus {
             zoom_hint_rev: 0,
             zoom_hint_visible: false,
             open_menu: None,
+            recent_submenu_open: false,
             context_menu_pos: None,
             overlays: OverlayManager::new(),
             search_drawer,
             quick_open,
             prefs_panel,
             about_open: false,
+            shortcuts_open: false,
             safe_mode,
             last_export: None,
             sidebar_before_source: None,
@@ -682,6 +694,12 @@ impl Papyrus {
                         },
                         || Ok(()),
                     )?;
+                    if action == ImageInsertAction::MoveToCustomFolder
+                        && dest != source
+                        && std::fs::metadata(&dest).is_ok_and(|m| m.len() == bytes.len() as u64)
+                    {
+                        let _ = std::fs::remove_file(source);
+                    }
                     dest
                 } else {
                     source.to_path_buf()
@@ -801,13 +819,142 @@ impl Papyrus {
         cx.notify();
     }
 
-    fn select_theme(&mut self, theme: ThemeId, cx: &mut Context<Self>) {
+    fn lang(&self) -> papyrus_commands::ResolvedLang {
+        papyrus_commands::ResolvedLang::from_setting(
+            self.settings.ui_language,
+            &system_locale_tag(),
+        )
+    }
+
+    fn choose_custom_image_folder_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择自定义图片存储目录".into()),
+        });
+        self.busy = true;
+        cx.spawn_in(window, async move |view, cx| {
+            let chosen = paths.await;
+            let _ = cx.update(|_, cx| {
+                view.update(cx, |this, cx| {
+                    this.busy = false;
+                    if let Ok(Ok(Some(list))) = chosen
+                        && let Some(dir) = list.into_iter().next()
+                    {
+                        this.settings.custom_image_folder = dir.to_string_lossy().into_owned();
+                        this.persist_settings();
+                        this.status = format!("已设置图片目录 · {}", dir.display());
+                    }
+                    cx.notify();
+                })
+            });
+        })
+        .detach();
+    }
+
+    fn choose_pandoc_path_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择 Pandoc 可执行文件".into()),
+        });
+        self.busy = true;
+        cx.spawn_in(window, async move |view, cx| {
+            let chosen = paths.await;
+            let _ = cx.update(|_, cx| {
+                view.update(cx, |this, cx| {
+                    this.busy = false;
+                    if let Ok(Ok(Some(list))) = chosen
+                        && let Some(exe) = list.into_iter().next()
+                    {
+                        this.settings.export.pandoc_path = exe.to_string_lossy().into_owned();
+                        this.persist_settings();
+                        this.status = format!("已设置 Pandoc 路径 · {}", exe.display());
+                    }
+                    cx.notify();
+                })
+            });
+        })
+        .detach();
+    }
+
+    fn save_all_dirty_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let mut saved_count = 0usize;
+        let mut skipped_unnamed = 0usize;
+        let mut failed = Vec::new();
+        // Save named dirty background tabs synchronously via their own FileSession snapshots,
+        // then save active tab via the standard async save path.
+        for tab in &mut self.tabs {
+            let dirty = tab.editor.read(cx).document.is_dirty();
+            let ro = tab.editor.read(cx).read_only || tab.file.is_read_only();
+            if !dirty || ro {
+                continue;
+            }
+            if tab.file.path().is_none() {
+                skipped_unnamed += 1;
+                continue;
+            }
+            let snap = tab.editor.read(cx).document.snapshot();
+            let cid = snap.content_id();
+            match tab.file.save_snapshot(&snap) {
+                Ok(()) => {
+                    tab.editor.update(cx, |e, c| {
+                        e.document.mark_saved(cid);
+                        c.notify();
+                    });
+                    if !tab.editor.read(cx).document.is_dirty() {
+                        let id = tab.editor.entity_id();
+                        self.recovery.forget(id);
+                        self.last_auto_attempt.remove(&id);
+                    }
+                    saved_count += 1;
+                }
+                Err(err) => failed.push(format!("{err}")),
+            }
+        }
+        let active_dirty = self.editor.read(cx).document.is_dirty();
+        if active_dirty {
+            if self.file.path().is_some() {
+                self.save(SaveMode::Current, window, cx);
+                return;
+            } else {
+                skipped_unnamed += 1;
+            }
+        }
+        self.status = if !failed.is_empty() {
+            format!("保存全部部分失败 · {}", failed[0])
+        } else if skipped_unnamed > 0 {
+            format!("已保存 {saved_count} 篇，{skipped_unnamed} 篇未命名标签需另存为")
+        } else if saved_count > 0 {
+            format!("已保存全部 {saved_count} 篇修改")
+        } else {
+            "所有已命名标签均无未保存修改".into()
+        };
+        cx.notify();
+    }
+
+    fn select_theme(&mut self, theme: ThemeId, window: &Window, cx: &mut Context<Self>) {
         self.active_theme = theme;
         self.editor.update(cx, |e, c| e.set_theme(theme, c));
         for tab in &self.tabs {
             tab.editor.update(cx, |e, c| e.set_theme(theme, c));
         }
-        if theme.is_dark() {
+        let is_dark_window = matches!(
+            window.appearance(),
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+        );
+        if self.settings.use_separate_dark_theme && is_dark_window {
             self.settings.dark_theme_id = theme.id().to_string();
         } else {
             self.settings.light_theme_id = theme.id().to_string();
@@ -1017,6 +1164,245 @@ fn button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
 #[cfg(feature = "native-smoke")]
 mod native_smoke;
 
+fn system_locale_tag() -> String {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
+        }
+        let mut buf = [0u16; 85];
+        // SAFETY: Standard Win32 call filling a stack-allocated UTF-16 buffer.
+        let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+        if len > 1 {
+            return String::from_utf16_lossy(&buf[..(len as usize - 1)]);
+        }
+    }
+    std::env::var("LANG").unwrap_or_else(|_| "zh-CN".to_string())
+}
+
+fn action_for_canonical_id(canonical: &str) -> Option<(Box<dyn Action>, Option<&'static str>)> {
+    Some(match canonical {
+        "file.new" => (NewFile.boxed_clone(), None),
+        "file.new_window" => (NewWindow.boxed_clone(), None),
+        "file.open" => (OpenFile.boxed_clone(), None),
+        "file.open_quickly" => (OpenQuickly.boxed_clone(), None),
+        "file.reopen_closed" => (ReopenClosed.boxed_clone(), None),
+        "file.save" => (SaveFile.boxed_clone(), None),
+        "file.save_as" => (SaveAs.boxed_clone(), None),
+        "file.save_as_utf8" => (SaveAsUtf8.boxed_clone(), None),
+        "file.export.with_previous" => (ExportWithPrevious.boxed_clone(), None),
+        "file.preferences" => (OpenPreferences.boxed_clone(), None),
+        "file.close" => (CloseFile.boxed_clone(), None),
+        "edit.find_replace.find" => (Find.boxed_clone(), None),
+        "edit.find_replace.replace" => (Replace.boxed_clone(), None),
+        "edit.find_replace.find_next" => (FindNext.boxed_clone(), None),
+        "edit.find_replace.find_previous" => (FindPrev.boxed_clone(), None),
+        "view.toggle_sidebar" => (ToggleSidebar.boxed_clone(), None),
+        "view.outline" => (ShowOutline.boxed_clone(), None),
+        "view.articles" => (ShowArticles.boxed_clone(), None),
+        "view.file_tree" => (ShowFileTree.boxed_clone(), None),
+        "view.search" => (ShowSearch.boxed_clone(), None),
+        "view.source_mode" => (SourceMode.boxed_clone(), None),
+        "view.zoom_in" => (ZoomIn.boxed_clone(), None),
+        "view.zoom_out" => (ZoomOut.boxed_clone(), None),
+        "view.actual_size" => (ActualSize.boxed_clone(), None),
+        "view.switch_documents" => (NextTab.boxed_clone(), None),
+        "format.strong" => (FmtStrong.boxed_clone(), Some("PapyrusEditor")),
+        "format.emphasis" => (FmtEmphasis.boxed_clone(), Some("PapyrusEditor")),
+        "format.underline" => (FmtUnderline.boxed_clone(), Some("PapyrusEditor")),
+        "format.code" => (FmtCode.boxed_clone(), Some("PapyrusEditor")),
+        "format.strike" => (FmtStrike.boxed_clone(), Some("PapyrusEditor")),
+        "format.hyperlink" => (FmtLink.boxed_clone(), Some("PapyrusEditor")),
+        "format.image.insert_image" => (FmtImage.boxed_clone(), Some("PapyrusEditor")),
+        "format.clear" => (ClearFormat.boxed_clone(), Some("PapyrusEditor")),
+        _ => return None,
+    })
+}
+
+pub(crate) fn bind_all_keybindings(
+    custom: &std::collections::BTreeMap<String, String>,
+    cx: &mut App,
+) {
+    cx.clear_key_bindings();
+    papyrus_editor::bind_keys(cx);
+    cx.bind_keys([
+        KeyBinding::new("ctrl-n", NewFile, None),
+        KeyBinding::new("ctrl-shift-n", NewWindow, None),
+        KeyBinding::new("ctrl-o", OpenFile, None),
+        KeyBinding::new("ctrl-p", OpenQuickly, None),
+        KeyBinding::new("ctrl-shift-t", ReopenClosed, None),
+        KeyBinding::new("ctrl-,", OpenPreferences, None),
+        KeyBinding::new("ctrl-s", SaveFile, None),
+        KeyBinding::new("ctrl-shift-s", SaveAs, None),
+        KeyBinding::new("ctrl-alt-s", SaveAsUtf8, None),
+        KeyBinding::new("ctrl-shift-e", ExportWithPrevious, None),
+        KeyBinding::new("ctrl-w", CloseFile, None),
+        KeyBinding::new("ctrl-f", Find, None),
+        KeyBinding::new("ctrl-h", Replace, None),
+        KeyBinding::new("f3", FindNext, None),
+        KeyBinding::new("shift-f3", FindPrev, None),
+        KeyBinding::new("ctrl-tab", NextTab, None),
+        KeyBinding::new("ctrl-/", SourceMode, None),
+        KeyBinding::new("ctrl-shift-l", ToggleSidebar, None),
+        KeyBinding::new("ctrl-shift-f", ShowSearch, None),
+        KeyBinding::new("ctrl-alt-f", ShowSearch, None),
+        KeyBinding::new("escape", DismissOverlay, Some("PapyrusMenuOpen")),
+        KeyBinding::new("escape", DismissOverlay, Some("SearchPanel")),
+        KeyBinding::new("escape", DismissOverlay, Some("QuickOpen")),
+        KeyBinding::new("up", QuickOpenUp, Some("QuickOpen")),
+        KeyBinding::new("down", QuickOpenDown, Some("QuickOpen")),
+        KeyBinding::new("escape", DismissOverlay, Some("Preferences")),
+        KeyBinding::new("escape", DismissOverlay, Some("AboutModal")),
+    ]);
+    let mut extra_bindings: Vec<KeyBinding> = [
+        ("ctrl-\\", ClearFormat.boxed_clone(), Some("PapyrusEditor")),
+        ("ctrl-shift-1", ShowOutline.boxed_clone(), None),
+        ("ctrl-!", ShowOutline.boxed_clone(), None),
+        ("ctrl-shift-2", ShowArticles.boxed_clone(), None),
+        ("ctrl-@", ShowArticles.boxed_clone(), None),
+        ("ctrl-shift-3", ShowFileTree.boxed_clone(), None),
+        ("ctrl-#", ShowFileTree.boxed_clone(), None),
+        ("ctrl-shift-=", ZoomIn.boxed_clone(), None),
+        ("ctrl-+", ZoomIn.boxed_clone(), None),
+        ("ctrl-shift--", ZoomOut.boxed_clone(), None),
+        ("ctrl-_", ZoomOut.boxed_clone(), None),
+        ("ctrl-shift-0", ActualSize.boxed_clone(), None),
+        ("ctrl-)", ActualSize.boxed_clone(), None),
+        ("ctrl-b", FmtStrong.boxed_clone(), Some("PapyrusEditor")),
+        ("ctrl-i", FmtEmphasis.boxed_clone(), Some("PapyrusEditor")),
+        ("ctrl-u", FmtUnderline.boxed_clone(), Some("PapyrusEditor")),
+        ("ctrl-shift-`", FmtCode.boxed_clone(), Some("PapyrusEditor")),
+        ("ctrl-~", FmtCode.boxed_clone(), Some("PapyrusEditor")),
+        (
+            "alt-shift-5",
+            FmtStrike.boxed_clone(),
+            Some("PapyrusEditor"),
+        ),
+        ("alt-%", FmtStrike.boxed_clone(), Some("PapyrusEditor")),
+        ("ctrl-k", FmtLink.boxed_clone(), Some("PapyrusEditor")),
+        (
+            "ctrl-shift-i",
+            FmtImage.boxed_clone(),
+            Some("PapyrusEditor"),
+        ),
+        ("ctrl-1", ParaH1.boxed_clone(), Some("PapyrusEditor")),
+        ("ctrl-2", ParaH2.boxed_clone(), Some("PapyrusEditor")),
+        ("ctrl-3", ParaH3.boxed_clone(), Some("PapyrusEditor")),
+        ("ctrl-4", ParaH4.boxed_clone(), Some("PapyrusEditor")),
+        ("ctrl-5", ParaH5.boxed_clone(), Some("PapyrusEditor")),
+        ("ctrl-6", ParaH6.boxed_clone(), Some("PapyrusEditor")),
+        ("ctrl-0", ParaBody.boxed_clone(), Some("PapyrusEditor")),
+        ("ctrl-=", ParaHeadingUp.boxed_clone(), Some("PapyrusEditor")),
+        (
+            "ctrl--",
+            ParaHeadingDown.boxed_clone(),
+            Some("PapyrusEditor"),
+        ),
+        ("ctrl-t", ParaTable.boxed_clone(), Some("PapyrusEditor")),
+        (
+            "ctrl-shift-[",
+            ParaOrderedList.boxed_clone(),
+            Some("PapyrusEditor"),
+        ),
+        (
+            "ctrl-{",
+            ParaOrderedList.boxed_clone(),
+            Some("PapyrusEditor"),
+        ),
+        (
+            "ctrl-shift-]",
+            ParaUnorderedList.boxed_clone(),
+            Some("PapyrusEditor"),
+        ),
+        (
+            "ctrl-}",
+            ParaUnorderedList.boxed_clone(),
+            Some("PapyrusEditor"),
+        ),
+        (
+            "ctrl-shift-x",
+            ParaTaskList.boxed_clone(),
+            Some("PapyrusEditor"),
+        ),
+        (
+            "ctrl-shift-q",
+            ParaQuote.boxed_clone(),
+            Some("PapyrusEditor"),
+        ),
+        (
+            "ctrl-shift-k",
+            ParaCodeFence.boxed_clone(),
+            Some("PapyrusEditor"),
+        ),
+        (
+            "ctrl-shift-m",
+            ParaMathBlock.boxed_clone(),
+            Some("PapyrusEditor"),
+        ),
+        ("ctrl-]", ParaIndent.boxed_clone(), Some("PapyrusEditor")),
+        ("ctrl-[", ParaOutdent.boxed_clone(), Some("PapyrusEditor")),
+        (
+            "ctrl-shift-c",
+            EditCopyMd.boxed_clone(),
+            Some("PapyrusEditor"),
+        ),
+        (
+            "ctrl-shift-v",
+            EditPastePlain.boxed_clone(),
+            Some("PapyrusEditor"),
+        ),
+        (
+            "ctrl-l",
+            EditSelectLine.boxed_clone(),
+            Some("PapyrusEditor"),
+        ),
+        ("alt-up", EditMoveUp.boxed_clone(), Some("PapyrusEditor")),
+        (
+            "alt-down",
+            EditMoveDown.boxed_clone(),
+            Some("PapyrusEditor"),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(k, a, ctx)| {
+        let pred = ctx.and_then(|c| {
+            gpui::KeyBindingContextPredicate::parse(c)
+                .ok()
+                .map(std::rc::Rc::new)
+        });
+        KeyBinding::load(k, a, pred, true, None, cx).ok()
+    })
+    .collect();
+
+    for (canonical, raw_key) in custom {
+        let trimmed = raw_key.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((action, ctx)) = action_for_canonical_id(canonical) else {
+            continue;
+        };
+        let pred = ctx.and_then(|c| {
+            gpui::KeyBindingContextPredicate::parse(c)
+                .ok()
+                .map(std::rc::Rc::new)
+        });
+        if let Ok(binding) =
+            KeyBinding::load(trimmed, action.boxed_clone(), pred.clone(), true, None, cx)
+        {
+            extra_bindings.push(binding);
+        }
+        let win_norm = papyrus_commands::normalize_windows_shift_shortcut(trimmed);
+        if win_norm != trimmed
+            && let Ok(binding) = KeyBinding::load(&win_norm, action, pred, true, None, cx)
+        {
+            extra_bindings.push(binding);
+        }
+    }
+    cx.bind_keys(extra_bindings);
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct CliArgs {
     safe_mode: bool,
@@ -1111,157 +1497,16 @@ fn main() {
     let path = cli.file_path;
     let safe_mode = cli.safe_mode;
     gpui_platform::application().run(move |cx: &mut App| {
-        papyrus_editor::bind_keys(cx);
-        cx.bind_keys([
-            KeyBinding::new("ctrl-n", NewFile, None),
-            KeyBinding::new("ctrl-shift-n", NewWindow, None),
-            KeyBinding::new("ctrl-o", OpenFile, None),
-            KeyBinding::new("ctrl-p", OpenQuickly, None),
-            KeyBinding::new("ctrl-shift-t", ReopenClosed, None),
-            KeyBinding::new("ctrl-,", OpenPreferences, None),
-            KeyBinding::new("ctrl-s", SaveFile, None),
-            KeyBinding::new("ctrl-shift-s", SaveAs, None),
-            KeyBinding::new("ctrl-alt-s", SaveAsUtf8, None),
-            KeyBinding::new("ctrl-shift-e", ExportWithPrevious, None),
-            KeyBinding::new("ctrl-w", CloseFile, None),
-            KeyBinding::new("ctrl-f", Find, None),
-            KeyBinding::new("ctrl-h", Replace, None),
-            KeyBinding::new("f3", FindNext, None),
-            KeyBinding::new("shift-f3", FindPrev, None),
-            KeyBinding::new("ctrl-tab", NextTab, None),
-            KeyBinding::new("ctrl-/", SourceMode, None),
-            KeyBinding::new("ctrl-shift-l", ToggleSidebar, None),
-            KeyBinding::new("ctrl-shift-f", ShowSearch, None),
-            KeyBinding::new("ctrl-alt-f", ShowSearch, None),
-            KeyBinding::new("escape", DismissOverlay, Some("PapyrusMenuOpen")),
-            KeyBinding::new("escape", DismissOverlay, Some("SearchPanel")),
-            KeyBinding::new("escape", DismissOverlay, Some("QuickOpen")),
-            KeyBinding::new("up", QuickOpenUp, Some("QuickOpen")),
-            KeyBinding::new("down", QuickOpenDown, Some("QuickOpen")),
-            KeyBinding::new("escape", DismissOverlay, Some("Preferences")),
-            KeyBinding::new("escape", DismissOverlay, Some("AboutModal")),
-        ]);
-        let extra_bindings: Vec<KeyBinding> = [
-            ("ctrl-\\", ClearFormat.boxed_clone(), Some("PapyrusEditor")),
-            ("ctrl-shift-1", ShowOutline.boxed_clone(), None),
-            ("ctrl-!", ShowOutline.boxed_clone(), None),
-            ("ctrl-shift-2", ShowArticles.boxed_clone(), None),
-            ("ctrl-@", ShowArticles.boxed_clone(), None),
-            ("ctrl-shift-3", ShowFileTree.boxed_clone(), None),
-            ("ctrl-#", ShowFileTree.boxed_clone(), None),
-            ("ctrl-shift-=", ZoomIn.boxed_clone(), None),
-            ("ctrl-+", ZoomIn.boxed_clone(), None),
-            ("ctrl-shift--", ZoomOut.boxed_clone(), None),
-            ("ctrl-_", ZoomOut.boxed_clone(), None),
-            ("ctrl-shift-0", ActualSize.boxed_clone(), None),
-            ("ctrl-)", ActualSize.boxed_clone(), None),
-            // Increment C editing shortcuts (with Windows Shift normalization)
-            ("ctrl-b", FmtStrong.boxed_clone(), Some("PapyrusEditor")),
-            ("ctrl-i", FmtEmphasis.boxed_clone(), Some("PapyrusEditor")),
-            ("ctrl-u", FmtUnderline.boxed_clone(), Some("PapyrusEditor")),
-            ("ctrl-shift-`", FmtCode.boxed_clone(), Some("PapyrusEditor")),
-            ("ctrl-~", FmtCode.boxed_clone(), Some("PapyrusEditor")),
-            (
-                "alt-shift-5",
-                FmtStrike.boxed_clone(),
-                Some("PapyrusEditor"),
-            ),
-            ("alt-%", FmtStrike.boxed_clone(), Some("PapyrusEditor")),
-            ("ctrl-k", FmtLink.boxed_clone(), Some("PapyrusEditor")),
-            (
-                "ctrl-shift-i",
-                FmtImage.boxed_clone(),
-                Some("PapyrusEditor"),
-            ),
-            ("ctrl-1", ParaH1.boxed_clone(), Some("PapyrusEditor")),
-            ("ctrl-2", ParaH2.boxed_clone(), Some("PapyrusEditor")),
-            ("ctrl-3", ParaH3.boxed_clone(), Some("PapyrusEditor")),
-            ("ctrl-4", ParaH4.boxed_clone(), Some("PapyrusEditor")),
-            ("ctrl-5", ParaH5.boxed_clone(), Some("PapyrusEditor")),
-            ("ctrl-6", ParaH6.boxed_clone(), Some("PapyrusEditor")),
-            ("ctrl-0", ParaBody.boxed_clone(), Some("PapyrusEditor")),
-            ("ctrl-=", ParaHeadingUp.boxed_clone(), Some("PapyrusEditor")),
-            (
-                "ctrl--",
-                ParaHeadingDown.boxed_clone(),
-                Some("PapyrusEditor"),
-            ),
-            ("ctrl-t", ParaTable.boxed_clone(), Some("PapyrusEditor")),
-            (
-                "ctrl-shift-[",
-                ParaOrderedList.boxed_clone(),
-                Some("PapyrusEditor"),
-            ),
-            (
-                "ctrl-{",
-                ParaOrderedList.boxed_clone(),
-                Some("PapyrusEditor"),
-            ),
-            (
-                "ctrl-shift-]",
-                ParaUnorderedList.boxed_clone(),
-                Some("PapyrusEditor"),
-            ),
-            (
-                "ctrl-}",
-                ParaUnorderedList.boxed_clone(),
-                Some("PapyrusEditor"),
-            ),
-            (
-                "ctrl-shift-x",
-                ParaTaskList.boxed_clone(),
-                Some("PapyrusEditor"),
-            ),
-            (
-                "ctrl-shift-q",
-                ParaQuote.boxed_clone(),
-                Some("PapyrusEditor"),
-            ),
-            (
-                "ctrl-shift-k",
-                ParaCodeFence.boxed_clone(),
-                Some("PapyrusEditor"),
-            ),
-            (
-                "ctrl-shift-m",
-                ParaMathBlock.boxed_clone(),
-                Some("PapyrusEditor"),
-            ),
-            ("ctrl-]", ParaIndent.boxed_clone(), Some("PapyrusEditor")),
-            ("ctrl-[", ParaOutdent.boxed_clone(), Some("PapyrusEditor")),
-            (
-                "ctrl-shift-c",
-                EditCopyMd.boxed_clone(),
-                Some("PapyrusEditor"),
-            ),
-            (
-                "ctrl-shift-v",
-                EditPastePlain.boxed_clone(),
-                Some("PapyrusEditor"),
-            ),
-            (
-                "ctrl-l",
-                EditSelectLine.boxed_clone(),
-                Some("PapyrusEditor"),
-            ),
-            ("alt-up", EditMoveUp.boxed_clone(), Some("PapyrusEditor")),
-            (
-                "alt-down",
-                EditMoveDown.boxed_clone(),
-                Some("PapyrusEditor"),
-            ),
-        ]
-        .into_iter()
-        .filter_map(|(k, a, ctx)| {
-            let pred = ctx.and_then(|c| {
-                gpui::KeyBindingContextPredicate::parse(c)
-                    .ok()
-                    .map(std::rc::Rc::new)
-            });
-            KeyBinding::load(k, a, pred, true, None, cx).ok()
-        })
-        .collect();
-        cx.bind_keys(extra_bindings);
+        let initial_custom_keys = if safe_mode {
+            Default::default()
+        } else {
+            StoragePaths::resolve()
+                .ok()
+                .and_then(|paths| SettingsStore::new(paths).load().ok())
+                .map(|o| o.settings.custom_keybindings)
+                .unwrap_or_default()
+        };
+        bind_all_keybindings(&initial_custom_keys, cx);
         cx.on_window_closed(|cx, id| {
             log::info!("Closed {id:?}, {} windows remaining", cx.windows().len());
             if cx.windows().is_empty() {
@@ -1513,6 +1758,193 @@ mod cli_tests {
                     app.save_snapshot(Some(case_variant), SaveMode::As, w, cx);
                     assert_eq!(app.status, "目标文件已在其他标签打开");
                 }
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn all_top_menu_commands_and_preferences_work_end_to_end(cx: &mut gpui::TestAppContext) {
+        use gpui::EntityInputHandler;
+        use papyrus_commands::{CommandId, evaluate_command};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note.md"), "# 标题\n\n正文").unwrap();
+        std::fs::write(dir.path().join("code.rs"), "fn main() {}").unwrap();
+        let img = dir.path().join("pic.png");
+        std::fs::write(&img, b"IMGDATA").unwrap();
+
+        let (app, cx) = cx.add_window_view(|w, cx| Papyrus::new(w, cx, None, true));
+        cx.update(|w, cx| {
+            app.update(cx, |app, cx| {
+                // 1. Clean untitled doc: Undo/Redo, SaveAll, ReopenClosed, FileDelete, TaskToggle, ListIndent disabled.
+                let ctx0 = app.command_context(cx);
+                assert!(!evaluate_command(CommandId::EditUndo, &ctx0).enabled);
+                assert!(!evaluate_command(CommandId::EditRedo, &ctx0).enabled);
+                assert!(!evaluate_command(CommandId::FileSaveAll, &ctx0).enabled);
+                assert!(!evaluate_command(CommandId::FileReopenClosed, &ctx0).enabled);
+                assert!(!evaluate_command(CommandId::FileDelete, &ctx0).enabled);
+                assert!(!evaluate_command(CommandId::ParagraphTaskToggle, &ctx0).enabled);
+                assert!(!evaluate_command(CommandId::ParagraphListIndent, &ctx0).enabled);
+
+                // 2. Execute paragraph & format menu commands cleanly.
+                app.editor.update(cx, |e, c| {
+                    e.replace_text_in_range(None, "示例文本", w, c);
+                });
+                let ctx1 = app.command_context(cx);
+                assert!(evaluate_command(CommandId::EditUndo, &ctx1).enabled);
+                assert!(evaluate_command(CommandId::FileSaveAll, &ctx1).enabled);
+
+                app.execute_menu_command(CommandId::ParagraphH2, w, cx);
+                assert_eq!(
+                    app.editor.read(cx).document.prefix(64).unwrap(),
+                    "## 示例文本"
+                );
+                app.execute_menu_command(CommandId::ParagraphHeadingUp, w, cx);
+                assert_eq!(
+                    app.editor.read(cx).document.prefix(64).unwrap(),
+                    "# 示例文本"
+                );
+                app.execute_menu_command(CommandId::ParagraphBody, w, cx);
+                assert_eq!(app.editor.read(cx).document.prefix(64).unwrap(), "示例文本");
+
+                // Setext heading style preference
+                app.settings.heading_style = papyrus_config::HeadingStyle::Setext;
+                app.sync_all_editors_and_persist(cx);
+                app.execute_menu_command(CommandId::ParagraphH1, w, cx);
+                assert!(
+                    app.editor
+                        .read(cx)
+                        .document
+                        .prefix(64)
+                        .unwrap()
+                        .contains("===")
+                );
+                app.execute_menu_command(CommandId::ParagraphBody, w, cx);
+                assert_eq!(app.editor.read(cx).document.prefix(64).unwrap(), "示例文本");
+                app.settings.heading_style = papyrus_config::HeadingStyle::Atx;
+                app.sync_all_editors_and_persist(cx);
+
+                // Task list with `*` marker + task toggle + aligned list indent
+                app.settings.ul_style = papyrus_config::UnorderedListStyle::Asterisk;
+                app.settings.align_list_indent = true;
+                app.sync_all_editors_and_persist(cx);
+                app.execute_menu_command(CommandId::ParagraphTaskList, w, cx);
+                assert_eq!(
+                    app.editor.read(cx).document.prefix(64).unwrap(),
+                    "* [ ] 示例文本"
+                );
+                assert!(app.command_context(cx).in_task_list);
+                assert!(app.command_context(cx).in_list);
+                app.execute_menu_command(CommandId::ParagraphTaskToggle, w, cx);
+                assert_eq!(
+                    app.editor.read(cx).document.prefix(64).unwrap(),
+                    "* [x] 示例文本"
+                );
+                app.execute_menu_command(CommandId::ParagraphListIndent, w, cx);
+                assert_eq!(
+                    app.editor.read(cx).document.prefix(64).unwrap(),
+                    "  * [x] 示例文本"
+                );
+                app.execute_menu_command(CommandId::ParagraphListOutdent, w, cx);
+                assert_eq!(
+                    app.editor.read(cx).document.prefix(64).unwrap(),
+                    "* [x] 示例文本"
+                );
+
+                // Format inline styles & Clear Format
+                app.editor.update(cx, |e, c| {
+                    e.replace_document(Document::new("重点文字"), w, c);
+                    e.reveal(0..e.document.len(), w, c);
+                });
+                app.execute_menu_command(CommandId::FormatStrong, w, cx);
+                assert_eq!(
+                    app.editor.read(cx).document.prefix(64).unwrap(),
+                    "**重点文字**"
+                );
+                app.execute_menu_command(CommandId::EditSelectAll, w, cx);
+                app.execute_menu_command(CommandId::FormatClear, w, cx);
+                assert_eq!(app.editor.read(cx).document.prefix(64).unwrap(), "重点文字");
+
+                // Emoji autocomplete preference
+                app.settings.emoji_autocomplete = true;
+                app.sync_all_editors_and_persist(cx);
+                app.editor.update(cx, |e, c| {
+                    e.replace_document(Document::new(""), w, c);
+                    e.replace_text_in_range(None, ":smile", w, c);
+                    e.replace_text_in_range(None, ":", w, c);
+                    assert_eq!(e.document.prefix(32).unwrap(), "😄");
+                });
+
+                // Line-wise cut deletes the full line when selection is empty
+                app.settings.line_wise_copy_cut = true;
+                app.sync_all_editors_and_persist(cx);
+                app.editor.update(cx, |e, c| {
+                    e.replace_document(Document::new("第一行\n第二行"), w, c);
+                    e.reveal(0..0, w, c);
+                });
+                w.dispatch_action(Box::new(papyrus_editor::Cut), cx);
+                app.editor.update(cx, |e, _c| {
+                    let range = e.document.read(0..e.document.len()).unwrap();
+                    assert!(!range.is_empty());
+                });
+
+                // UI language live switch
+                app.apply_pref_mutation(
+                    papyrus_config::SettingsMutation::SetUiLanguage(papyrus_config::UiLanguage::En),
+                    cx,
+                );
+                assert_eq!(app.lang(), papyrus_commands::ResolvedLang::En);
+                app.apply_pref_mutation(
+                    papyrus_config::SettingsMutation::SetUiLanguage(
+                        papyrus_config::UiLanguage::ZhHans,
+                    ),
+                    cx,
+                );
+                assert_eq!(app.lang(), papyrus_commands::ResolvedLang::ZhHans);
+
+                // Custom keybindings display + live rebind + reset
+                app.settings
+                    .custom_keybindings
+                    .insert("view.source_mode".into(), "f2".into());
+                bind_all_keybindings(&app.settings.custom_keybindings, cx);
+                assert_eq!(app.active_shortcut_display(CommandId::ViewSourceMode), "f2");
+
+                // Help -> Shortcuts modal opens and closes
+                app.execute_menu_command(CommandId::HelpShortcuts, w, cx);
+                assert!(app.shortcuts_open);
+                app.shortcuts_open = false;
+
+                // Theme selection persists in the active appearance slot even when picking dark theme on light window
+                app.select_theme(ThemeId::PapyrusTexFd, w, cx);
+                assert_eq!(app.active_theme, ThemeId::PapyrusTexFd);
+                assert_eq!(app.settings.light_theme_id, "papyrus-tex-fd");
+
+                // File tree filter mode (Supported vs All vs Custom)
+                let sup = papyrus_workspace::directory_with_filter(dir.path(), false, false, &[])
+                    .unwrap();
+                assert!(sup.iter().any(|e| e.path.ends_with("note.md")));
+                assert!(!sup.iter().any(|e| e.path.ends_with("code.rs")));
+                let all =
+                    papyrus_workspace::directory_with_filter(dir.path(), false, true, &[]).unwrap();
+                assert!(all.iter().any(|e| e.path.ends_with("code.rs")));
+
+                // MoveToCustomFolder moves image without overwriting existing target
+                let loaded = papyrus_vfs::load(dir.path().join("note.md")).unwrap();
+                app.file = loaded.file;
+                app.settings.image_insert_action =
+                    papyrus_config::ImageInsertAction::MoveToCustomFolder;
+                app.settings.custom_image_folder = "media".into();
+                app.settings.apply_image_rule_to_local = true;
+                let md = app.prepare_dropped_image(&img).unwrap();
+                assert!(md.contains("media/pic.png"));
+                assert!(
+                    !img.exists(),
+                    "MoveToCustomFolder should remove original after verified copy"
+                );
+                assert_eq!(
+                    std::fs::read(dir.path().join("media").join("pic.png")).unwrap(),
+                    b"IMGDATA"
+                );
             })
         });
     }

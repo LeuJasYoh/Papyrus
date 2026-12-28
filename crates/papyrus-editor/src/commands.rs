@@ -34,15 +34,58 @@ impl Editor {
         Ok(())
     }
 
+    pub fn select_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel();
+        if self.grid_select(window, cx) {
+            return;
+        }
+        self.anchor = 0;
+        self.move_to(self.document.len(), true, window, cx);
+    }
+
     /// Strips common inline Markdown formatting delimiters from the active
     /// selection (`Ctrl+\` — Format -> Clear Format) as a single undoable step.
+    /// Also unwraps surrounding paired delimiters immediately hugging the selection.
     pub fn clear_format(&mut self, window: &Window, cx: &mut Context<Self>) {
         if !self.is_preview() || self.read_only || !self.document.is_writable() {
             return;
         }
-        let range = self.range();
+        let mut range = self.range();
         if range.is_empty() {
             return;
+        }
+        // Expand range over paired delimiters hugging the selection (e.g. after Ctrl+B).
+        for (open, close) in [
+            ("<u>", "</u>"),
+            ("**", "**"),
+            ("__", "__"),
+            ("~~", "~~"),
+            ("==", "=="),
+            ("`", "`"),
+            ("*", "*"),
+            ("_", "_"),
+            ("^", "^"),
+            ("~", "~"),
+        ] {
+            let ol = open.len() as u64;
+            let cl = close.len() as u64;
+            if range.start >= ol
+                && range.end + cl <= self.document.len()
+                && self
+                    .document
+                    .read(range.start - ol..range.start)
+                    .ok()
+                    .as_deref()
+                    == Some(open)
+                && self
+                    .document
+                    .read(range.end..range.end + cl)
+                    .ok()
+                    .as_deref()
+                    == Some(close)
+            {
+                range = range.start - ol..range.end + cl;
+            }
         }
         let Ok(selected) = self.document.read(range.clone()) else {
             return;
@@ -70,7 +113,11 @@ impl Editor {
         if !self.is_preview() {
             return;
         }
-        if let Some(plan) = format_ops::set_heading_level(&self.document, self.caret, level) {
+        let setext = self.heading_style == papyrus_config::HeadingStyle::Setext;
+        let nl = self.preferred_newline.clone();
+        if let Some(plan) =
+            format_ops::set_heading_level_with_style(&self.document, self.caret, level, setext, &nl)
+        {
             let _ = self.apply_edit_plan(plan, window, cx);
         }
     }
@@ -106,9 +153,13 @@ impl Editor {
         if !self.is_preview() {
             return;
         }
-        if let Some(plan) =
-            format_ops::indent_line(&self.document, self.caret, self.indent_size, outdent)
-        {
+        if let Some(plan) = format_ops::indent_line_aligned(
+            &self.document,
+            self.caret,
+            self.indent_size,
+            self.align_list_indent,
+            outdent,
+        ) {
             let _ = self.apply_edit_plan(plan, window, cx);
         }
     }
@@ -269,5 +320,25 @@ impl Editor {
         } else {
             None
         }
+    }
+
+    pub(super) fn effective_cut_range(&self) -> Range<u64> {
+        let r = self.range();
+        if !r.is_empty() {
+            return r;
+        }
+        if self.line_wise_copy_cut
+            && let Some(line) = format_ops::select_line_range(&self.document, self.caret)
+        {
+            let mut end = line.end;
+            let len = self.document.len();
+            if end + 2 <= len && self.document.read(end..end + 2).ok().as_deref() == Some("\r\n") {
+                end += 2;
+            } else if end < len && self.document.read(end..end + 1).ok().as_deref() == Some("\n") {
+                end += 1;
+            }
+            return line.start..end;
+        }
+        r
     }
 }

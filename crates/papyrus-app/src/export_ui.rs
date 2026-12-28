@@ -65,6 +65,7 @@ impl Papyrus {
             _ => format!("{stem}.{}", format.extension()),
         };
         let dialect = self.settings.dialect.clone();
+        let export_settings = self.settings.export.clone();
         let answer = cx.prompt_for_new_path(&folder, Some(&suggestion));
         self.busy = true;
         cx.spawn_in(w, async move |view, cx| {
@@ -105,6 +106,8 @@ impl Papyrus {
             let worker_cancel = cancel.clone();
             let worker_done = done_pages.clone();
             let worker_total = total_pages.clone();
+            let export_path = path.clone();
+            let open_location = export_settings.open_export_location;
             let task = cx.background_executor().spawn(async move {
                 if worker_cancel.load(Ordering::Acquire) {
                     return Err(io::Error::new(
@@ -120,12 +123,13 @@ impl Papyrus {
                     ));
                 }
                 match format {
-                    Format::Html | Format::PlainHtml => {
-                        let render = match format {
-                            Format::PlainHtml => papyrus_media::export::html_without_styles,
-                            _ => papyrus_media::export::html_with_options,
-                        };
-                        let html = render(&text, document.as_deref(), &dialect)?;
+                    Format::Html => {
+                        let html = papyrus_media::export::html_with_sidebar(
+                            &text,
+                            document.as_deref(),
+                            &dialect,
+                            export_settings.html_include_sidebar,
+                        )?;
                         if worker_cancel.load(Ordering::Acquire) {
                             return Err(io::Error::new(
                                 io::ErrorKind::Interrupted,
@@ -134,21 +138,37 @@ impl Papyrus {
                         }
                         exclusive_write(&path, html.as_bytes())
                     }
-                    Format::Pdf => papyrus_media::pdf::export_with_options_cancellable(
+                    Format::PlainHtml => {
+                        let html = papyrus_media::export::html_without_styles(
+                            &text,
+                            document.as_deref(),
+                            &dialect,
+                        )?;
+                        if worker_cancel.load(Ordering::Acquire) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "export canceled",
+                            ));
+                        }
+                        exclusive_write(&path, html.as_bytes())
+                    }
+                    Format::Pdf => papyrus_media::pdf::export_with_paper_cancellable(
                         &text,
                         document.as_deref(),
                         &path,
                         &dialect,
+                        papyrus_media::pdf::PageSize::from_name(&export_settings.pdf_paper),
                         &worker_cancel,
                         |done, total| {
                             worker_done.store(done, Ordering::Release);
                             worker_total.store(total, Ordering::Release);
                         },
                     ),
-                    Format::Pandoc => papyrus_media::export::pandoc_cancellable(
+                    Format::Pandoc => papyrus_media::export::pandoc_cancellable_with_program(
                         &text,
                         &path,
                         document.as_deref().and_then(|p| p.parent()),
+                        Some(export_settings.pandoc_path.as_str()),
                         &worker_cancel,
                         Duration::from_secs(120),
                     ),
@@ -210,7 +230,13 @@ impl Papyrus {
                         this.export_cancel = None;
                     }
                     this.status = match result {
-                        Ok(()) => format!("已导出 {}（文档版本 {version}）", format.label()),
+                        Ok(()) => {
+                            if open_location {
+                                let _ =
+                                    papyrus_platform::trash::reveal_in_file_manager(&export_path);
+                            }
+                            format!("已导出 {}（文档版本 {version}）", format.label())
+                        }
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => "已取消导出".into(),
                         Err(e) => format!("导出失败 · {e}"),
                     };

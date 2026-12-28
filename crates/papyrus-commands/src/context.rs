@@ -22,6 +22,7 @@ pub struct CommandContext {
     pub can_redo: bool,
     pub has_last_export: bool,
     pub has_recent_files: bool,
+    pub has_closed_files: bool,
     pub spell_check_available: bool,
     pub focus_mode: bool,
     pub typewriter_mode: bool,
@@ -52,6 +53,7 @@ impl Default for CommandContext {
             can_redo: false,
             has_last_export: false,
             has_recent_files: false,
+            has_closed_files: false,
             spell_check_available: true,
             focus_mode: false,
             typewriter_mode: false,
@@ -106,6 +108,7 @@ pub fn evaluate_command(id: CommandId, ctx: &CommandContext) -> CommandState {
         }
         CommandId::FileSaveAll => ctx.any_dirty,
         CommandId::FileOpenRecent => ctx.has_recent_files,
+        CommandId::FileReopenClosed => ctx.has_closed_files,
         CommandId::FileExportWithPrevious | CommandId::FileExportOverwriteWithPrevious => {
             ctx.has_active_doc && ctx.has_last_export
         }

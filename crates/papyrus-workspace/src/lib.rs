@@ -317,6 +317,20 @@ pub fn directory(path: &Path) -> io::Result<Vec<Entry>> {
 }
 
 pub fn directory_with_options(path: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
+    directory_with_filter(path, show_hidden, false, &[])
+}
+
+/// List one directory level with configurable hidden-file visibility and file filtering:
+/// - `include_all = true`: include all regular non-symlink files (excluding `.papyrus-*` temps).
+/// - `custom_patterns` non-empty (when `include_all = false`): include files matching any
+///   extension (e.g. `"rs"`, `".md"`) or glob-like substring/suffix pattern (case-insensitive).
+/// - otherwise: default Markdown + text extensions.
+pub fn directory_with_filter(
+    path: &Path,
+    show_hidden: bool,
+    include_all: bool,
+    custom_patterns: &[String],
+) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(path)? {
         let entry = entry?;
@@ -344,7 +358,14 @@ pub fn directory_with_options(path: &Path, show_hidden: bool) -> io::Result<Vec<
                 path,
                 directory: true,
             });
-        } else if file_type.is_file() && is_markdown_or_text(&path) {
+        } else if file_type.is_file()
+            && (include_all
+                || if !custom_patterns.is_empty() {
+                    matches_custom_patterns(&path, custom_patterns)
+                } else {
+                    is_markdown_or_text(&path)
+                })
+        {
             entries.push(Entry {
                 path,
                 directory: false,
@@ -353,6 +374,38 @@ pub fn directory_with_options(path: &Path, show_hidden: bool) -> io::Result<Vec<
     }
     entries.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(entries)
+}
+
+fn matches_custom_patterns(path: &Path, patterns: &[String]) -> bool {
+    let name_lower = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let ext_lower = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    for raw in patterns {
+        let pat = raw.trim().to_ascii_lowercase();
+        if pat.is_empty() {
+            continue;
+        }
+        if pat == "*" || pat == "*.*" {
+            return true;
+        }
+        if let Some(suffix) = pat.strip_prefix("*.") {
+            if ext_lower.as_deref() == Some(suffix) {
+                return true;
+            }
+        } else if let Some(suffix) = pat.strip_prefix('.') {
+            if ext_lower.as_deref() == Some(suffix) {
+                return true;
+            }
+        } else if ext_lower.as_deref() == Some(pat.as_str()) || name_lower.contains(&pat) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(windows)]

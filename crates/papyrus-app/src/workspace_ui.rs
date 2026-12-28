@@ -44,6 +44,7 @@ pub(super) struct Sidebar {
     tree: tree::TreeState,
     pub(super) entries: Vec<(usize, Entry)>,
     headings: Vec<Heading>,
+    collapsed_headings: std::collections::HashSet<u64>,
     outline_id: Option<u64>,
     outline_cancel: Option<Arc<AtomicBool>>,
     outline_error: bool,
@@ -78,6 +79,7 @@ impl Sidebar {
             tree: Default::default(),
             entries: vec![],
             headings: vec![],
+            collapsed_headings: std::collections::HashSet::new(),
             outline_id: None,
             outline_cancel: None,
             outline_error: false,
@@ -425,6 +427,28 @@ impl Papyrus {
             .iter()
             .map(|h| (h.level, h.title.clone(), h.pos))
             .collect::<Vec<_>>();
+        let collapsible = self.settings.outline_collapsible;
+        let is_en = self.lang() == papyrus_commands::ResolvedLang::En;
+        let visible_headings: Vec<(usize, u8, String, u64, bool, bool)> = {
+            let mut out = Vec::with_capacity(headings.len());
+            let mut hidden_below_level: Option<u8> = None;
+            for (i, (level, title, pos)) in headings.iter().enumerate() {
+                if let Some(min_lvl) = hidden_below_level {
+                    if *level > min_lvl {
+                        continue;
+                    }
+                    hidden_below_level = None;
+                }
+                let has_children = headings.get(i + 1).is_some_and(|next| next.0 > *level);
+                let is_collapsed =
+                    collapsible && has_children && self.sidebar.collapsed_headings.contains(pos);
+                if is_collapsed {
+                    hidden_below_level = Some(*level);
+                }
+                out.push((i, *level, title.clone(), *pos, has_children, is_collapsed));
+            }
+            out
+        };
         div()
             .w(width)
             .flex_shrink_0()
@@ -459,7 +483,7 @@ impl Papyrus {
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                             })
                             .when(active_tab != SidebarTab::Files, |d| d.text_color(muted))
-                            .child("文件")
+                            .child(if is_en { "Files" } else { "文件" })
                             .on_click(cx.listener(|this, _, w, c| {
                                 this.sidebar.tab = SidebarTab::Files;
                                 this.rescan(c);
@@ -482,7 +506,7 @@ impl Papyrus {
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                             })
                             .when(active_tab != SidebarTab::Outline, |d| d.text_color(muted))
-                            .child("大纲")
+                            .child(if is_en { "Outline" } else { "大纲" })
                             .on_click(cx.listener(|this, _, w, c| {
                                 this.sidebar.tab = SidebarTab::Outline;
                                 this.refresh_outline(w, c);
@@ -504,7 +528,7 @@ impl Papyrus {
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                             })
                             .when(active_tab != SidebarTab::Search, |d| d.text_color(muted))
-                            .child("搜索")
+                            .child(if is_en { "Search" } else { "搜索" })
                             .on_click(cx.listener(|this, _, w, c| {
                                 this.open_workspace_search(w, c);
                             })),
@@ -524,7 +548,7 @@ impl Papyrus {
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                             })
                             .when(active_tab != SidebarTab::Knowledge, |d| d.text_color(muted))
-                            .child("知识")
+                            .child(if is_en { "Graph" } else { "知识" })
                             .on_click(cx.listener(|this, _, w, c| {
                                 this.sidebar.tab = SidebarTab::Knowledge;
                                 this.open_workspace_parent(w, c);
@@ -720,16 +744,46 @@ impl Papyrus {
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
-                        .children(headings.into_iter().enumerate().map(
-                            |(i, (level, title, pos))| {
+                        .children(visible_headings.into_iter().map(
+                            |(i, level, title, pos, has_children, is_collapsed)| {
                                 div()
                                     .id(("heading", i))
                                     .pl(px(8. + level as f32 * 12.))
+                                    .pr_2()
                                     .py_1()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
                                     .text_sm()
                                     .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
                                     .cursor_pointer()
-                                    .child(title)
+                                    .when(collapsible && has_children, |d| {
+                                        d.child(
+                                            div()
+                                                .id(("heading-toggle", i))
+                                                .w(px(14.))
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(if is_collapsed { "▸" } else { "▾" })
+                                                .on_mouse_down(
+                                                    gpui::MouseButton::Left,
+                                                    cx.listener(move |this, _, _, c| {
+                                                        c.stop_propagation();
+                                                        if !this
+                                                            .sidebar
+                                                            .collapsed_headings
+                                                            .remove(&pos)
+                                                        {
+                                                            this.sidebar
+                                                                .collapsed_headings
+                                                                .insert(pos);
+                                                        }
+                                                        c.notify();
+                                                    }),
+                                                ),
+                                        )
+                                    })
+                                    .child(div().flex_1().truncate().child(title))
                                     .on_click(cx.listener(move |this, _, w, c| {
                                         if heading_id
                                             == Some(this.editor.read(c).document.content_id())

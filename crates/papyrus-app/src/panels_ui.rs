@@ -959,8 +959,12 @@ impl Papyrus {
         let copy_md = self.settings.copy_markdown_by_default;
         let line_wise = self.settings.line_wise_copy_cut;
         let indent_sz = self.settings.indent_size;
+        let align_indent = self.settings.align_list_indent;
         let pair_brackets = self.settings.auto_pair_brackets;
         let pair_markdown = self.settings.auto_pair_markdown;
+        let emoji_ac = self.settings.emoji_autocomplete;
+        let auto_expand = self.settings.auto_expand_simple_blocks;
+        let heading_style = self.settings.heading_style;
         editor.update(cx, |e, cx| {
             e.set_theme(theme_id, cx);
             e.set_zoom(zoom, cx);
@@ -969,11 +973,290 @@ impl Papyrus {
             e.copy_markdown_by_default = copy_md;
             e.line_wise_copy_cut = line_wise;
             e.indent_size = indent_sz;
+            e.align_list_indent = align_indent;
             e.auto_pair_brackets = pair_brackets;
             e.auto_pair_markdown = pair_markdown;
+            e.emoji_autocomplete = emoji_ac;
+            e.auto_expand_simple_blocks = auto_expand;
+            e.heading_style = heading_style;
             e.set_dialect(dialect, cx);
             cx.notify();
         });
+    }
+
+    pub(super) fn run_spell_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use papyrus_config::SpellCheckMode;
+        let mode = self.settings.spell_check_mode;
+        if mode == SpellCheckMode::Disabled {
+            self.editor.update(cx, |e, c| e.clear_spelling_issues(c));
+            self.status = "拼写检查已关闭".into();
+            cx.notify();
+            return;
+        }
+        let editor = self.editor.clone();
+        let (ver, cid, snap) = {
+            let e = editor.read(cx);
+            if e.document.is_large() || e.document.len() > 256 * 1024 {
+                self.status = "文档超过 256 KiB，已跳过拼写检查".into();
+                cx.notify();
+                return;
+            }
+            (
+                e.document.version(),
+                e.document.content_id(),
+                e.document.snapshot(),
+            )
+        };
+        self.status = "正在运行拼写检查…".into();
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            let text = snap.read(0..snap.len())?;
+            let langs =
+                papyrus_platform::spellcheck::supported_spellcheck_languages().unwrap_or_default();
+            let lang_tag = match mode {
+                SpellCheckMode::FixedLanguage => "en-US".to_string(),
+                SpellCheckMode::AutoByLanguage => langs
+                    .iter()
+                    .find(|l| l.to_ascii_lowercase().starts_with("en"))
+                    .cloned()
+                    .unwrap_or_else(|| "en-US".to_string()),
+                SpellCheckMode::Disabled => return Ok(Vec::new()),
+            };
+            let masked = mask_code_and_urls_for_spellcheck(&text);
+            let raw_issues =
+                papyrus_platform::spellcheck::check_spelling_native(&lang_tag, &masked)?;
+            let mut spans = Vec::with_capacity(raw_issues.len());
+            for issue in raw_issues {
+                let start_u16 = issue.start_utf16 as usize;
+                let end_u16 = start_u16.saturating_add(issue.len_utf16 as usize);
+                if let (Some(start_b), Some(end_b)) = (
+                    utf16_offset_to_byte(&text, start_u16),
+                    utf16_offset_to_byte(&text, end_u16),
+                ) && start_b < end_b
+                {
+                    let word = text[start_b..end_b].to_string();
+                    spans.push(papyrus_editor::SpellingIssueSpan {
+                        range: start_b as u64..end_b as u64,
+                        word,
+                        suggestions: issue.suggestions,
+                    });
+                }
+            }
+            Ok::<Vec<papyrus_editor::SpellingIssueSpan>, std::io::Error>(spans)
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = cx.update(|_, cx| {
+                view.update(cx, |this, cx| {
+                    match result {
+                        Ok(spans) => {
+                            let count = spans.len();
+                            let still_same = {
+                                let d = &editor.read(cx).document;
+                                d.version() == ver && d.content_id() == cid
+                            };
+                            if still_same {
+                                editor.update(cx, |e, c| e.set_spelling_issues((ver, cid), spans, c));
+                            }
+                            this.status = if count == 0 {
+                                "拼写检查完成 · 未发现拼写问题".into()
+                            } else {
+                                format!("拼写检查完成 · 发现 {count} 处疑似拼写错误（右键单词可快速替换）")
+                            };
+                        }
+                        Err(err) => {
+                            this.status = format!("拼写检查不可用 · {err}");
+                        }
+                    }
+                    cx.notify();
+                })
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn shortcuts_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.shortcuts_open {
+            return None;
+        }
+        let theme = papyrus_theme::preset(self.active_theme);
+        let bg = rgb(theme.popover_bg.to_u32_rgb());
+        let surface = rgb(theme.surface_bg.to_u32_rgb());
+        let border = rgb(theme.border_color.to_u32_rgb());
+        let fg = rgb(theme.text_primary.to_u32_rgb());
+        let muted = rgb(theme.text_muted.to_u32_rgb());
+        let hover_bg = rgb(theme.active_item_bg.to_u32_rgb());
+        let hover_fg = rgb(theme.active_item_fg.to_u32_rgb());
+        let is_en = self.lang() == papyrus_commands::ResolvedLang::En;
+
+        let rows: Vec<(&str, String)> = [
+            (papyrus_commands::CommandId::FileNew, "新建", "New"),
+            (papyrus_commands::CommandId::FileOpen, "打开", "Open"),
+            (
+                papyrus_commands::CommandId::FileOpenQuickly,
+                "快速打开",
+                "Quick Open",
+            ),
+            (papyrus_commands::CommandId::FileSave, "保存", "Save"),
+            (papyrus_commands::CommandId::FileSaveAs, "另存为", "Save As"),
+            (
+                papyrus_commands::CommandId::FileClose,
+                "关闭标签",
+                "Close Tab",
+            ),
+            (
+                papyrus_commands::CommandId::FilePreferences,
+                "偏好设置",
+                "Preferences",
+            ),
+            (papyrus_commands::CommandId::EditFind, "文档查找", "Find"),
+            (
+                papyrus_commands::CommandId::EditReplace,
+                "查找替换",
+                "Replace",
+            ),
+            (
+                papyrus_commands::CommandId::ViewSearch,
+                "工作区全文搜索",
+                "Workspace Search",
+            ),
+            (
+                papyrus_commands::CommandId::ViewToggleSidebar,
+                "显示/隐藏侧边栏",
+                "Toggle Sidebar",
+            ),
+            (
+                papyrus_commands::CommandId::ViewSourceMode,
+                "源代码模式",
+                "Source Code Mode",
+            ),
+            (papyrus_commands::CommandId::ViewZoomIn, "放大", "Zoom In"),
+            (papyrus_commands::CommandId::ViewZoomOut, "缩小", "Zoom Out"),
+            (
+                papyrus_commands::CommandId::ViewActualSize,
+                "实际大小",
+                "Actual Size",
+            ),
+            (papyrus_commands::CommandId::FormatStrong, "加粗", "Bold"),
+            (
+                papyrus_commands::CommandId::FormatEmphasis,
+                "斜体",
+                "Italic",
+            ),
+            (
+                papyrus_commands::CommandId::FormatCode,
+                "行内代码",
+                "Inline Code",
+            ),
+            (
+                papyrus_commands::CommandId::FormatClear,
+                "清除样式",
+                "Clear Format",
+            ),
+        ]
+        .into_iter()
+        .map(|(id, zh, en)| {
+            let label = if is_en { en } else { zh };
+            let key = self.active_shortcut_display(id);
+            (label, key)
+        })
+        .collect();
+
+        Some(
+            div()
+                .id("shortcuts-modal-backdrop")
+                .key_context("AboutModal")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui::rgba(0x00000044))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, _, w, cx| {
+                        this.shortcuts_open = false;
+                        this.editor.read(cx).focus_handle(cx).focus(w, cx);
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .id("shortcuts-modal")
+                        .w(px(460.))
+                        .max_h(px(520.))
+                        .flex()
+                        .flex_col()
+                        .rounded_md()
+                        .bg(bg)
+                        .text_color(fg)
+                        .border_1()
+                        .border_color(border)
+                        .shadow_lg()
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .px_4()
+                                .py_3()
+                                .bg(surface)
+                                .border_b_1()
+                                .border_color(border)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .child(if is_en {
+                                            "Keyboard Shortcuts"
+                                        } else {
+                                            "快捷键一览"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id("shortcuts-close")
+                                        .px_2()
+                                        .py(px(2.))
+                                        .rounded_sm()
+                                        .text_xs()
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                                        .child("✕")
+                                        .on_click(cx.listener(|this, _, w, cx| {
+                                            this.shortcuts_open = false;
+                                            this.editor.read(cx).focus_handle(cx).focus(w, cx);
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("shortcuts-list")
+                                .flex_1()
+                                .overflow_y_scroll()
+                                .p_3()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .children(rows.into_iter().map(|(label, key)| {
+                                    div()
+                                        .px_2()
+                                        .py(px(4.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .text_xs()
+                                        .child(label)
+                                        .child(div().text_color(muted).child(key))
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     pub(super) fn sync_all_editors_and_persist(&mut self, cx: &mut Context<Self>) {
@@ -1003,6 +1286,7 @@ impl Papyrus {
         }
         if reset {
             crate::logging::set_debug_logging(self.settings.debug_logging);
+            crate::bind_all_keybindings(&self.settings.custom_keybindings, cx);
         }
         self.sync_all_editors_and_persist(cx);
         if effects.contains(&papyrus_config::SettingsSideEffect::RefreshFileTree) {
@@ -1162,4 +1446,71 @@ impl Papyrus {
                 .into_any_element(),
         )
     }
+}
+
+/// Mask fenced code blocks, inline code, and URLs with spaces of identical UTF-16 length
+/// so spell checking ignores code tokens and links without shifting UTF-16 offsets.
+fn mask_code_and_urls_for_spellcheck(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut in_fence = false;
+    for line in src.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            for ch in line.chars() {
+                if ch == '\n' || ch == '\r' {
+                    out.push(ch);
+                } else {
+                    for _ in 0..ch.len_utf16() {
+                        out.push(' ');
+                    }
+                }
+            }
+            continue;
+        }
+        if in_fence {
+            for ch in line.chars() {
+                if ch == '\n' || ch == '\r' {
+                    out.push(ch);
+                } else {
+                    for _ in 0..ch.len_utf16() {
+                        out.push(' ');
+                    }
+                }
+            }
+            continue;
+        }
+        let mut in_code = false;
+        for ch in line.chars() {
+            if ch == '`' {
+                in_code = !in_code;
+                out.push(' ');
+            } else if in_code {
+                if ch == '\n' || ch == '\r' {
+                    out.push(ch);
+                } else {
+                    for _ in 0..ch.len_utf16() {
+                        out.push(' ');
+                    }
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+    }
+    out
+}
+
+fn utf16_offset_to_byte(text: &str, utf16_target: usize) -> Option<usize> {
+    let mut units = 0usize;
+    for (byte_idx, ch) in text.char_indices() {
+        if units == utf16_target {
+            return Some(byte_idx);
+        }
+        units += ch.len_utf16();
+        if units > utf16_target {
+            return None;
+        }
+    }
+    (units == utf16_target).then_some(text.len())
 }

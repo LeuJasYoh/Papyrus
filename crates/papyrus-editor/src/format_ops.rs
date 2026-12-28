@@ -57,26 +57,59 @@ fn current_heading_level(line: &str) -> u8 {
     }
 }
 
-/// Sets the ATX heading level (`0` = paragraph, `1..=6` = H1..H6) on the caret's line.
+/// Sets the heading level (`0` = paragraph, `1..=6` = H1..H6) on the caret's line.
 pub fn set_heading_level(doc: &Document, caret: u64, level: u8) -> Option<EditPlan> {
+    set_heading_level_with_style(doc, caret, level, false, "\n")
+}
+
+/// Sets the heading level (`0` = paragraph, `1..=6` = H1..H6) using ATX (`# `) or
+/// Setext (`===` for H1, `---` for H2) style.
+pub fn set_heading_level_with_style(
+    doc: &Document,
+    caret: u64,
+    level: u8,
+    setext: bool,
+    newline: &str,
+) -> Option<EditPlan> {
     let level = level.min(6);
-    let (start, end, line) = line_bounds(doc, caret)?;
+    let (start, end, next_start, line) = line_span(doc, caret)?;
     let body = strip_heading_prefix(&line);
-    let new_line = if level == 0 {
-        body.to_string()
+    // Check if the immediately following line is a Setext underline (`===` or `---`).
+    let mut replace_end = end;
+    if next_start > end
+        && next_start < doc.len()
+        && let Some((_, next_end, _, next_line)) = line_span(doc, next_start)
+    {
+        let t = next_line.trim();
+        if !t.is_empty() && (t.bytes().all(|b| b == b'=') || t.bytes().all(|b| b == b'-')) {
+            replace_end = next_end;
+        }
+    }
+    let (new_text, next_caret) = if level == 0 {
+        let delta = body.len() as i64 - line.len() as i64;
+        let c = ((caret as i64 + delta).max(start as i64)) as u64;
+        (body.to_string(), c)
+    } else if setext && (level == 1 || level == 2) {
+        let underline = if level == 1 { "===" } else { "---" };
+        let formatted = format!("{body}{newline}{underline}");
+        let delta = body.len() as i64 - line.len() as i64;
+        let c = ((caret as i64 + delta).max(start as i64)) as u64;
+        (formatted, c)
     } else {
-        format!("{} {body}", "#".repeat(usize::from(level)))
+        let formatted = format!("{} {body}", "#".repeat(usize::from(level)));
+        let delta = formatted.len() as i64 - line.len() as i64;
+        let c = ((caret as i64 + delta).max(start as i64)) as u64;
+        (formatted, c)
     };
-    if new_line == line {
+    let existing = doc.read(start..replace_end).ok()?;
+    if new_text == existing {
         return None;
     }
-    let delta = new_line.len() as i64 - line.len() as i64;
-    let next_caret = ((caret as i64 + delta).max(start as i64)) as u64;
     Some(EditPlan {
         base_version: doc.version(),
         edits: vec![Edit {
-            range: start..end,
-            text: new_line,
+            range: start..replace_end,
+            text: new_text,
         }],
         selection_after: Some((BytePos(next_caret), BytePos(next_caret))),
     })
@@ -130,7 +163,7 @@ pub fn toggle_line_prefix(doc: &Document, caret: u64, prefix: &str) -> Option<Ed
     })
 }
 
-/// Toggles `- [ ] ` <-> `- [x] ` on a task list line.
+/// Toggles `- [ ] ` / `* [ ] ` / `+ [ ] ` <-> checked on a task list line.
 pub fn toggle_task_status(doc: &Document, caret: u64) -> Option<EditPlan> {
     let (start, end, line) = line_bounds(doc, caret)?;
     let indent_len = line
@@ -139,13 +172,29 @@ pub fn toggle_task_status(doc: &Document, caret: u64) -> Option<EditPlan> {
         .count();
     let indent = &line[..indent_len];
     let rest = &line[indent_len..];
-    let new_line = if let Some(after) = rest.strip_prefix("- [ ] ") {
-        format!("{indent}- [x] {after}")
+    let new_line = if let Some(after) = rest
+        .strip_prefix("- [ ] ")
+        .map(|a| ('-', a))
+        .or_else(|| rest.strip_prefix("* [ ] ").map(|a| ('*', a)))
+        .or_else(|| rest.strip_prefix("+ [ ] ").map(|a| ('+', a)))
+    {
+        format!("{indent}{} [x] {}", after.0, after.1)
     } else {
-        let after = rest
+        let (bullet, after) = rest
             .strip_prefix("- [x] ")
-            .or_else(|| rest.strip_prefix("- [X] "))?;
-        format!("{indent}- [ ] {after}")
+            .or_else(|| rest.strip_prefix("- [X] "))
+            .map(|a| ('-', a))
+            .or_else(|| {
+                rest.strip_prefix("* [x] ")
+                    .or_else(|| rest.strip_prefix("* [X] "))
+                    .map(|a| ('*', a))
+            })
+            .or_else(|| {
+                rest.strip_prefix("+ [x] ")
+                    .or_else(|| rest.strip_prefix("+ [X] "))
+                    .map(|a| ('+', a))
+            })?;
+        format!("{indent}{bullet} [ ] {after}")
     };
     Some(EditPlan {
         base_version: doc.version(),
@@ -155,6 +204,74 @@ pub fn toggle_task_status(doc: &Document, caret: u64) -> Option<EditPlan> {
         }],
         selection_after: Some((BytePos(caret), BytePos(caret))),
     })
+}
+
+/// Returns true if the line at `caret` is a task list item.
+pub fn is_task_list_line(doc: &Document, caret: u64) -> bool {
+    let Some((_, _, line)) = line_bounds(doc, caret) else {
+        return false;
+    };
+    let rest = line.trim_start_matches([' ', '\t']);
+    [
+        "- [ ] ", "- [x] ", "- [X] ", "* [ ] ", "* [x] ", "* [X] ", "+ [ ] ", "+ [x] ", "+ [X] ",
+    ]
+    .iter()
+    .any(|m| rest.starts_with(m))
+}
+
+/// Returns true if the line at `caret` is an ordered, unordered, or task list item.
+pub fn is_list_line(doc: &Document, caret: u64) -> bool {
+    let Some((_, _, line)) = line_bounds(doc, caret) else {
+        return false;
+    };
+    let rest = line.trim_start_matches([' ', '\t']);
+    if rest.starts_with("- ") || rest.starts_with("* ") || rest.starts_with("+ ") {
+        return true;
+    }
+    let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    digits > 0
+        && matches!(rest.as_bytes().get(digits), Some(b'.' | b')'))
+        && rest.as_bytes().get(digits + 1) == Some(&b' ')
+}
+
+/// Computes the marker width of a list line (`- ` => 2, `1. ` => 3, `10. ` => 4) for aligned indentation.
+fn list_marker_width(line: &str) -> Option<u8> {
+    let rest = line.trim_start_matches([' ', '\t']);
+    if rest.starts_with("- ") || rest.starts_with("* ") || rest.starts_with("+ ") {
+        return Some(2);
+    }
+    let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 0
+        && matches!(rest.as_bytes().get(digits), Some(b'.' | b')'))
+        && rest.as_bytes().get(digits + 1) == Some(&b' ')
+    {
+        return Some((digits + 2).min(8) as u8);
+    }
+    None
+}
+
+/// Indents or outdents the current line, optionally aligning to the preceding list item's marker column.
+pub fn indent_line_aligned(
+    doc: &Document,
+    caret: u64,
+    indent_size: u8,
+    align_list_indent: bool,
+    outdent: bool,
+) -> Option<EditPlan> {
+    let spaces = if align_list_indent {
+        let (start, _, line) = line_bounds(doc, caret)?;
+        list_marker_width(&line)
+            .or_else(|| {
+                (start > 0)
+                    .then(|| line_bounds(doc, start.saturating_sub(1)))
+                    .flatten()
+                    .and_then(|(_, _, prev)| list_marker_width(&prev))
+            })
+            .unwrap_or(indent_size)
+    } else {
+        indent_size
+    };
+    indent_line(doc, caret, spaces, outdent)
 }
 
 /// Indents or outdents the current line by `indent_size` spaces.
@@ -559,7 +676,9 @@ pub fn smart_preview_backspace(
     let rest_start = start + indent_len as u64;
 
     // 2. Task list item at visual offset 0 (`- [ ] |item` -> `- |item`)
-    for marker in ["- [ ] ", "- [x] ", "- [X] ", "* [ ] ", "* [x] "] {
+    for marker in [
+        "- [ ] ", "- [x] ", "- [X] ", "* [ ] ", "* [x] ", "* [X] ", "+ [ ] ", "+ [x] ", "+ [X] ",
+    ] {
         if rest.starts_with(marker) && caret == rest_start + marker.len() as u64 {
             let remove_start = rest_start + 2; // keep `- `
             let remove_end = rest_start + marker.len() as u64;
@@ -702,8 +821,10 @@ pub fn smart_list_enter(doc: &Document, caret: u64, newline: &str) -> Option<Edi
     let indent = &line[..indent_len];
     let rest = &line[indent_len..];
 
-    // Task list: `- [ ] `, `- [x] `, `- [X] `
-    for marker in ["- [ ] ", "- [x] ", "- [X] ", "* [ ] ", "* [x] "] {
+    // Task list: `- [ ] `, `- [x] `, `- [X] `, `* [ ] `, `+ [ ] `
+    for marker in [
+        "- [ ] ", "- [x] ", "- [X] ", "* [ ] ", "* [x] ", "* [X] ", "+ [ ] ", "+ [x] ", "+ [X] ",
+    ] {
         if let Some(content) = rest.strip_prefix(marker) {
             if content.trim().is_empty() && caret == end {
                 return Some(EditPlan {

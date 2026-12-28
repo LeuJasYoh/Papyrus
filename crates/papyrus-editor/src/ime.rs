@@ -108,6 +108,49 @@ impl Editor {
         Some(self.to_utf16(range.start)?..self.to_utf16(range.end)?)
     }
 
+    fn try_emoji_autocomplete(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.emoji_autocomplete || text != ":" || !self.range().is_empty() {
+            return false;
+        }
+        let caret = self.caret;
+        let win_start = caret.saturating_sub(32);
+        let Ok((actual, slice)) = self.document.read_window(win_start..caret) else {
+            return false;
+        };
+        let rel_end = (caret - actual.start) as usize;
+        let before = &slice[..rel_end];
+        let Some(open_rel) = before.rfind(':') else {
+            return false;
+        };
+        let code = &before[open_rel + 1..];
+        if code.is_empty()
+            || !code
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'+')
+        {
+            return false;
+        }
+        let Some(emoji) = lookup_emoji_shortcode(code) else {
+            return false;
+        };
+        let replace_start = actual.start + open_rel as u64;
+        let next = replace_start + emoji.len() as u64;
+        let plan = papyrus_core::EditPlan {
+            base_version: self.document.version(),
+            edits: vec![papyrus_core::Edit {
+                range: replace_start..caret,
+                text: emoji.to_string(),
+            }],
+            selection_after: Some((papyrus_core::BytePos(next), papyrus_core::BytePos(next))),
+        };
+        self.apply_edit_plan(plan, window, cx).is_ok()
+    }
+
     fn next_char_at(&self, pos: u64) -> Option<char> {
         if pos >= self.document.len() {
             return None;
@@ -263,7 +306,8 @@ impl EntityInputHandler for Editor {
             && !self.read_only
             && self.document.is_writable()
             && range == self.range()
-            && self.try_auto_pair(text, window, cx)
+            && (self.try_emoji_autocomplete(text, window, cx)
+                || self.try_auto_pair(text, window, cx))
         {
             return;
         }
@@ -355,5 +399,48 @@ impl EntityInputHandler for Editor {
     }
     fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
         self.to_utf16(self.display_len())
+    }
+}
+
+fn lookup_emoji_shortcode(code: &str) -> Option<&'static str> {
+    match code.to_ascii_lowercase().as_str() {
+        "smile" | "grinning" => Some("😄"),
+        "wink" => Some("😉"),
+        "blush" => Some("😊"),
+        "heart" => Some("❤️"),
+        "thumbsup" | "+1" => Some("👍"),
+        "thumbsdown" | "-1" => Some("👎"),
+        "check" | "white_check_mark" => Some("✅"),
+        "x" | "cross" => Some("❌"),
+        "warning" => Some("⚠️"),
+        "info" => Some("ℹ️"),
+        "bulb" | "idea" => Some("💡"),
+        "fire" => Some("🔥"),
+        "star" => Some("⭐"),
+        "sparkles" => Some("✨"),
+        "rocket" => Some("🚀"),
+        "tada" | "party" => Some("🎉"),
+        "memo" | "note" => Some("📝"),
+        "book" => Some("📖"),
+        "bookmark" => Some("🔖"),
+        "pin" | "pushpin" => Some("📌"),
+        "link" => Some("🔗"),
+        "lock" => Some("🔒"),
+        "key" => Some("🔑"),
+        "bug" => Some("🐛"),
+        "wrench" => Some("🔧"),
+        "gear" => Some("⚙️"),
+        "clock" => Some("🕒"),
+        "calendar" => Some("📅"),
+        "folder" => Some("📁"),
+        "page" => Some("📄"),
+        "thinking" => Some("🤔"),
+        "ok" => Some("👌"),
+        "100" => Some("💯"),
+        "clap" => Some("👏"),
+        "wave" => Some("👋"),
+        "coffee" => Some("☕"),
+        "eyes" => Some("👀"),
+        _ => None,
     }
 }

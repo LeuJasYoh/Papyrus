@@ -231,6 +231,14 @@ pub struct MathDiagnosticEntry {
     pub message: String,
 }
 
+/// Source-ranged spelling issue computed off-thread via Windows `ISpellChecker`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpellingIssueSpan {
+    pub range: Range<u64>,
+    pub word: String,
+    pub suggestions: Vec<String>,
+}
+
 pub struct Editor {
     pub document: Document,
     pub path: Option<std::path::PathBuf>,
@@ -239,11 +247,17 @@ pub struct Editor {
     pub custom_font_size: Option<u8>,
     pub zoom_by_ctrl_wheel: bool,
     pub indent_size: u8,
+    pub align_list_indent: bool,
     pub auto_pair_brackets: bool,
     pub auto_pair_markdown: bool,
+    pub emoji_autocomplete: bool,
+    pub auto_expand_simple_blocks: bool,
+    pub heading_style: papyrus_config::HeadingStyle,
     pub line_wise_copy_cut: bool,
     pub copy_markdown_by_default: bool,
     pub dialect: papyrus_config::DialectOptions,
+    spelling_issues: Vec<SpellingIssueSpan>,
+    spelling_version: Option<(u64, u64)>,
     grid: grid::Grids,
     shapes: layout::ShapeCache,
     pending_rectangle: Option<(u64, u64, u64)>,
@@ -297,11 +311,17 @@ impl Editor {
             custom_font_size: None,
             zoom_by_ctrl_wheel: true,
             indent_size: 2,
+            align_list_indent: false,
             auto_pair_brackets: false,
             auto_pair_markdown: false,
+            emoji_autocomplete: false,
+            auto_expand_simple_blocks: false,
+            heading_style: papyrus_config::HeadingStyle::Atx,
             line_wise_copy_cut: false,
             copy_markdown_by_default: false,
             dialect: papyrus_config::AppSettings::default().dialect,
+            spelling_issues: Vec::new(),
+            spelling_version: None,
             grid: Default::default(),
             shapes: Default::default(),
             pending_rectangle: None,
@@ -377,6 +397,8 @@ impl Editor {
         self.horizontal = px(0.);
         self.composition = None;
         self.rows.clear();
+        self.spelling_issues.clear();
+        self.spelling_version = None;
         self.link_target = None;
         self.follow_caret = true;
         self.changed(window, cx);
@@ -435,6 +457,80 @@ impl Editor {
 
     pub fn is_composing(&self) -> bool {
         self.composition.is_some()
+    }
+    pub fn is_in_table(&self) -> bool {
+        self.active_grid().is_some()
+    }
+    pub fn is_in_code_block(&self) -> bool {
+        self.code_block_at(self.caret).is_some()
+    }
+    pub fn is_in_list(&self) -> bool {
+        format_ops::is_list_line(&self.document, self.caret)
+    }
+    pub fn is_in_task_list(&self) -> bool {
+        format_ops::is_task_list_line(&self.document, self.caret)
+    }
+    pub fn is_on_link(&self) -> bool {
+        let Some((_, _, proj)) = &self.parsed else {
+            return false;
+        };
+        let pos = self.caret;
+        let idx = proj.blocks.partition_point(|b| b.source.end <= pos);
+        proj.blocks.get(idx).is_some_and(|b| {
+            b.links()
+                .any(|l| !l.is_image && l.source.start <= pos && pos <= l.source.end)
+        })
+    }
+    pub fn is_on_image(&self) -> bool {
+        let Some((_, _, proj)) = &self.parsed else {
+            return false;
+        };
+        let pos = self.caret;
+        let idx = proj.blocks.partition_point(|b| b.source.end <= pos);
+        proj.blocks.get(idx).is_some_and(|b| {
+            b.links()
+                .any(|l| l.is_image && l.source.start <= pos && pos <= l.source.end)
+        })
+    }
+    pub fn set_spelling_issues(
+        &mut self,
+        version: (u64, u64),
+        issues: Vec<SpellingIssueSpan>,
+        cx: &mut Context<Self>,
+    ) {
+        self.spelling_version = Some(version);
+        self.spelling_issues = issues;
+        cx.notify();
+    }
+    pub fn clear_spelling_issues(&mut self, cx: &mut Context<Self>) {
+        if !self.spelling_issues.is_empty() || self.spelling_version.is_some() {
+            self.spelling_issues.clear();
+            self.spelling_version = None;
+            cx.notify();
+        }
+    }
+    pub fn spelling_issues(&self) -> &[SpellingIssueSpan] {
+        if self.spelling_version == Some((self.document.version(), self.document.content_id())) {
+            &self.spelling_issues
+        } else {
+            &[]
+        }
+    }
+    pub fn spelling_issue_at_caret(&self) -> Option<&SpellingIssueSpan> {
+        let pos = self.caret;
+        self.spelling_issues()
+            .iter()
+            .find(|issue| issue.range.start <= pos && pos <= issue.range.end)
+    }
+    pub fn replace_spelling_issue(
+        &mut self,
+        range: Range<u64>,
+        replacement: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> std::io::Result<()> {
+        let end = range.start + replacement.len() as u64;
+        self.replace_range_undoable(range, replacement, end, window, cx)
     }
     pub fn caret_offset(&self) -> u64 {
         self.caret

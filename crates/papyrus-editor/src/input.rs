@@ -158,7 +158,10 @@ impl Render for Editor {
                     && e.copy_selection(c)
                     && !e.grid_delete(w, c)
                 {
-                    e.update_text(e.range(), "", w, c);
+                    let cut_range = e.effective_cut_range();
+                    if !cut_range.is_empty() {
+                        e.update_text(cut_range, "", w, c);
+                    }
                 }
             }))
             .on_action(cx.listener(|e: &mut Self, _: &Paste, w, c| {

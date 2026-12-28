@@ -9,7 +9,9 @@ use gpui::{
     Window, div, prelude::*, px, rgb,
 };
 use papyrus_config::{
-    DefaultLineEnding, DropAction, ImageInsertAction, SettingsMutation, StartupAction, UiLanguage,
+    DefaultLineEnding, DropAction, FileFilterMode, HeadingStyle, ImageInsertAction,
+    OrderedListStyle, SettingsMutation, SpellCheckMode, StartupAction, UiLanguage,
+    UnorderedListStyle,
 };
 use papyrus_core::Document;
 use papyrus_theme::{ThemeId, ViewZoom};
@@ -292,10 +294,28 @@ impl Papyrus {
             DropAction::InsertLink => "插入文件 / 文件夹链接",
         };
 
+        let is_en = self.lang() == papyrus_commands::ResolvedLang::En;
+        let cat_label = |c: PrefCategory, zh: &'static str| -> &'static str {
+            if !is_en {
+                return zh;
+            }
+            match c {
+                PrefCategory::Files => "Files",
+                PrefCategory::Editor => "Editor",
+                PrefCategory::Image => "Image",
+                PrefCategory::Markdown => "Markdown",
+                PrefCategory::Export => "Export",
+                PrefCategory::Appearance => "Appearance",
+                PrefCategory::General => "General",
+            }
+        };
         let cat_title = PrefCategory::ALL
             .into_iter()
             .find(|(c, _)| *c == cat)
-            .map_or("偏好设置", |(_, label)| label);
+            .map_or(
+                if is_en { "Preferences" } else { "偏好设置" },
+                |(c, label)| cat_label(c, label),
+            );
 
         let sections: Vec<AnyElement> = match cat {
             PrefCategory::Files => {
@@ -619,21 +639,77 @@ impl Papyrus {
                     ),
                     make_section(
                         "文件树 / 文件库",
-                        "hidden 隐藏文件 文件树 文件库",
+                        "hidden filter 隐藏文件 过滤 文件树 文件库",
                         None,
-                        vec![check_row(
-                            "pref-hidden-files",
-                            "显示隐藏的文件夹 / 文件",
-                            self.settings.show_hidden_files,
-                            false,
-                            Box::new(|this, _, c| {
-                                let next = !this.settings.show_hidden_files;
-                                this.apply_pref_mutation(
-                                    SettingsMutation::SetShowHiddenFiles(next),
-                                    c,
-                                );
-                            }),
-                        )],
+                        vec![
+                            check_row(
+                                "pref-hidden-files",
+                                "显示隐藏的文件夹 / 文件",
+                                self.settings.show_hidden_files,
+                                false,
+                                Box::new(|this, _, c| {
+                                    let next = !this.settings.show_hidden_files;
+                                    this.apply_pref_mutation(
+                                        SettingsMutation::SetShowHiddenFiles(next),
+                                        c,
+                                    );
+                                }),
+                            ),
+                            labeled_select(
+                                "文件过滤规则",
+                                select_box(
+                                    "dd-tree-filter",
+                                    match self.settings.tree_file_filter_mode {
+                                        FileFilterMode::Supported => "支持的文档 (.md / .txt 等)",
+                                        FileFilterMode::All => "全部文件",
+                                        FileFilterMode::Custom => "仅 Markdown (.md / .markdown)",
+                                    },
+                                    vec![
+                                        (
+                                            "支持的文档 (.md / .txt 等)",
+                                            self.settings.tree_file_filter_mode
+                                                == FileFilterMode::Supported,
+                                            Box::new(|this, _, c| {
+                                                this.settings.tree_file_filter_mode =
+                                                    FileFilterMode::Supported;
+                                                this.persist_settings();
+                                                this.rescan(c);
+                                                c.notify();
+                                            }),
+                                        ),
+                                        (
+                                            "全部文件",
+                                            self.settings.tree_file_filter_mode
+                                                == FileFilterMode::All,
+                                            Box::new(|this, _, c| {
+                                                this.settings.tree_file_filter_mode =
+                                                    FileFilterMode::All;
+                                                this.persist_settings();
+                                                this.rescan(c);
+                                                c.notify();
+                                            }),
+                                        ),
+                                        (
+                                            "仅 Markdown (.md / .markdown)",
+                                            self.settings.tree_file_filter_mode
+                                                == FileFilterMode::Custom,
+                                            Box::new(|this, _, c| {
+                                                this.settings.tree_file_filter_mode =
+                                                    FileFilterMode::Custom;
+                                                this.settings.tree_file_filter_patterns = vec![
+                                                    "md".into(),
+                                                    "markdown".into(),
+                                                    "mdx".into(),
+                                                ];
+                                                this.persist_settings();
+                                                this.rescan(c);
+                                                c.notify();
+                                            }),
+                                        ),
+                                    ],
+                                ),
+                            ),
+                        ],
                     ),
                 ]
                 .into_iter()
@@ -686,8 +762,7 @@ impl Papyrus {
                                 Box::new(|this, _, c| {
                                     this.settings.align_list_indent =
                                         !this.settings.align_list_indent;
-                                    this.persist_settings();
-                                    c.notify();
+                                    this.sync_all_editors_and_persist(c);
                                 }),
                             ),
                         ],
@@ -727,8 +802,7 @@ impl Papyrus {
                                 Box::new(|this, _, c| {
                                     this.settings.emoji_autocomplete =
                                         !this.settings.emoji_autocomplete;
-                                    this.persist_settings();
-                                    c.notify();
+                                    this.sync_all_editors_and_persist(c);
                                 }),
                             ),
                         ],
@@ -745,8 +819,7 @@ impl Papyrus {
                             Box::new(|this, _, c| {
                                 this.settings.auto_expand_simple_blocks =
                                     !this.settings.auto_expand_simple_blocks;
-                                this.persist_settings();
-                                c.notify();
+                                this.sync_all_editors_and_persist(c);
                             }),
                         )],
                     ),
@@ -808,6 +881,69 @@ impl Papyrus {
                             ],
                         )],
                     ),
+                    make_section(
+                        "拼写检查",
+                        "spell check 拼写检查 英文 语法",
+                        Some("调用 Windows 原生 ISpellChecker，右键下划线单词可替换"),
+                        vec![
+                            select_box(
+                                "dd-spellcheck",
+                                match self.settings.spell_check_mode {
+                                    SpellCheckMode::Disabled => "关闭拼写检查",
+                                    SpellCheckMode::AutoByLanguage => "自动检测（按系统语言包）",
+                                    SpellCheckMode::FixedLanguage => "固定英文 (en-US)",
+                                },
+                                vec![
+                                    (
+                                        "关闭拼写检查",
+                                        self.settings.spell_check_mode == SpellCheckMode::Disabled,
+                                        Box::new(|this, _, c| {
+                                            this.settings.spell_check_mode =
+                                                SpellCheckMode::Disabled;
+                                            this.editor
+                                                .update(c, |e, cx| e.clear_spelling_issues(cx));
+                                            this.persist_settings();
+                                            c.notify();
+                                        }),
+                                    ),
+                                    (
+                                        "自动检测（按系统语言包）",
+                                        self.settings.spell_check_mode
+                                            == SpellCheckMode::AutoByLanguage,
+                                        Box::new(|this, _, c| {
+                                            this.settings.spell_check_mode =
+                                                SpellCheckMode::AutoByLanguage;
+                                            this.persist_settings();
+                                            c.notify();
+                                        }),
+                                    ),
+                                    (
+                                        "固定英文 (en-US)",
+                                        self.settings.spell_check_mode
+                                            == SpellCheckMode::FixedLanguage,
+                                        Box::new(|this, _, c| {
+                                            this.settings.spell_check_mode =
+                                                SpellCheckMode::FixedLanguage;
+                                            this.persist_settings();
+                                            c.notify();
+                                        }),
+                                    ),
+                                ],
+                            ),
+                            div()
+                                .pt_1()
+                                .flex()
+                                .child(action_btn(
+                                    "pref-run-spellcheck",
+                                    "立即检查当前文档",
+                                    Box::new(|this, w, c| {
+                                        this.close_preferences(w, c);
+                                        this.run_spell_check(w, c);
+                                    }),
+                                ))
+                                .into_any_element(),
+                        ],
+                    ),
                 ]
                 .into_iter()
                 .flatten()
@@ -821,15 +957,10 @@ impl Papyrus {
                     ImageInsertAction::CopyToPerFileAssetsDir => {
                         "复制图片到 ./${filename}.assets 文件夹"
                     }
-                    ImageInsertAction::CopyToCustomFolder
-                    | ImageInsertAction::MoveToCustomFolder => "复制到指定路径",
+                    ImageInsertAction::CopyToCustomFolder => "复制到指定路径",
+                    ImageInsertAction::MoveToCustomFolder => "移动到指定路径",
                 };
-                [
-                    make_section(
-                        "插入图片时",
-                        "image insert assets 复制 本地 网络 图片",
-                        None,
-                        vec![
+                let mut img_controls = vec![
                             select_box(
                                 "dd-img-action",
                                 img_action_label,
@@ -878,33 +1009,77 @@ impl Papyrus {
                                             c.notify();
                                         }),
                                     ),
+                                    (
+                                        "复制到指定路径",
+                                        self.settings.image_insert_action
+                                            == ImageInsertAction::CopyToCustomFolder,
+                                        Box::new(|this, _, c| {
+                                            this.settings.image_insert_action =
+                                                ImageInsertAction::CopyToCustomFolder;
+                                            this.persist_settings();
+                                            c.notify();
+                                        }),
+                                    ),
+                                    (
+                                        "移动到指定路径",
+                                        self.settings.image_insert_action
+                                            == ImageInsertAction::MoveToCustomFolder,
+                                        Box::new(|this, _, c| {
+                                            this.settings.image_insert_action =
+                                                ImageInsertAction::MoveToCustomFolder;
+                                            this.persist_settings();
+                                            c.notify();
+                                        }),
+                                    ),
                                 ],
                             ),
-                            check_row(
-                                "pref-img-local",
-                                "对本地位置的图片应用上述规则",
-                                self.settings.apply_image_rule_to_local,
-                                false,
-                                Box::new(|this, _, c| {
-                                    this.settings.apply_image_rule_to_local =
-                                        !this.settings.apply_image_rule_to_local;
-                                    this.persist_settings();
-                                    c.notify();
-                                }),
-                            ),
-                            check_row(
-                                "pref-img-web",
-                                "对网络位置的图片应用上述规则",
-                                self.settings.apply_image_rule_to_web,
-                                false,
-                                Box::new(|this, _, c| {
-                                    this.settings.apply_image_rule_to_web =
-                                        !this.settings.apply_image_rule_to_web;
-                                    this.persist_settings();
-                                    c.notify();
-                                }),
-                            ),
-                        ],
+                ];
+                if self.settings.is_custom_image_folder_visible() {
+                    let cur_dir = self.settings.custom_image_folder.clone();
+                    img_controls.push(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().text_xs().text_color(muted).truncate().child(cur_dir))
+                            .child(action_btn(
+                                "pref-pick-img-dir",
+                                "选择目录…",
+                                Box::new(|this, w, c| this.choose_custom_image_folder_dialog(w, c)),
+                            ))
+                            .into_any_element(),
+                    );
+                }
+                img_controls.push(check_row(
+                    "pref-img-local",
+                    "对本地位置的图片应用上述规则",
+                    self.settings.apply_image_rule_to_local,
+                    false,
+                    Box::new(|this, _, c| {
+                        this.settings.apply_image_rule_to_local =
+                            !this.settings.apply_image_rule_to_local;
+                        this.persist_settings();
+                        c.notify();
+                    }),
+                ));
+                img_controls.push(check_row(
+                    "pref-img-web",
+                    "对网络位置的图片应用上述规则",
+                    self.settings.apply_image_rule_to_web,
+                    false,
+                    Box::new(|this, _, c| {
+                        this.settings.apply_image_rule_to_web =
+                            !this.settings.apply_image_rule_to_web;
+                        this.persist_settings();
+                        c.notify();
+                    }),
+                ));
+                [
+                    make_section(
+                        "插入图片时",
+                        "image insert assets 复制 本地 网络 图片",
+                        None,
+                        img_controls,
                     ),
                     make_section(
                         "图片语法偏好",
@@ -1079,6 +1254,111 @@ impl Papyrus {
                         ),
                     ],
                 ),
+                make_section(
+                    "标题与列表语法样式",
+                    "heading list atx setext ul ol 标题 无序列表 有序列表 样式",
+                    None,
+                    vec![
+                        labeled_select(
+                            "标题样式",
+                            select_box(
+                                "dd-heading-style",
+                                match self.settings.heading_style {
+                                    HeadingStyle::Atx => "ATX 风格 (# 标题)",
+                                    HeadingStyle::Setext => "Setext 风格 (=== / ---)",
+                                },
+                                vec![
+                                    (
+                                        "ATX 风格 (# 标题)",
+                                        self.settings.heading_style == HeadingStyle::Atx,
+                                        Box::new(|this, _, c| {
+                                            this.settings.heading_style = HeadingStyle::Atx;
+                                            this.sync_all_editors_and_persist(c);
+                                        }),
+                                    ),
+                                    (
+                                        "Setext 风格 (=== / ---)",
+                                        self.settings.heading_style == HeadingStyle::Setext,
+                                        Box::new(|this, _, c| {
+                                            this.settings.heading_style = HeadingStyle::Setext;
+                                            this.sync_all_editors_and_persist(c);
+                                        }),
+                                    ),
+                                ],
+                            ),
+                        ),
+                        labeled_select(
+                            "无序列表符号",
+                            select_box(
+                                "dd-ul-style",
+                                match self.settings.ul_style {
+                                    UnorderedListStyle::Dash => "连字符 (- )",
+                                    UnorderedListStyle::Asterisk => "星号 (* )",
+                                    UnorderedListStyle::Plus => "加号 (+ )",
+                                },
+                                vec![
+                                    (
+                                        "连字符 (- )",
+                                        self.settings.ul_style == UnorderedListStyle::Dash,
+                                        Box::new(|this, _, c| {
+                                            this.settings.ul_style = UnorderedListStyle::Dash;
+                                            this.persist_settings();
+                                            c.notify();
+                                        }),
+                                    ),
+                                    (
+                                        "星号 (* )",
+                                        self.settings.ul_style == UnorderedListStyle::Asterisk,
+                                        Box::new(|this, _, c| {
+                                            this.settings.ul_style = UnorderedListStyle::Asterisk;
+                                            this.persist_settings();
+                                            c.notify();
+                                        }),
+                                    ),
+                                    (
+                                        "加号 (+ )",
+                                        self.settings.ul_style == UnorderedListStyle::Plus,
+                                        Box::new(|this, _, c| {
+                                            this.settings.ul_style = UnorderedListStyle::Plus;
+                                            this.persist_settings();
+                                            c.notify();
+                                        }),
+                                    ),
+                                ],
+                            ),
+                        ),
+                        labeled_select(
+                            "有序列表符号",
+                            select_box(
+                                "dd-ol-style",
+                                match self.settings.ol_style {
+                                    OrderedListStyle::Dot => "点号 (1. )",
+                                    OrderedListStyle::Paren => "右括号 (1) )",
+                                },
+                                vec![
+                                    (
+                                        "点号 (1. )",
+                                        self.settings.ol_style == OrderedListStyle::Dot,
+                                        Box::new(|this, _, c| {
+                                            this.settings.ol_style = OrderedListStyle::Dot;
+                                            this.persist_settings();
+                                            c.notify();
+                                        }),
+                                    ),
+                                    (
+                                        "右括号 (1) )",
+                                        self.settings.ol_style == OrderedListStyle::Paren,
+                                        Box::new(|this, _, c| {
+                                            this.settings.ol_style = OrderedListStyle::Paren;
+                                            this.persist_settings();
+                                            c.notify();
+                                        }),
+                                    ),
+                                ],
+                            ),
+                        ),
+                    ],
+                ),
             ]
             .into_iter()
             .flatten()
@@ -1092,13 +1372,47 @@ impl Papyrus {
                 [
                     make_section(
                         "导出格式",
-                        "export pandoc pdf html docx epub 导出",
+                        "export pandoc pdf html docx epub 导出 路径",
                         None,
                         vec![
                             div()
                                 .text_xs()
                                 .text_color(muted)
                                 .child("原生内置 HTML、HTML (无样式) 与 PDF 导出；本机安装 Pandoc (≥ 2.0) 后支持 DOCX / EPUB / LaTeX / ODT / RTF 等更多格式。")
+                                .into_any_element(),
+                            div()
+                                .pt_1()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .truncate()
+                                        .child(if self.settings.export.pandoc_path.trim().is_empty() {
+                                            "Pandoc 路径：自动从 PATH 查找".to_string()
+                                        } else {
+                                            format!("Pandoc：{}", self.settings.export.pandoc_path)
+                                        }),
+                                )
+                                .child(action_btn(
+                                    "pref-pick-pandoc",
+                                    "指定 Pandoc…",
+                                    Box::new(|this, w, c| this.choose_pandoc_path_dialog(w, c)),
+                                ))
+                                .when(!self.settings.export.pandoc_path.trim().is_empty(), |d| {
+                                    d.child(action_btn(
+                                        "pref-clear-pandoc",
+                                        "恢复默认",
+                                        Box::new(|this, _, c| {
+                                            this.settings.export.pandoc_path.clear();
+                                            this.persist_settings();
+                                            c.notify();
+                                        }),
+                                    ))
+                                })
                                 .into_any_element(),
                         ],
                     ),
@@ -1192,14 +1506,27 @@ impl Papyrus {
                                     .cursor_pointer()
                                     .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
                                     .child(SharedString::from(id.display_name_zh()))
-                                    .on_click(cx.listener(move |this, _, _, c| {
-                                        this.select_theme(id, c);
+                                    .on_click(cx.listener(move |this, _, w, c| {
+                                        this.select_theme(id, w, c);
                                         this.prefs_panel
                                             .search_input
                                             .update(c, |e, cx| e.set_theme(id, cx));
                                     }))
                             }))
                             .into_any_element(),
+                        check_row(
+                            "pref-separate-dark-theme",
+                            "系统深色模式下单独记住深色主题",
+                            self.settings.use_separate_dark_theme,
+                            false,
+                            Box::new(|this, _, c| {
+                                let next = !this.settings.use_separate_dark_theme;
+                                this.apply_pref_mutation(
+                                    SettingsMutation::SetUseSeparateDarkTheme(next),
+                                    c,
+                                );
+                            }),
+                        ),
                     ],
                 ),
                 make_section(
@@ -1331,7 +1658,7 @@ impl Papyrus {
                     make_section(
                         "语言",
                         "language zh en 中文 english 语言",
-                        Some("（重启后生效）"),
+                        Some("更改后即时生效"),
                         vec![select_box(
                             "dd-lang",
                             lang_label,
@@ -1368,6 +1695,189 @@ impl Papyrus {
                                 ),
                             ],
                         )],
+                    ),
+                    make_section(
+                        "自定义快捷键",
+                        "shortcut keybinding 快捷键 键位 自定义",
+                        Some("修改后立即生效并持久保存"),
+                        vec![
+                            labeled_select(
+                                "工作区全文搜索",
+                                select_box(
+                                    "dd-kb-search",
+                                    match self
+                                        .settings
+                                        .custom_keybindings
+                                        .get("view.search")
+                                        .map(String::as_str)
+                                    {
+                                        Some("ctrl-alt-f") => "Ctrl+Alt+F",
+                                        Some("f4") => "F4",
+                                        _ => "默认 (Ctrl+Shift+F / Ctrl+Alt+F)",
+                                    },
+                                    vec![
+                                        (
+                                            "默认 (Ctrl+Shift+F / Ctrl+Alt+F)",
+                                            !self
+                                                .settings
+                                                .custom_keybindings
+                                                .contains_key("view.search"),
+                                            Box::new(|this, _, c| {
+                                                this.settings
+                                                    .custom_keybindings
+                                                    .remove("view.search");
+                                                crate::bind_all_keybindings(
+                                                    &this.settings.custom_keybindings,
+                                                    c,
+                                                );
+                                                this.persist_settings();
+                                                c.notify();
+                                            }),
+                                        ),
+                                        (
+                                            "Ctrl+Alt+F",
+                                            self.settings.custom_keybindings.get("view.search")
+                                                .map(String::as_str)
+                                                == Some("ctrl-alt-f"),
+                                            Box::new(|this, _, c| {
+                                                this.settings.custom_keybindings.insert(
+                                                    "view.search".into(),
+                                                    "ctrl-alt-f".into(),
+                                                );
+                                                crate::bind_all_keybindings(
+                                                    &this.settings.custom_keybindings,
+                                                    c,
+                                                );
+                                                this.persist_settings();
+                                                c.notify();
+                                            }),
+                                        ),
+                                        (
+                                            "F4",
+                                            self.settings.custom_keybindings.get("view.search")
+                                                .map(String::as_str)
+                                                == Some("f4"),
+                                            Box::new(|this, _, c| {
+                                                this.settings
+                                                    .custom_keybindings
+                                                    .insert("view.search".into(), "f4".into());
+                                                crate::bind_all_keybindings(
+                                                    &this.settings.custom_keybindings,
+                                                    c,
+                                                );
+                                                this.persist_settings();
+                                                c.notify();
+                                            }),
+                                        ),
+                                    ],
+                                ),
+                            ),
+                            labeled_select(
+                                "源代码模式",
+                                select_box(
+                                    "dd-kb-source",
+                                    match self
+                                        .settings
+                                        .custom_keybindings
+                                        .get("view.source_mode")
+                                        .map(String::as_str)
+                                    {
+                                        Some("alt-s") => "Alt+S",
+                                        Some("f2") => "F2",
+                                        _ => "默认 (Ctrl+/)",
+                                    },
+                                    vec![
+                                        (
+                                            "默认 (Ctrl+/)",
+                                            !self
+                                                .settings
+                                                .custom_keybindings
+                                                .contains_key("view.source_mode"),
+                                            Box::new(|this, _, c| {
+                                                this.settings
+                                                    .custom_keybindings
+                                                    .remove("view.source_mode");
+                                                crate::bind_all_keybindings(
+                                                    &this.settings.custom_keybindings,
+                                                    c,
+                                                );
+                                                this.persist_settings();
+                                                c.notify();
+                                            }),
+                                        ),
+                                        (
+                                            "Alt+S",
+                                            self.settings
+                                                .custom_keybindings
+                                                .get("view.source_mode")
+                                                .map(String::as_str)
+                                                == Some("alt-s"),
+                                            Box::new(|this, _, c| {
+                                                this.settings.custom_keybindings.insert(
+                                                    "view.source_mode".into(),
+                                                    "alt-s".into(),
+                                                );
+                                                crate::bind_all_keybindings(
+                                                    &this.settings.custom_keybindings,
+                                                    c,
+                                                );
+                                                this.persist_settings();
+                                                c.notify();
+                                            }),
+                                        ),
+                                        (
+                                            "F2",
+                                            self.settings
+                                                .custom_keybindings
+                                                .get("view.source_mode")
+                                                .map(String::as_str)
+                                                == Some("f2"),
+                                            Box::new(|this, _, c| {
+                                                this.settings.custom_keybindings.insert(
+                                                    "view.source_mode".into(),
+                                                    "f2".into(),
+                                                );
+                                                crate::bind_all_keybindings(
+                                                    &this.settings.custom_keybindings,
+                                                    c,
+                                                );
+                                                this.persist_settings();
+                                                c.notify();
+                                            }),
+                                        ),
+                                    ],
+                                ),
+                            ),
+                            div()
+                                .pt_1()
+                                .flex()
+                                .gap_2()
+                                .child(action_btn(
+                                    "pref-open-shortcuts",
+                                    "查看快捷键一览",
+                                    Box::new(|this, w, c| {
+                                        this.close_preferences(w, c);
+                                        this.shortcuts_open = true;
+                                        c.notify();
+                                    }),
+                                ))
+                                .when(!self.settings.custom_keybindings.is_empty(), |d| {
+                                    d.child(action_btn(
+                                        "pref-reset-kb",
+                                        "恢复默认快捷键",
+                                        Box::new(|this, _, c| {
+                                            this.settings.custom_keybindings.clear();
+                                            crate::bind_all_keybindings(
+                                                &this.settings.custom_keybindings,
+                                                c,
+                                            );
+                                            this.persist_settings();
+                                            c.notify();
+                                        }),
+                                    ))
+                                })
+                                .into_any_element(),
+                        ],
                     ),
                     make_section(
                         "高级设置",
@@ -1409,7 +1919,7 @@ impl Papyrus {
                                             SettingsMutation::ResetToDefaults,
                                             c,
                                         );
-                                        this.select_theme(ThemeId::PapyrusTexFl, c);
+                                        this.select_theme(ThemeId::PapyrusTexFl, w, c);
                                         this.apply_zoom(ViewZoom::reset(), w, c);
                                     }),
                                 ))
@@ -1448,7 +1958,11 @@ impl Papyrus {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .child(div().text_base().text_color(fg).child("偏好设置"))
+                        .child(div().text_base().text_color(fg).child(if is_en {
+                            "Preferences"
+                        } else {
+                            "偏好设置"
+                        }))
                         .child(
                             div()
                                 .h_full()
@@ -1517,7 +2031,11 @@ impl Papyrus {
                                                     .text_xs()
                                                     .text_color(muted)
                                                     .cursor_text()
-                                                    .child("查找…")
+                                                    .child(if is_en {
+                                                        "Search…"
+                                                    } else {
+                                                        "查找…"
+                                                    })
                                                     .on_mouse_down(
                                                         gpui::MouseButton::Left,
                                                         cx.listener(|this, _, w, c| {
@@ -1589,7 +2107,7 @@ impl Papyrus {
                                                 .when(!selected, |d| {
                                                     d.hover(move |s| s.bg(hover_bg))
                                                 })
-                                                .child(SharedString::from(label))
+                                                .child(SharedString::from(cat_label(c_id, label)))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.prefs_panel.category = c_id;
                                                     this.prefs_panel.open_dropdown = None;

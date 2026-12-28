@@ -53,20 +53,48 @@ use resvg::{tiny_skia, usvg};
 
 use crate::export::{MAX_SVG_EXPORT_PIXELS, MAX_SVG_EXPORT_SIDE, looks_like_svg, rasterize_svg};
 
-/// A4 page width in PDF points (1/72 inch).
-const PAGE_W: f32 = 595.28;
-/// A4 page height in PDF points.
-const PAGE_H: f32 = 841.89;
+/// Page dimensions in PDF points (1/72 inch).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageSize {
+    pub width: f32,
+    pub height: f32,
+}
+
+impl PageSize {
+    pub const A4: Self = Self {
+        width: 595.28,
+        height: 841.89,
+    };
+    pub const LETTER: Self = Self {
+        width: 612.0,
+        height: 792.0,
+    };
+
+    pub fn from_name(name: &str) -> Self {
+        if name.trim().eq_ignore_ascii_case("letter") {
+            Self::LETTER
+        } else {
+            Self::A4
+        }
+    }
+
+    fn content_width(self) -> f32 {
+        self.width - 2.0 * MARGIN
+    }
+
+    fn content_bottom(self) -> f32 {
+        self.height - MARGIN
+    }
+
+    fn content_height(self) -> f32 {
+        self.content_bottom() - CONTENT_TOP
+    }
+}
+
 /// Page margin on all sides, in points (~2 cm).
 const MARGIN: f32 = 56.7;
-/// Usable content width.
-const CONTENT_W: f32 = PAGE_W - 2.0 * MARGIN;
 /// Top of the content area.
 const CONTENT_TOP: f32 = MARGIN;
-/// Bottom of the content area.
-const CONTENT_BOTTOM: f32 = PAGE_H - MARGIN;
-/// Full content height available on a fresh page.
-const CONTENT_H: f32 = CONTENT_BOTTOM - CONTENT_TOP;
 /// Rasterization scale (2.0 = 144 dpi).
 const RENDER_SCALE: f32 = 2.0;
 /// JPEG quality for page rasters.
@@ -162,6 +190,29 @@ pub fn export_with_options_cancellable<F>(
     target: &Path,
     dialect: &papyrus_config::DialectOptions,
     cancel: &AtomicBool,
+    on_progress: F,
+) -> io::Result<()>
+where
+    F: FnMut(usize, usize),
+{
+    export_with_paper_cancellable(
+        source,
+        document,
+        target,
+        dialect,
+        PageSize::A4,
+        cancel,
+        on_progress,
+    )
+}
+
+pub fn export_with_paper_cancellable<F>(
+    source: &str,
+    document: Option<&Path>,
+    target: &Path,
+    dialect: &papyrus_config::DialectOptions,
+    page_size: PageSize,
+    cancel: &AtomicBool,
     mut on_progress: F,
 ) -> io::Result<()>
 where
@@ -191,7 +242,7 @@ where
         .and_then(|doc| doc.parent())
         .and_then(|dir| fs::canonicalize(dir).ok());
 
-    let pages = paginate(&blocks, &mut measurer, doc_dir)?;
+    let pages = paginate(&blocks, &mut measurer, doc_dir, page_size)?;
     check_cancel(cancel)?;
 
     if target.exists() {
@@ -202,7 +253,7 @@ where
     }
     let total_pages = pages.len();
     on_progress(0, total_pages);
-    let mut pdf = StreamingPdf::create_temp_for(target)?;
+    let mut pdf = StreamingPdf::create_temp_for(target, page_size)?;
     let mut total: usize = 0;
     let mut done_pages: usize = 0;
     let options = measurer.options();
@@ -213,7 +264,7 @@ where
     if pages.len() <= 1 || batch_size <= 1 {
         for body in &pages {
             check_cancel(cancel)?;
-            let (jpeg, width, height) = render_page(body, options)?;
+            let (jpeg, width, height) = render_page(body, options, page_size)?;
             total = total.saturating_add(jpeg.len());
             if total > MAX_PDF_BYTES {
                 return Err(invalid_input("PDF output exceeds the size limit"));
@@ -228,7 +279,7 @@ where
             let rendered: Vec<io::Result<(Vec<u8>, u32, u32)>> = std::thread::scope(|scope| {
                 let handles: Vec<_> = chunk
                     .iter()
-                    .map(|body| scope.spawn(move || render_page(body, options)))
+                    .map(|body| scope.spawn(move || render_page(body, options, page_size)))
                     .collect();
                 handles
                     .into_iter()
@@ -272,15 +323,16 @@ pub fn layout_page_svgs(
     let doc_dir = document
         .and_then(|doc| doc.parent())
         .and_then(|dir| fs::canonicalize(dir).ok());
-    paginate(&blocks, &mut measurer, doc_dir)
+    paginate(&blocks, &mut measurer, doc_dir, PageSize::A4)
 }
 
 fn paginate(
     blocks: &[Block],
     measurer: &mut Measurer,
     doc_dir: Option<PathBuf>,
+    page_size: PageSize,
 ) -> io::Result<Vec<String>> {
-    let mut paginator = Paginator::new();
+    let mut paginator = Paginator::new(page_size);
     {
         let mut ctx = LayoutCtx {
             measurer,
@@ -289,7 +341,7 @@ fn paginate(
         };
         let flow = Flow {
             x: MARGIN,
-            width: CONTENT_W,
+            width: page_size.content_width(),
             color: "#1F1F1F",
             bar_x: None,
         };
@@ -1317,6 +1369,7 @@ struct LayoutCtx<'a> {
 
 /// Accumulates SVG bodies per page and tracks the vertical cursor.
 struct Paginator {
+    page_size: PageSize,
     pages: Vec<String>,
     body: String,
     y: f32,
@@ -1324,13 +1377,22 @@ struct Paginator {
 }
 
 impl Paginator {
-    fn new() -> Self {
+    fn new(page_size: PageSize) -> Self {
         Self {
+            page_size,
             pages: Vec::new(),
             body: String::new(),
             y: CONTENT_TOP,
             elements: 0,
         }
+    }
+
+    fn content_bottom(&self) -> f32 {
+        self.page_size.content_bottom()
+    }
+
+    fn content_height(&self) -> f32 {
+        self.page_size.content_height()
     }
 
     fn new_page(&mut self) -> io::Result<()> {
@@ -1344,7 +1406,7 @@ impl Paginator {
     }
 
     fn ensure_space(&mut self, height: f32) -> io::Result<()> {
-        if self.y + height > CONTENT_BOTTOM + 0.01 && self.y > CONTENT_TOP + 0.01 {
+        if self.y + height > self.content_bottom() + 0.01 && self.y > CONTENT_TOP + 0.01 {
             self.new_page()?;
         }
         Ok(())
@@ -1568,7 +1630,7 @@ fn layout_blocks(
                         };
                         6.0 + match &pending {
                             Some(ResolvedImage::Loaded { width, height, .. }) => {
-                                image_size(flow, *width, *height).1
+                                image_size(flow, paginator.content_height(), *width, *height).1
                             }
                             _ => BODY_LH,
                         }
@@ -1577,7 +1639,7 @@ fn layout_blocks(
                     None => 0.0,
                 };
                 let needed = lines.len() as f32 * line_height + reserve;
-                if needed <= CONTENT_H {
+                if needed <= paginator.content_height() {
                     paginator.ensure_space(needed)?;
                 }
                 for line in &lines {
@@ -1646,7 +1708,8 @@ fn layout_blocks(
                     } else {
                         "\u{2022}".to_string()
                     };
-                    let item_min_space = first_item_min_height(item).min(CONTENT_H);
+                    let item_min_space =
+                        first_item_min_height(item).min(paginator.content_height());
                     paginator.ensure_space(item_min_space)?;
                     let marker_line = Line {
                         pieces: vec![(marker, Style::default())],
@@ -1781,7 +1844,8 @@ fn flush_paragraph_run(
     if run.is_empty() {
         return Ok(());
     }
-    let pieces = tokenize_with_inline_math(run, ctx, base, flow.width, CONTENT_H - 8.)?;
+    let pieces =
+        tokenize_with_inline_math(run, ctx, base, flow.width, paginator.content_height() - 8.)?;
     let lines = wrap_pieces(&pieces, base, flow.width, ctx.measurer)?;
     for line in &lines {
         draw_line(paginator, flow, line, base, BODY_LH)?;
@@ -1940,11 +2004,13 @@ fn encode_flattened_png(rgba: &image::RgbaImage) -> io::Result<Vec<u8>> {
 }
 
 /// Use identical dimensions for heading lookahead and page placement.
-fn image_size(flow: Flow, width: u32, height: u32) -> (f32, f32) {
+fn image_size(flow: Flow, max_height: f32, width: u32, height: u32) -> (f32, f32) {
     // Natural size at 96 dpi source pixels -> 72 dpi points.
     let natural_w = width as f32 * 0.75;
     let natural_h = height as f32 * 0.75;
-    let scale = (flow.width / natural_w).min(CONTENT_H / natural_h).min(1.0);
+    let scale = (flow.width / natural_w)
+        .min(max_height / natural_h)
+        .min(1.0);
     let draw_w = (natural_w * scale).max(1.0);
     let draw_h = (natural_h * scale).max(1.0);
     (draw_w, draw_h)
@@ -2018,7 +2084,7 @@ fn place_resolved(
             if ctx.images > MAX_IMAGES {
                 return Err(invalid_input("rendered image count exceeds the limit"));
             }
-            let (draw_w, draw_h) = image_size(flow, width, height);
+            let (draw_w, draw_h) = image_size(flow, paginator.content_height(), width, height);
             paginator.ensure_space(draw_h)?;
             let x = flow.x + ((flow.width - draw_w) / 2.0).max(0.0);
             paginator.emit(format!(
@@ -2264,14 +2330,16 @@ fn draw_table_row(
 
     // A header taller than a page can only be drawn once, in chunks.
     // Otherwise reserve at least one body line on each continuation page.
-    let repeat_header = !is_header && header_height + TABLE_LH <= CONTENT_H;
+    let content_h = paginator.content_height();
+    let content_bottom = paginator.content_bottom();
+    let repeat_header = !is_header && header_height + TABLE_LH <= content_h;
     let available = if repeat_header {
-        CONTENT_H - header_height
+        content_h - header_height
     } else {
-        CONTENT_H
+        content_h
     };
     if row_height <= available {
-        if paginator.y + row_height > CONTENT_BOTTOM && paginator.y > CONTENT_TOP + 0.01 {
+        if paginator.y + row_height > content_bottom && paginator.y > CONTENT_TOP + 0.01 {
             paginator.new_page()?;
             if repeat_header {
                 paginator.ensure_space(header_height)?;
@@ -2305,7 +2373,7 @@ fn draw_table_row(
     } else {
         let mut index = 0;
         while index < total_lines {
-            if paginator.y + TABLE_LH > CONTENT_BOTTOM && paginator.y > CONTENT_TOP + 0.01 {
+            if paginator.y + TABLE_LH > content_bottom && paginator.y > CONTENT_TOP + 0.01 {
                 paginator.new_page()?;
                 if repeat_header {
                     paginator.ensure_space(header_height)?;
@@ -2324,7 +2392,7 @@ fn draw_table_row(
                 }
             }
             paginator.ensure_space(TABLE_LH)?;
-            let fit = ((CONTENT_BOTTOM - paginator.y) / TABLE_LH).floor().max(1.0) as usize;
+            let fit = ((content_bottom - paginator.y) / TABLE_LH).floor().max(1.0) as usize;
             let take = fit.min(total_lines - index);
             draw_row_chunk(
                 paginator, flow, widths, aligns, cells, index, take, base, is_header,
@@ -2386,16 +2454,22 @@ fn draw_row_chunk(
 // ---------------------------------------------------------------------------
 
 /// Rasterize one page SVG body and JPEG-encode it.
-fn render_page(body: &str, options: &usvg::Options<'static>) -> io::Result<(Vec<u8>, u32, u32)> {
+fn render_page(
+    body: &str,
+    options: &usvg::Options<'static>,
+    page_size: PageSize,
+) -> io::Result<(Vec<u8>, u32, u32)> {
+    let page_w = page_size.width;
+    let page_h = page_size.height;
     let svg = format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{PAGE_W:.2}\" height=\"{PAGE_H:.2}\" \
-         viewBox=\"0 0 {PAGE_W:.2} {PAGE_H:.2}\">\
-         <rect x=\"0\" y=\"0\" width=\"{PAGE_W:.2}\" height=\"{PAGE_H:.2}\" fill=\"white\"/>{body}</svg>"
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{page_w:.2}\" height=\"{page_h:.2}\" \
+         viewBox=\"0 0 {page_w:.2} {page_h:.2}\">\
+         <rect x=\"0\" y=\"0\" width=\"{page_w:.2}\" height=\"{page_h:.2}\" fill=\"white\"/>{body}</svg>"
     );
     let tree = usvg::Tree::from_str(&svg, options)
         .map_err(|err| invalid_data(&format!("page SVG failed to parse: {err}")))?;
-    let width = (PAGE_W * RENDER_SCALE).ceil() as u32;
-    let height = (PAGE_H * RENDER_SCALE).ceil() as u32;
+    let width = (page_w * RENDER_SCALE).ceil() as u32;
+    let height = (page_h * RENDER_SCALE).ceil() as u32;
     let mut pixmap = tiny_skia::Pixmap::new(width, height)
         .ok_or_else(|| invalid_data("failed to allocate the page raster"))?;
     pixmap.fill(tiny_skia::Color::WHITE);
@@ -2425,6 +2499,7 @@ fn render_page(body: &str, options: &usvg::Options<'static>) -> io::Result<(Vec<
 /// sibling temporary file so peak memory stays bounded to a single page raster
 /// instead of holding all pages plus a full serialized PDF buffer in RAM.
 struct StreamingPdf {
+    page_size: PageSize,
     writer: Option<BufWriter<File>>,
     temp_path: tempfile::TempPath,
     written: u64,
@@ -2435,7 +2510,7 @@ struct StreamingPdf {
 }
 
 impl StreamingPdf {
-    fn create_temp_for(target: &Path) -> io::Result<Self> {
+    fn create_temp_for(target: &Path, page_size: PageSize) -> io::Result<Self> {
         let parent = target
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -2445,6 +2520,7 @@ impl StreamingPdf {
             .tempfile_in(parent)?
             .into_parts();
         let mut this = Self {
+            page_size,
             writer: Some(BufWriter::with_capacity(64 * 1024, file)),
             temp_path,
 
@@ -2503,14 +2579,16 @@ impl StreamingPdf {
         );
         self.write_stream_object(image_id, &image_dict, jpeg)?;
 
+        let page_w = self.page_size.width;
+        let page_h = self.page_size.height;
         let content_id = self.alloc_id();
-        let content = format!("q\n{PAGE_W:.2} 0 0 {PAGE_H:.2} 0 0 cm\n/Im0 Do\nQ\n");
+        let content = format!("q\n{page_w:.2} 0 0 {page_h:.2} 0 0 cm\n/Im0 Do\nQ\n");
         let content_dict = format!("<< /Length {} >>", content.len());
         self.write_stream_object(content_id, &content_dict, content.as_bytes())?;
 
         let page_id = self.alloc_id();
         let page = format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {PAGE_W:.2} {PAGE_H:.2}] \
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_w:.2} {page_h:.2}] \
              /Resources << /XObject << /Im0 {image_id} 0 R >> /ProcSet [/PDF /ImageC] >> \
              /Contents {content_id} 0 R >>"
         );
@@ -3079,7 +3157,7 @@ mod tests {
         };
         let blocks = parse_with_options(r"H~2~O x^3^ ~~old~~ ~4~ ^5^ `H~6~O`", &dialect).unwrap();
         let mut measurer = Measurer::new(system_fontdb());
-        let pages = paginate(&blocks, &mut measurer, None).unwrap();
+        let pages = paginate(&blocks, &mut measurer, None, PageSize::A4).unwrap();
         let svg = &pages[0];
         for fragment in [
             "baseline-shift=\"sub\">2",
@@ -3100,7 +3178,7 @@ mod tests {
             let header = "column<br>".repeat(count);
             let source = format!("|{header}|\n|---|\n{}", "|bodyrow|\n".repeat(105));
             let blocks = parse_document(&source).unwrap();
-            let pages = paginate(&blocks, &mut measurer, None).unwrap();
+            let pages = paginate(&blocks, &mut measurer, None, PageSize::A4).unwrap();
             assert!(pages.len() >= 3);
             assert_eq!(pages.concat().matches("bodyrow").count(), 105);
             if repeat {
@@ -3125,7 +3203,13 @@ mod tests {
             "长文本".repeat(1800)
         );
         let mut measurer = Measurer::new(system_fontdb());
-        let pages = paginate(&parse_document(&source).unwrap(), &mut measurer, None).unwrap();
+        let pages = paginate(
+            &parse_document(&source).unwrap(),
+            &mut measurer,
+            None,
+            PageSize::A4,
+        )
+        .unwrap();
         assert!(pages.len() > 1);
         let table_pages: Vec<_> = pages
             .iter()
@@ -3150,7 +3234,7 @@ mod tests {
         let source = format!("{}\n\n# heading\n\nparagraph", "text  \n".repeat(41));
         let blocks = parse_document(&source).unwrap();
         let mut measurer = Measurer::new(system_fontdb());
-        let pages = paginate(&blocks, &mut measurer, None).unwrap();
+        let pages = paginate(&blocks, &mut measurer, None, PageSize::A4).unwrap();
         assert_eq!(pages.len(), 2);
         assert!(pages[1].contains("heading") && pages[1].contains("paragraph"));
     }
@@ -3161,7 +3245,7 @@ mod tests {
             .repeat(8);
         let blocks = parse_document(&source).unwrap();
         let mut measurer = Measurer::new(system_fontdb());
-        let pages = paginate(&blocks, &mut measurer, None).unwrap();
+        let pages = paginate(&blocks, &mut measurer, None, PageSize::A4).unwrap();
         assert!(pages.len() > 1);
         assert_eq!(
             pages
@@ -3183,7 +3267,7 @@ mod tests {
         let source = "---\nkey: metadata\n---\n\n> [!NOTE]\n> alerttext\n\n7. **firstitem**\n   - [x] inneritem\n8. lastitem[^note]\n\n<details><summary>caption</summary>detailsbody</details>\n\n<table><tr><td>leftcell</td><td>rightcell</td></tr></table>\n\n<script>unsafeJS()</script>\n\nlineone<br>linetwo <img alt=\"picturealt\" src=\"https://example.org/x\">\n\n[^note]: **definition**\n\n    continuation\n";
         let blocks = parse_document(source).unwrap();
         let mut measurer = Measurer::new(system_fontdb());
-        let pages = paginate(&blocks, &mut measurer, None).unwrap();
+        let pages = paginate(&blocks, &mut measurer, None, PageSize::A4).unwrap();
         assert_eq!(pages.len(), 1);
         let svg = &pages[0];
         for fragment in [

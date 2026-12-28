@@ -68,12 +68,22 @@ pub fn html_with_options(
     path: Option<&Path>,
     dialect: &papyrus_config::DialectOptions,
 ) -> io::Result<String> {
-    let body = render_html_body(source, path, dialect);
+    html_with_sidebar(source, path, dialect, false)
+}
+
+/// Export `source` as a single-file HTML document with an optional static outline sidebar.
+pub fn html_with_sidebar(
+    source: &str,
+    path: Option<&Path>,
+    dialect: &papyrus_config::DialectOptions,
+    include_sidebar: bool,
+) -> io::Result<String> {
+    let (body, toc) = render_html_body_with_toc(source, path, dialect, include_sidebar);
     let title = path
         .and_then(|p| p.file_stem())
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Papyrus 导出".to_owned());
-    Ok(document(&title, &body))
+    Ok(document_with_toc(&title, &body, toc.as_deref()))
 }
 
 /// Export `source` as HTML without embedded theme styles (`HTML (without styles)`).
@@ -99,14 +109,72 @@ fn render_html_body(
     path: Option<&Path>,
     dialect: &papyrus_config::DialectOptions,
 ) -> String {
+    render_html_body_with_toc(source, path, dialect, false).0
+}
+
+fn render_html_body_with_toc(
+    source: &str,
+    path: Option<&Path>,
+    dialect: &papyrus_config::DialectOptions,
+    include_toc: bool,
+) -> (String, Option<String>) {
     let options = papyrus_markdown::options_from_dialect(dialect);
     let mut budget = EmbedBudget::default();
     let norm = papyrus_markdown::math_input::input(source, options, dialect);
     let parser = papyrus_markdown::math_input::events(source, &norm, options, dialect);
-    let events = sanitize(parser, path, &mut budget, dialect);
+    let mut events = sanitize(parser, path, &mut budget, dialect);
+    let toc = if include_toc {
+        let mut entries: Vec<(u8, String, String)> = Vec::new();
+        let mut cur: Option<(u8, String, String)> = None;
+        let mut counter = 0usize;
+        for ev in &mut events {
+            match ev {
+                Event::Start(Tag::Heading { level, id, .. }) => {
+                    counter += 1;
+                    let anchor = id
+                        .as_ref()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| format!("heading-{counter}"));
+                    *id = Some(CowStr::from(anchor.clone()));
+                    cur = Some((*level as u8, anchor, String::new()));
+                }
+                Event::End(TagEnd::Heading(_)) => {
+                    if let Some((lvl, anchor, title)) = cur.take() {
+                        entries.push((lvl, anchor, title.trim().to_string()));
+                    }
+                }
+                Event::Text(t) | Event::Code(t) => {
+                    if let Some((_, _, ref mut title)) = cur {
+                        title.push_str(t);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if entries.is_empty() {
+            None
+        } else {
+            let mut nav = String::from(
+                "<aside class=\"papyrus-toc\" aria-label=\"目录\"><div class=\"papyrus-toc-title\">目录</div><ul>\n",
+            );
+            for (lvl, anchor, title) in entries {
+                let indent = (lvl.saturating_sub(1) as usize) * 12;
+                nav.push_str(&format!(
+                    "<li style=\"margin-left:{indent}px\"><a href=\"#{}\">{}</a></li>\n",
+                    escape_html(&anchor),
+                    escape_html(&title)
+                ));
+            }
+            nav.push_str("</ul></aside>\n");
+            Some(nav)
+        }
+    } else {
+        None
+    };
     let mut body = String::new();
     html::push_html(&mut body, events.into_iter());
-    body
+    (body, toc)
 }
 
 /// Export `source` through the external `pandoc` program to `target`.
@@ -127,6 +195,17 @@ pub fn pandoc_cancellable(
     source: &str,
     target: &Path,
     dir: Option<&Path>,
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> io::Result<()> {
+    pandoc_cancellable_with_program(source, target, dir, None, cancel, timeout)
+}
+
+pub fn pandoc_cancellable_with_program(
+    source: &str,
+    target: &Path,
+    dir: Option<&Path>,
+    program: Option<&str>,
     cancel: &AtomicBool,
     timeout: Duration,
 ) -> io::Result<()> {
@@ -184,7 +263,11 @@ pub fn pandoc_cancellable(
         .tempfile_in(&parent)?
         .into_temp_path();
     fs::write(&input_tmp, source)?;
-    let mut command = Command::new("pandoc");
+    let exe = program
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("pandoc");
+    let mut command = Command::new(exe);
     command
         .arg("--from=markdown")
         .arg(format!("--to={format}"))
@@ -1046,7 +1129,20 @@ hr { border: none; border-top: 1px solid #d0d7de; margin: 2em 0; }
 del { color: #57606a; }
 .footnote-definition { font-size: 0.9em; color: #57606a; }
 sup.footnote-reference a { text-decoration: none; }
+.papyrus-layout { display: flex; align-items: flex-start; max-width: 1180px; margin: 0 auto; }
+aside.papyrus-toc {
+  width: 240px; flex: 0 0 240px; position: sticky; top: 0; max-height: 100vh; overflow-y: auto;
+  padding: 28px 16px; border-right: 1px solid #e5e7eb; font-size: 0.88em; line-height: 1.5;
+}
+aside.papyrus-toc .papyrus-toc-title { font-weight: 600; margin-bottom: 10px; color: #57606a; }
+aside.papyrus-toc ul { list-style: none; padding-left: 0; margin: 0; }
+aside.papyrus-toc li { margin: 4px 0; }
+@media (max-width: 900px) {
+  .papyrus-layout { display: block; }
+  aside.papyrus-toc { width: auto; position: static; max-height: none; border-right: none; border-bottom: 1px solid #e5e7eb; }
+}
 @media print {
+  aside.papyrus-toc { display: none; }
   body { color: #000; }
   main.markdown-body { max-width: none; padding: 0; }
   a { color: #000; text-decoration: underline; }
@@ -1054,8 +1150,15 @@ sup.footnote-reference a { text-decoration: none; }
 }
 ";
 
-/// Assemble the final single-file document.
-fn document(title: &str, body: &str) -> String {
+/// Assemble the final single-file document with optional outline sidebar.
+fn document_with_toc(title: &str, body: &str, toc: Option<&str>) -> String {
+    let inner = if let Some(toc_html) = toc {
+        format!(
+            "<div class=\"papyrus-layout\">\n{toc_html}<main class=\"markdown-body\">\n{body}\n</main>\n</div>"
+        )
+    } else {
+        format!("<main class=\"markdown-body\">\n{body}\n</main>")
+    };
     format!(
         "<!DOCTYPE html>\n\
          <html lang=\"zh-CN\">\n\
@@ -1067,9 +1170,7 @@ fn document(title: &str, body: &str) -> String {
          <style>\n{CSS}</style>\n\
          </head>\n\
          <body>\n\
-         <main class=\"markdown-body\">\n\
-         {body}\n\
-         </main>\n\
+         {inner}\n\
          </body>\n\
          </html>\n",
         escape_html(title)
@@ -1649,5 +1750,36 @@ $$E=mc^2\label{energy}$$";
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
         assert!(!target.exists());
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn html_with_sidebar_builds_toc_and_pdf_supports_letter_paper() {
+        let opts = papyrus_config::DialectOptions::default();
+        let src = "# 第一章\n\n正文\n\n## 第二节\n\n内容";
+        let with_toc = html_with_sidebar(src, None, &opts, true).unwrap();
+        assert!(with_toc.contains("<aside class=\"papyrus-toc\""));
+        assert!(with_toc.contains("href=\"#heading-1\""));
+        assert!(with_toc.contains("id=\"heading-1\""));
+        assert!(with_toc.contains("第一章") && with_toc.contains("第二节"));
+
+        let without_toc = html_with_sidebar(src, None, &opts, false).unwrap();
+        assert!(!without_toc.contains("<aside class=\"papyrus-toc\""));
+
+        let temp = TempDir::new("pdf-letter");
+        let target = temp.path().join("letter.pdf");
+        let never = AtomicBool::new(false);
+        crate::pdf::export_with_paper_cancellable(
+            src,
+            None,
+            &target,
+            &opts,
+            crate::pdf::PageSize::from_name("Letter"),
+            &never,
+            |_, _| {},
+        )
+        .unwrap();
+        let bytes = fs::read(&target).unwrap();
+        let raw = String::from_utf8_lossy(&bytes);
+        assert!(raw.contains("/MediaBox [0 0 612.00 792.00]"));
     }
 }
