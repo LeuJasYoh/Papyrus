@@ -46,6 +46,11 @@ try {
         $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
         $rustFlagsList = [System.Collections.Generic.List[string]]::new()
         $rustFlagsList.Add('-C link-arg=/DEBUG:NONE')
+        $sysroot = & rustc --print sysroot
+        if ($LASTEXITCODE -ne 0 -or -not $sysroot) {
+            throw "Unable to resolve Rust toolchain path."
+        }
+        $rustFlagsList.Add("--remap-path-prefix=$sysroot=/rust")
         $rustFlagsList.Add("--remap-path-prefix=$repoRoot=/papyrus")
         if (Test-Path -LiteralPath $cargoHome) {
             $rustFlagsList.Add("--remap-path-prefix=$cargoHome=/cargo")
