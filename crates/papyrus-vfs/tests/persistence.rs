@@ -471,3 +471,92 @@ fn load_large_slice_recovers_disk_backed_draft_without_modifying_original() {
     // Original draft file bytes stay untouched until explicitly re-saved.
     assert_eq!(fs::read(&draft_path).unwrap(), raw);
 }
+
+#[test]
+fn large_recovered_draft_survives_rebackup_save_unlink_and_undo_redo() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let original_path = dir.path().join("original.md");
+    fs::write(&original_path, "磁盘原件不可被覆盖").unwrap();
+
+    // Create a 32 MiB+ recovery file with a JSON header like DraftStore writes.
+    let draft_path = dir.path().join("large-draft.recovery");
+    let header = b"{\"draft_id\":\"large-draft\"}\n";
+    let unit = "大文件恢复测试段落0123456789\r\n".repeat(2048);
+    let mut written = 0u64;
+    {
+        let mut f = fs::File::create(&draft_path).unwrap();
+        f.write_all(header).unwrap();
+        while written < papyrus_vfs::LARGE_THRESHOLD {
+            f.write_all(unit.as_bytes()).unwrap();
+            written += unit.len() as u64;
+        }
+        f.sync_all().unwrap();
+    }
+
+    // 1. Recover as disk-backed Piece Table without reading entire payload into RAM.
+    let mut doc = papyrus_vfs::load_large_slice(&draft_path, header.len() as u64).unwrap();
+    assert!(doc.is_large());
+    assert_eq!(doc.len(), written);
+    let idx = doc
+        .snapshot()
+        .index(&std::sync::atomic::AtomicBool::new(false))
+        .unwrap();
+    doc.accept_index(&idx).unwrap();
+
+    // 2. Edit recovered large file.
+    doc.replace(0..0, "第一处编辑\r\n").unwrap();
+    assert!(doc.is_dirty());
+
+    // 3. Re-backup atomically over the same draft path (simulating background draft refresh).
+    let snap1 = doc.snapshot();
+    papyrus_platform::atomic_write(
+        &draft_path,
+        true,
+        |f| {
+            f.write_all(header)?;
+            snap1.write_to(f)
+        },
+        || Ok(()),
+    )
+    .unwrap();
+
+    // 4. Save recovered copy to a brand-new file (protecting disk original).
+    let saved_copy = dir.path().join("recovered-copy.md");
+    let mut session = FileSession::new();
+    session.save_as(&doc.snapshot(), &saved_copy).unwrap();
+    doc.mark_saved(doc.content_id());
+    assert!(!doc.is_dirty());
+    assert_eq!(
+        fs::read_to_string(&original_path).unwrap(),
+        "磁盘原件不可被覆盖"
+    );
+
+    // 5. Unlink the recovery draft while the Piece Table handle is still open.
+    fs::remove_file(&draft_path).unwrap();
+
+    // 6. Continue editing, saving again, and undoing/redoing after draft removal!
+    doc.replace(0..0, "第二处编辑\r\n").unwrap();
+    assert!(
+        doc.prefix(64)
+            .unwrap()
+            .starts_with("第二处编辑\r\n第一处编辑")
+    );
+    session.save_snapshot(&doc.snapshot()).unwrap();
+    doc.undo().unwrap();
+    assert!(
+        doc.prefix(64)
+            .unwrap()
+            .starts_with("第一处编辑\r\n大文件恢复")
+    );
+    doc.redo().unwrap();
+    assert!(
+        doc.prefix(64)
+            .unwrap()
+            .starts_with("第二处编辑\r\n第一处编辑")
+    );
+    assert_eq!(
+        fs::read_to_string(&original_path).unwrap(),
+        "磁盘原件不可被覆盖"
+    );
+}

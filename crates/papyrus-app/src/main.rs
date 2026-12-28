@@ -845,6 +845,27 @@ impl Papyrus {
     }
 }
 
+fn paths_equal(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let norm = |p: &std::path::Path| {
+            p.to_string_lossy()
+                .strip_prefix(r"\\?\")
+                .unwrap_or(&p.to_string_lossy())
+                .replace('/', "\\")
+                .to_ascii_lowercase()
+        };
+        norm(a) == norm(b)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 fn is_image_path(path: &std::path::Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -1448,6 +1469,52 @@ mod cli_tests {
         let parsed = parse_cli_args(["papyrus.exe", "--", "--safe-mode.md"]);
         assert!(!parsed.safe_mode);
         assert_eq!(parsed.file_path, Some(PathBuf::from("--safe-mode.md")));
+    }
+
+    #[gpui::test]
+    fn save_and_tab_switch_during_ime_preedit_and_case_variant_save_as(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::EntityInputHandler;
+        let dir = tempfile::tempdir().unwrap();
+        let file_a = dir.path().join("Alpha.md");
+        std::fs::write(&file_a, "原始中文").unwrap();
+
+        let (app, cx) = cx.add_window_view(|w, cx| Papyrus::new(w, cx, None, true));
+        cx.update(|w, cx| {
+            app.update(cx, |app, cx| {
+                let loaded = papyrus_vfs::load(&file_a).unwrap();
+                app.install(loaded, w, cx);
+                // Start IME preedit without committing.
+                app.editor.update(cx, |e, c| {
+                    e.replace_and_mark_text_in_range(None, "weiwancheng", Some(11..11), w, c);
+                    assert!(e.is_composing());
+                });
+                // Saving during IME preedit must never write uncommitted pinyin to disk.
+                app.save(SaveMode::Current, w, cx);
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&file_a).unwrap(), "原始中文");
+
+        cx.update(|w, cx| {
+            app.update(cx, |app, cx| {
+                // Switching tab suspends editor and clears preedit without polluting document.
+                app.new_tab(w, cx);
+                assert!(!app.tabs[0].editor.read(cx).is_composing());
+                assert_eq!(
+                    app.tabs[0].editor.read(cx).document.prefix(64).unwrap(),
+                    "原始中文"
+                );
+                // On Windows, Save As to a case-variant of an already-open tab is blocked.
+                #[cfg(windows)]
+                {
+                    let case_variant = dir.path().join("alpha.md");
+                    app.save_snapshot(Some(case_variant), SaveMode::As, w, cx);
+                    assert_eq!(app.status, "目标文件已在其他标签打开");
+                }
+            })
+        });
     }
 
     #[test]

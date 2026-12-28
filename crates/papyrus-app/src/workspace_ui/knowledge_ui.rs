@@ -207,11 +207,15 @@ impl Papyrus {
                 let len = ed.document.len();
                 let window_start = caret.saturating_sub(256);
                 let window_end = (caret + 4).min(len);
-                let slice = ed.document.read(window_start..window_end).ok();
+                let slice = ed
+                    .document
+                    .read_window(window_start..window_end)
+                    .ok()
+                    .map(|(actual, s)| (actual.start, s));
                 let anchor = ed
                     .caret_window_bounds()
                     .map(|b| gpui::point(b.origin.x, b.bottom() + px(4.)));
-                (caret, len, false, anchor, slice.map(|s| (window_start, s)))
+                (caret, len, false, anchor, slice)
             }
         };
         let _ = len;

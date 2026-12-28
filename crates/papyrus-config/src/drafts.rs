@@ -598,7 +598,11 @@ mod tests {
         let block = "中文长文档流式草稿性能实测段落，包含标点、数字0123456789与ASCII文本。\r\n"
             .repeat(2048);
         let block_bytes = block.as_bytes();
-        for (label, target_mb) in [("10MiB", 10usize), ("100MiB", 100usize)] {
+        for (label, target_mb) in [
+            ("10MiB", 10usize),
+            ("100MiB", 100usize),
+            ("1GiB", 1024usize),
+        ] {
             let target_bytes = target_mb * 1024 * 1024;
             let id = format!("bench-{label}");
             let t0 = std::time::Instant::now();
@@ -641,6 +645,7 @@ mod tests {
                 summary.content_len
             );
             store.remove_draft(&id).unwrap();
+            assert!(!store.path(&id).unwrap().exists());
         }
     }
 }

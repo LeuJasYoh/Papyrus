@@ -84,18 +84,20 @@ impl Papyrus {
         let snapshot = self.editor.read(cx).document.snapshot();
         let content_id = self.editor.read(cx).document.content_id();
         if let Some(target) = &path {
-            let target = target
-                .file_name()
-                .and_then(|name| {
-                    target
-                        .parent()
-                        .and_then(|parent| parent.canonicalize().ok().map(|p| p.join(name)))
-                })
-                .unwrap_or_else(|| target.clone());
+            let target = std::fs::canonicalize(target).unwrap_or_else(|_| {
+                target
+                    .file_name()
+                    .and_then(|name| {
+                        target
+                            .parent()
+                            .and_then(|parent| parent.canonicalize().ok().map(|p| p.join(name)))
+                    })
+                    .unwrap_or_else(|| target.clone())
+            });
             if self
                 .tabs
                 .iter()
-                .any(|tab| tab.file.path().is_some_and(|path| path == target))
+                .any(|tab| tab.file.path().is_some_and(|p| paths_equal(p, &target)))
             {
                 self.pending_close_after_save = None;
                 self.status = "目标文件已在其他标签打开".into();

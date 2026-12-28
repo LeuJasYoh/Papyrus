@@ -395,11 +395,17 @@ impl Editor {
         cx.notify();
     }
     pub fn suspend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_composing = self.composition.is_some();
         self.cancel();
         self.cancel_parse();
         self.pictures.suspend(window);
         self.rows.clear();
-        cx.notify();
+        if was_composing {
+            papyrus_platform::cancel_active_ime_composition();
+            self.changed(window, cx);
+        } else {
+            cx.notify();
+        }
     }
     /// Evict heavy derived caches (parsed tree, projection, table grids, syntax
     /// highlights, laid-out rows, and decoded image bitmaps) for an inactive or

@@ -108,6 +108,16 @@ impl Editor {
         Some(self.to_utf16(range.start)?..self.to_utf16(range.end)?)
     }
 
+    fn next_char_at(&self, pos: u64) -> Option<char> {
+        if pos >= self.document.len() {
+            return None;
+        }
+        let end = (pos + 4).min(self.document.len());
+        let (actual, text) = self.document.read_window(pos..end).ok()?;
+        let rel = (pos - actual.start) as usize;
+        text.get(rel..)?.chars().next()
+    }
+
     fn try_auto_pair(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let mut chars = text.chars();
         let (Some(ch), None) = (chars.next(), chars.next()) else {
@@ -117,12 +127,8 @@ impl Editor {
         // Skip over an already-present closing bracket when typing the same closer.
         if self.auto_pair_brackets
             && range.is_empty()
-            && matches!(ch, ')' | ']' | '}' | '）' | '】' | '」')
-            && let Some(next) = self
-                .document
-                .read(range.end..(range.end + ch.len_utf8() as u64).min(self.document.len()))
-                .ok()
-            && next == text
+            && matches!(ch, ')' | ']' | '}' | '）' | '】' | '」' | '》' | '”')
+            && self.next_char_at(range.end) == Some(ch)
         {
             self.move_to(range.end + ch.len_utf8() as u64, false, window, cx);
             return true;
@@ -136,6 +142,8 @@ impl Editor {
             '（' => Some("）"),
             '【' => Some("】"),
             '「' => Some("」"),
+            '《' => Some("》"),
+            '“' => Some("”"),
             _ => None,
         });
         let md_close = self.auto_pair_markdown.then_some(match ch {
@@ -167,14 +175,10 @@ impl Editor {
             return self.apply_edit_plan(plan, window, cx).is_ok();
         }
 
-        // For symmetric quotes/markdown delimiters, only auto-pair when the next char
-        // is whitespace, punctuation, or EOF (never mid-word).
+        // For symmetric quotes/markdown delimiters, skip over an identical next char
+        // and avoid auto-pairing immediately before alphanumeric/CJK characters.
         if matches!(ch, '"' | '`' | '*' | '_' | '~')
-            && range.end < self.document.len()
-            && let Ok(after) = self
-                .document
-                .read(range.end..(range.end + 4).min(self.document.len()))
-            && let Some(next_ch) = after.chars().next()
+            && let Some(next_ch) = self.next_char_at(range.end)
         {
             if next_ch == ch {
                 self.move_to(range.end + ch.len_utf8() as u64, false, window, cx);
@@ -248,24 +252,22 @@ impl EntityInputHandler for Editor {
             self.update_text(c.original, text, window, cx);
             return;
         }
-        let typing =
-            range.is_none() && self.range().is_empty() && !text.contains(['\r', '\n', '\t']);
         let range = match range {
             Some(r) => match self.bytes_for_utf16_range(r) {
                 Some(r) => r,
                 None => return,
             },
-            None => {
-                if !self.single_line
-                    && !self.read_only
-                    && self.document.is_writable()
-                    && self.try_auto_pair(text, window, cx)
-                {
-                    return;
-                }
-                self.range()
-            }
+            None => self.range(),
         };
+        if !self.single_line
+            && !self.read_only
+            && self.document.is_writable()
+            && range == self.range()
+            && self.try_auto_pair(text, window, cx)
+        {
+            return;
+        }
+        let typing = range.is_empty() && !text.contains(['\r', '\n', '\t']);
         self.edit(range, text, typing.then_some(EditGroup::Typing), window, cx);
     }
     fn replace_and_mark_text_in_range(

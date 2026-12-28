@@ -182,6 +182,7 @@ impl Papyrus {
         }
         self.sidebar.visible = true;
         self.sidebar.tab = SidebarTab::Files;
+        self.check_orphaned_save_temps(dir.clone(), w, cx);
         self.set_workspace_root(dir, w, cx);
         self.rescan(cx);
         self.start_watcher(w, cx);

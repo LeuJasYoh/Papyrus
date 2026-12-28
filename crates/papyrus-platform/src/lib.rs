@@ -10,6 +10,49 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+/// Cancel an active Windows IME composition string belonging to the current
+/// process's foreground window (e.g. when switching tabs mid-preedit) so the
+/// abandoned preedit never leaks into the next keystroke.
+#[cfg(windows)]
+pub fn cancel_active_ime_composition() {
+    use std::ffi::c_void;
+    const NI_COMPOSITIONSTR: u32 = 0x0015;
+    const CPS_CANCEL: u32 = 0x0004;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetForegroundWindow() -> *mut c_void;
+        fn GetWindowThreadProcessId(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
+    }
+    #[link(name = "imm32")]
+    unsafe extern "system" {
+        fn ImmGetContext(hwnd: *mut c_void) -> *mut c_void;
+        fn ImmNotifyIME(himc: *mut c_void, dw_action: u32, dw_index: u32, dw_value: u32) -> i32;
+        fn ImmReleaseContext(hwnd: *mut c_void, himc: *mut c_void) -> i32;
+    }
+
+    // SAFETY: Standard Win32 IMM32 cancellation restricted to a foreground HWND owned by this process.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != std::process::id() {
+            return;
+        }
+        let himc = ImmGetContext(hwnd);
+        if !himc.is_null() {
+            ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+            ImmReleaseContext(hwnd, himc);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn cancel_active_ime_composition() {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileStamp {
     pub len: u64,

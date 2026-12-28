@@ -446,6 +446,60 @@ mod tests {
         }
     }
 
+    #[gpui::test]
+    fn auto_pair_handles_cjk_boundaries_and_ime_coexistence(cx: &mut TestAppContext) {
+        use gpui::EntityInputHandler;
+        use papyrus_core::Document;
+        use papyrus_editor::Editor;
+
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            let mut e = Editor::new(Document::new("中文测试"), cx);
+            e.auto_pair_brackets = true;
+            e.auto_pair_markdown = true;
+            e.focus_handle(cx).focus(window, cx);
+            e
+        });
+        cx.update(|window, cx| {
+            editor.update(cx, |e, cx| {
+                // Caret at 0, right before multi-byte Chinese char "中" (3 bytes).
+                // Symmetric markdown delimiter `*` must NOT panic or fail char boundary
+                // and must NOT auto-pair before alphanumeric/CJK char "中".
+                e.replace_text_in_range(None, "*", window, cx);
+                assert_eq!(e.document.prefix(64).unwrap(), "*中文测试");
+
+                // Undo back to "中文测试", move to end, test Chinese full-width brackets.
+                e.undo(window, cx);
+                assert_eq!(e.document.prefix(64).unwrap(), "中文测试");
+                e.reveal(e.document.len()..e.document.len(), window, cx);
+                e.replace_text_in_range(None, "（", window, cx);
+                assert_eq!(e.document.prefix(64).unwrap(), "中文测试（）");
+                e.replace_text_in_range(None, "内容", window, cx);
+                e.replace_text_in_range(None, "）", window, cx);
+                assert_eq!(e.document.prefix(64).unwrap(), "中文测试（内容）");
+
+                // Active IME preedit must never leak raw pinyin into document on apply_edit_plan.
+                e.replace_and_mark_text_in_range(None, "pinyin", Some(6..6), window, cx);
+                assert!(e.is_composing());
+                let base_ver = e.document.version();
+                let end = e.document.len();
+                let plan = papyrus_core::EditPlan {
+                    base_version: base_ver,
+                    edits: vec![papyrus_core::Edit {
+                        range: end..end,
+                        text: "!".into(),
+                    }],
+                    selection_after: Some((
+                        papyrus_core::BytePos(end + 1),
+                        papyrus_core::BytePos(end + 1),
+                    )),
+                };
+                e.apply_edit_plan(plan, window, cx).unwrap();
+                assert!(!e.is_composing());
+                assert_eq!(e.document.prefix(64).unwrap(), "中文测试（内容）!");
+            })
+        });
+    }
+
     #[test]
     fn cjk_word_count_and_reading_time() {
         let stats = count_words_cjk("你好世界 hello world\n第二行");

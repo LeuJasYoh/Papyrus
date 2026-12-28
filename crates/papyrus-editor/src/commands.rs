@@ -17,13 +17,9 @@ impl Editor {
             return Ok(());
         }
         if self.composition.is_some() {
-            // Do not silently lose pending IME preedit; commit it first as its own step.
-            if let Some(comp) = self.composition.take()
-                && !comp.text.is_empty()
-            {
-                let change = self.document.replace(comp.original, &comp.text)?;
-                self.note_change(&change);
-            }
+            // Clear uncommitted IME preedit without polluting the durable document
+            // or shifting `base_version` / byte offsets expected by `plan`.
+            self.cancel();
         }
         let (change, sel) = self.document.apply_plan(plan)?;
         self.note_change(&change);

@@ -120,13 +120,13 @@ impl Papyrus {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.file.path().is_some_and(|p| p == path) {
+        if self.file.path().is_some_and(|p| paths_equal(p, path)) {
             return true;
         }
         if let Some(index) = self
             .tabs
             .iter()
-            .position(|t| t.file.path().is_some_and(|p| p == path))
+            .position(|t| t.file.path().is_some_and(|p| paths_equal(p, path)))
         {
             self.select_tab(
                 if index >= self.active_slot {
