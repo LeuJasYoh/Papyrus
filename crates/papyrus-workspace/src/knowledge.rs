@@ -53,6 +53,7 @@ pub struct FolderIndex {
     dirty_overlays: HashMap<String, u64>,
     skipped_files: usize,
     error_files: usize,
+    revision: u64,
 }
 
 impl FolderIndex {
@@ -79,6 +80,11 @@ impl FolderIndex {
         self.search.is_empty()
     }
 
+    /// Monotonic counter incremented on every graph/search mutation.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     pub fn stats(&self) -> WorkspaceIndexStats {
         WorkspaceIndexStats {
             indexed_files: self.search.len(),
@@ -102,6 +108,7 @@ impl FolderIndex {
         let key = normalize_note_path(rel_path)?;
         self.graph.upsert(&key, text);
         self.search.upsert(&key, text);
+        self.revision = self.revision.wrapping_add(1);
         Some(key)
     }
 
@@ -110,6 +117,7 @@ impl FolderIndex {
         let key = normalize_note_path(rel_path)?;
         self.graph.remove(&key);
         self.search.upsert_plain_text(&key, text);
+        self.revision = self.revision.wrapping_add(1);
         Some(key)
     }
 
@@ -147,6 +155,7 @@ impl FolderIndex {
         } else {
             self.dirty_overlays.remove(&key);
         }
+        self.revision = self.revision.wrapping_add(1);
         Some(key)
     }
 
@@ -173,6 +182,7 @@ impl FolderIndex {
                 self.fingerprints.remove(&key);
             }
         }
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Apply an incremental disk scan delta while protecting all live dirty
@@ -185,12 +195,14 @@ impl FolderIndex {
             self.skipped_files = self.skipped_files.saturating_add(delta.skipped_files);
             self.error_files = self.error_files.saturating_add(delta.error_files);
         }
+        let mut changed = false;
         for file in delta.upserted {
             self.fingerprints
                 .insert(file.rel_path.clone(), file.fingerprint);
             if self.dirty_overlays.contains_key(&file.rel_path) {
                 continue;
             }
+            changed = true;
             match file.content {
                 ScannedContent::Markdown(text) => {
                     self.graph.upsert(&file.rel_path, &text);
@@ -211,8 +223,12 @@ impl FolderIndex {
             if self.dirty_overlays.contains_key(&removed) {
                 continue;
             }
+            changed = true;
             self.graph.remove(&removed);
             self.search.remove(&removed);
+        }
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
         }
     }
 
@@ -223,6 +239,7 @@ impl FolderIndex {
             self.search.remove(&key);
             self.fingerprints.remove(&key);
             self.dirty_overlays.remove(&key);
+            self.revision = self.revision.wrapping_add(1);
         }
     }
 
@@ -234,6 +251,7 @@ impl FolderIndex {
         self.dirty_overlays.clear();
         self.skipped_files = 0;
         self.error_files = 0;
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn graph(&self) -> &KnowledgeIndex {
@@ -482,5 +500,22 @@ mod tests {
         let cjk = idx.quick_open_with_recents("项目", &recents, 10);
         assert_eq!(cjk.len(), 1);
         assert_eq!(cjk[0].path, "中文/项目笔记.md");
+    }
+
+    #[test]
+    fn revision_advances_on_every_index_mutation() {
+        let mut idx = FolderIndex::new();
+        let r0 = idx.revision();
+        idx.upsert_markdown("a.md", "# A #tag1");
+        let r1 = idx.revision();
+        assert!(r1 > r0);
+        idx.upsert_live_buffer("a.md", "# A #tag2", true, true, 1);
+        let r2 = idx.revision();
+        assert!(r2 > r1);
+        idx.remove("a.md");
+        let r3 = idx.revision();
+        assert!(r3 > r2);
+        idx.clear();
+        assert!(idx.revision() > r3);
     }
 }

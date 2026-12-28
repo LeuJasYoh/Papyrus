@@ -613,10 +613,13 @@ impl Editor {
     }
 
     pub fn toggle_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let anchor = self.viewport_anchor();
         self.cancel();
         self.preview = !self.preview;
         self.pin = None;
         self.skip = 0.;
+        self.link_target = Some(anchor);
+        self.follow_caret = false;
         self.rows.clear();
         self.horizontal = px(0.);
         self.focus.focus(window, cx);

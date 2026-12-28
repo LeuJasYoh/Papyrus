@@ -86,6 +86,25 @@ impl RenameModalState {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct KnowledgeCacheKey {
+    generation: u64,
+    revision: u64,
+    active_rel: Option<String>,
+    sub_tab: KnowledgeSubTab,
+    selected_tag: Option<String>,
+}
+
+#[derive(Clone)]
+struct KnowledgeSidebarCache {
+    key: KnowledgeCacheKey,
+    backlinks: Vec<Backlink>,
+    tag_tree: Vec<TagTreeNode>,
+    tag_notes: Vec<String>,
+    broken: Vec<BrokenLink>,
+    orphans: Vec<String>,
+}
+
 pub(crate) struct KnowledgeUiState {
     pub sub_tab: KnowledgeSubTab,
     pub selected_tag: Option<String>,
@@ -93,6 +112,7 @@ pub(crate) struct KnowledgeUiState {
     pub link_picker: Option<LinkPickerKind>,
     pub rename: RenameModalState,
     pub pending_heading: Option<(PathBuf, String)>,
+    sidebar_cache: std::cell::RefCell<Option<KnowledgeSidebarCache>>,
 }
 
 impl KnowledgeUiState {
@@ -104,6 +124,7 @@ impl KnowledgeUiState {
             link_picker: None,
             rename: RenameModalState::new(w, cx),
             pending_heading: None,
+            sidebar_cache: std::cell::RefCell::new(None),
         }
     }
 }
@@ -825,30 +846,58 @@ impl Papyrus {
 
         let (backlinks, tag_tree, tag_notes, broken, orphans) = match self.workspace.index.read() {
             Ok(guard) => {
-                let bl: Vec<Backlink> = active_rel
-                    .as_deref()
-                    .map(|rel| guard.backlinks(rel))
-                    .unwrap_or_default();
-                let tt: Vec<TagTreeNode> = if sub == KnowledgeSubTab::Tags {
-                    guard.tag_tree()
-                } else {
-                    Vec::new()
+                let key = KnowledgeCacheKey {
+                    generation: self.workspace.generation,
+                    revision: guard.revision(),
+                    active_rel: active_rel.clone(),
+                    sub_tab: sub,
+                    selected_tag: self.knowledge.selected_tag.clone(),
                 };
-                let tn: Vec<String> = if sub == KnowledgeSubTab::Tags {
-                    self.knowledge
-                        .selected_tag
+                if let Some(cached) = self.knowledge.sidebar_cache.borrow().as_ref()
+                    && cached.key == key
+                {
+                    (
+                        cached.backlinks.clone(),
+                        cached.tag_tree.clone(),
+                        cached.tag_notes.clone(),
+                        cached.broken.clone(),
+                        cached.orphans.clone(),
+                    )
+                } else {
+                    let bl: Vec<Backlink> = active_rel
                         .as_deref()
-                        .map(|t| guard.notes_with_tag(t))
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                let (br, orp): (Vec<BrokenLink>, Vec<String>) = if sub == KnowledgeSubTab::Health {
-                    (guard.broken_links(), guard.orphans())
-                } else {
-                    (Vec::new(), Vec::new())
-                };
-                (bl, tt, tn, br, orp)
+                        .map(|rel| guard.backlinks(rel))
+                        .unwrap_or_default();
+                    let tt: Vec<TagTreeNode> = if sub == KnowledgeSubTab::Tags {
+                        guard.tag_tree()
+                    } else {
+                        Vec::new()
+                    };
+                    let tn: Vec<String> = if sub == KnowledgeSubTab::Tags {
+                        self.knowledge
+                            .selected_tag
+                            .as_deref()
+                            .map(|t| guard.notes_with_tag(t))
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let (br, orp): (Vec<BrokenLink>, Vec<String>) =
+                        if sub == KnowledgeSubTab::Health {
+                            (guard.broken_links(), guard.orphans())
+                        } else {
+                            (Vec::new(), Vec::new())
+                        };
+                    *self.knowledge.sidebar_cache.borrow_mut() = Some(KnowledgeSidebarCache {
+                        key,
+                        backlinks: bl.clone(),
+                        tag_tree: tt.clone(),
+                        tag_notes: tn.clone(),
+                        broken: br.clone(),
+                        orphans: orp.clone(),
+                    });
+                    (bl, tt, tn, br, orp)
+                }
             }
             Err(_) => (vec![], vec![], vec![], vec![], vec![]),
         };

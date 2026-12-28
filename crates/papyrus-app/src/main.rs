@@ -1406,6 +1406,30 @@ mod cli_tests {
         });
     }
 
+    #[gpui::test]
+    fn toggle_preview_preserves_caret_and_viewport_anchor(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = cx.add_window_view(|w, cx| Papyrus::new(w, cx, None, true));
+        cx.update(|w, cx| {
+            app.update(cx, |app, cx| {
+                let sample = "# 标题\n\n".repeat(40);
+                app.editor.update(cx, |e, c| {
+                    e.replace_document(Document::new(&sample), w, c);
+                    e.reveal(120..128, w, c);
+                    e.align_viewport(96.0, c);
+                    assert!(e.is_preview());
+                    e.toggle_preview(w, c);
+                    assert!(!e.is_preview());
+                    assert_eq!(e.caret_offset(), 128);
+                    assert_eq!(e.viewport_anchor(), 96.0);
+                    e.toggle_preview(w, c);
+                    assert!(e.is_preview());
+                    assert_eq!(e.caret_offset(), 128);
+                    assert_eq!(e.viewport_anchor(), 96.0);
+                });
+            })
+        });
+    }
+
     #[test]
     fn parses_safe_mode_and_file_path_in_any_order() {
         let a = parse_cli_args(["papyrus.exe", "--safe-mode", r"D:\笔记\测试 文档.md"]);
