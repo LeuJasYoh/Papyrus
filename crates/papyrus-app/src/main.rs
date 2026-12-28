@@ -169,16 +169,12 @@ impl Papyrus {
         Self::attach_editor_subscriptions(&editor, window, cx);
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
-            weak.update(cx, |this, cx| {
-                if this.busy || !this.saving.is_empty() || this.any_dirty(cx) {
-                    this.navigate(Navigation::CloseWindow, window, cx);
-                    false
-                } else {
-                    this.recovery.clear();
-                    true
-                }
-            })
-            .unwrap_or(false)
+            // GPUI owns the HWND. Letting DefWindowProc handle WM_CLOSE would
+            // destroy it before GPUI reads placement and revokes drag-and-drop.
+            let _ = weak.update(cx, |this, cx| {
+                this.navigate(Navigation::CloseWindow, window, cx);
+            });
+            false
         });
         let settings = if safe_mode {
             AppSettings::default()
@@ -300,6 +296,9 @@ impl Papyrus {
             self.navigate_confirmed(navigation, window, cx);
             return;
         }
+        if matches!(navigation, Navigation::CloseWindow) {
+            self.focus_unsaved_tab(window, cx);
+        }
         let generations = self.generations(cx);
         self.busy = true;
         let buttons = papyrus_app::unsaved_prompt::buttons();
@@ -307,7 +306,7 @@ impl Papyrus {
             PromptLevel::Warning,
             "有未保存的修改",
             Some(if matches!(navigation, Navigation::CloseWindow) {
-                "关闭窗口前是否保存未保存的修改？"
+                "是否保存当前标签的修改？丢弃仅关闭当前标签，其他未保存的标签会逐一询问。"
             } else {
                 "关闭标签前是否保存本标签未保存的修改？"
             }),
@@ -329,7 +328,17 @@ impl Papyrus {
                             this.save(SaveMode::Current, window, cx);
                         }
                         Ok(papyrus_app::unsaved_prompt::DISCARD) => {
-                            this.navigate_confirmed(navigation, window, cx);
+                            if matches!(navigation, Navigation::CloseWindow)
+                                && this
+                                    .tabs
+                                    .iter()
+                                    .any(|t| t.editor.read(cx).document.is_dirty())
+                            {
+                                this.navigate_confirmed(Navigation::Close, window, cx);
+                                this.navigate(Navigation::CloseWindow, window, cx);
+                            } else {
+                                this.navigate_confirmed(navigation, window, cx);
+                            }
                         }
                         _ => {
                             // Cancel button or Esc: keep dirty tab safely open.
@@ -835,7 +844,8 @@ fn main() {
         })
         .collect();
         cx.bind_keys(extra_bindings);
-        cx.on_window_closed(|cx, _| {
+        cx.on_window_closed(|cx, id| {
+            log::info!("Closed {id:?}, {} windows remaining", cx.windows().len());
             if cx.windows().is_empty() {
                 cx.quit();
             }
@@ -880,6 +890,36 @@ mod cli_tests {
                 assert_eq!(app.new_extension(), "txt");
                 app.settings.default_file_extension = "../outside".into();
                 assert_eq!(app.new_extension(), "md");
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn closing_from_clean_tab_prompts_for_each_unsaved_document(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = cx.add_window_view(|w, cx| Papyrus::new(w, cx, None, true));
+        cx.update(|w, cx| {
+            app.update(cx, |app, cx| {
+                for text in ["甲", "乙"] {
+                    app.editor.update(cx, |e, _| {
+                        e.document.replace(0..0, text).unwrap();
+                    });
+                    app.new_tab(w, cx);
+                }
+                app.navigate(Navigation::CloseWindow, w, cx);
+                assert_eq!(app.editor.read(cx).document.prefix(8).unwrap(), "甲");
+            })
+        });
+        cx.simulate_prompt_answer(papyrus_app::unsaved_prompt::LABEL_DISCARD);
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer(papyrus_app::unsaved_prompt::LABEL_CANCEL);
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                assert!(!app.busy);
+                assert_eq!(app.tabs.len(), 1);
+                assert_eq!(app.editor.read(cx).document.prefix(8).unwrap(), "乙");
+                assert!(app.editor.read(cx).document.is_dirty());
             })
         });
     }

@@ -153,15 +153,10 @@ impl Papyrus {
                             if !raw_copy {
                                 this.persist_history();
                             }
-                            if let Some(nav) = pending_nav {
-                                let still_dirty = match nav {
-                                    Navigation::Close => this.editor.read(cx).document.is_dirty(),
-                                    Navigation::CloseWindow => this.any_dirty(cx),
-                                    _ => false,
-                                };
-                                if !still_dirty {
-                                    this.navigate_confirmed(nav, window, cx);
-                                }
+                            if let Some(nav) = pending_nav
+                                && !this.editor.read(cx).document.is_dirty()
+                            {
+                                this.navigate(nav, window, cx);
                             }
                         }
                         Err(error) => this.status = format!("保存失败 · {error}"),

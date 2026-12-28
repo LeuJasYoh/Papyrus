@@ -141,6 +141,24 @@ impl Papyrus {
         }
         false
     }
+    pub(crate) fn focus_unsaved_tab(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.editor.read(cx).document.is_dirty()
+            && let Some(index) = self
+                .tabs
+                .iter()
+                .position(|tab| tab.editor.read(cx).document.is_dirty())
+        {
+            self.select_tab(
+                if index >= self.active_slot {
+                    index + 1
+                } else {
+                    index
+                },
+                w,
+                cx,
+            );
+        }
+    }
     fn select_tab(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
         if index == self.active_slot || index > self.tabs.len() || self.busy {
             return;
