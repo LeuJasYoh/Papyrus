@@ -9,7 +9,7 @@ mod source_link;
 
 pub use source_link::*;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -414,6 +414,25 @@ fn rewrite_directory_prefix(target: &str, old: &str, new: &str, exact: bool) -> 
     Some(format!("{leading}{new}{rest}"))
 }
 
+fn link_lookup_keys(raw_target: &str) -> (Option<String>, Option<String>) {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty() {
+        return (None, None);
+    }
+    let clean_cow: std::borrow::Cow<'_, str> = if trimmed.contains('\\') {
+        std::borrow::Cow::Owned(trimmed.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    };
+    let clean = clean_cow.trim_end_matches('/');
+    let stem = stem_of(clean).to_lowercase();
+    let k1 = (!stem.is_empty()).then_some(stem);
+    let k2 = normalize_note_path(trimmed)
+        .map(|n| n.to_lowercase())
+        .filter(|n| !n.is_empty() && k1.as_deref() != Some(n.as_str()));
+    (k1, k2)
+}
+
 struct NoteEntry {
     text: String,
     parsed: ParsedNote,
@@ -422,9 +441,10 @@ struct NoteEntry {
 #[derive(Default)]
 pub struct KnowledgeIndex {
     notes: BTreeMap<String, NoteEntry>,
-    by_lower_path: BTreeMap<String, BTreeSet<String>>,
-    by_stem: BTreeMap<String, BTreeSet<String>>,
-    by_alias: BTreeMap<String, BTreeSet<String>>,
+    by_lower_path: HashMap<String, BTreeSet<String>>,
+    by_stem: HashMap<String, BTreeSet<String>>,
+    by_alias: HashMap<String, BTreeSet<String>>,
+    by_link_key: HashMap<String, Vec<String>>,
 }
 
 impl KnowledgeIndex {
@@ -466,6 +486,25 @@ impl KnowledgeIndex {
                 self.by_alias.entry(key).or_default().insert(path.clone());
             }
         }
+        for link in &parsed.links {
+            let (k1, k2) = link_lookup_keys(&link.raw_target);
+            if let Some(k) = k1 {
+                let list = self.by_link_key.entry(k).or_default();
+                if list.last().map(String::as_str) != Some(path.as_str())
+                    && !list.iter().any(|s| s == &path)
+                {
+                    list.push(path.clone());
+                }
+            }
+            if let Some(k) = k2 {
+                let list = self.by_link_key.entry(k).or_default();
+                if list.last().map(String::as_str) != Some(path.as_str())
+                    && !list.iter().any(|s| s == &path)
+                {
+                    list.push(path.clone());
+                }
+            }
+        }
         self.notes.insert(path, NoteEntry { text, parsed });
     }
 
@@ -473,10 +512,11 @@ impl KnowledgeIndex {
         let Some(entry) = self.notes.remove(path) else {
             return;
         };
-        if let Some(paths) = self.by_lower_path.get_mut(&path.to_lowercase()) {
+        let lower_path = path.to_lowercase();
+        if let Some(paths) = self.by_lower_path.get_mut(&lower_path) {
             paths.remove(path);
             if paths.is_empty() {
-                self.by_lower_path.remove(&path.to_lowercase());
+                self.by_lower_path.remove(&lower_path);
             }
         }
         let stem = stem_of(path).to_lowercase();
@@ -492,6 +532,19 @@ impl KnowledgeIndex {
                 paths.remove(path);
                 if paths.is_empty() {
                     self.by_alias.remove(&key);
+                }
+            }
+        }
+        for link in &entry.parsed.links {
+            let (k1, k2) = link_lookup_keys(&link.raw_target);
+            for key in k1.into_iter().chain(k2) {
+                if let Some(sources) = self.by_link_key.get_mut(&key) {
+                    if let Some(pos) = sources.iter().position(|s| s == path) {
+                        sources.swap_remove(pos);
+                    }
+                    if sources.is_empty() {
+                        self.by_link_key.remove(&key);
+                    }
                 }
             }
         }
@@ -607,14 +660,35 @@ impl KnowledgeIndex {
     }
 
     pub fn backlinks(&self, path: &str) -> Option<Vec<Backlink>> {
-        self.notes.get(path)?;
+        let target_entry = self.notes.get(path)?;
+        let mut candidate_sources: BTreeSet<&str> = BTreeSet::new();
+        candidate_sources.insert(path);
+        let stem = stem_of(path).to_lowercase();
+        if let Some(sources) = self.by_link_key.get(&stem) {
+            for s in sources {
+                candidate_sources.insert(s.as_str());
+            }
+        }
+        for alias in &target_entry.parsed.aliases {
+            let key = alias.trim().to_lowercase();
+            if !key.is_empty()
+                && let Some(sources) = self.by_link_key.get(&key)
+            {
+                for s in sources {
+                    candidate_sources.insert(s.as_str());
+                }
+            }
+        }
         let mut backlinks = Vec::new();
-        for (source, entry) in &self.notes {
+        for source in candidate_sources {
+            let Some(entry) = self.notes.get(source) else {
+                continue;
+            };
             for link in &entry.parsed.links {
                 if matches!(self.resolve(source, &link.raw_target), LinkResolution::Note(target) if target == path)
                 {
                     backlinks.push(Backlink {
-                        source: source.clone(),
+                        source: source.to_owned(),
                         line: link.line,
                         target: link.raw_target.clone(),
                         heading: link.heading.clone(),
@@ -671,18 +745,18 @@ impl KnowledgeIndex {
     }
 
     pub fn orphans(&self) -> Vec<String> {
-        let mut linked = BTreeSet::new();
+        let mut linked: HashSet<&str> = HashSet::with_capacity(self.notes.len());
         for (source, entry) in &self.notes {
             for link in &entry.parsed.links {
-                if let LinkResolution::Note(target) = self.resolve(source, &link.raw_target) {
-                    linked.insert(source.clone());
+                if let Some(target) = self.resolve_unique_note(source.as_str(), &link.raw_target) {
+                    linked.insert(source.as_str());
                     linked.insert(target);
                 }
             }
         }
         self.notes
             .keys()
-            .filter(|path| !linked.contains(*path))
+            .filter(|path| !linked.contains(path.as_str()))
             .cloned()
             .collect()
     }
@@ -958,35 +1032,168 @@ impl KnowledgeIndex {
         rewrites
     }
 
-    fn resolve_normalized_path(&self, normalized: &str) -> Option<LinkResolution> {
-        let mut forms = vec![normalized.to_owned()];
-        if note_extension(normalized).is_none() {
-            forms.push(format!("{normalized}.md"));
-            forms.push(format!("{normalized}.markdown"));
-            forms.push(format!("{normalized}.mkd"));
-            forms.push(format!("{normalized}.mdown"));
-            forms.push(format!("{normalized}.mkdn"));
-            forms.push(format!("{normalized}.mmd"));
+    fn resolve_unique_note<'a>(&'a self, source: &'a str, target: &str) -> Option<&'a str> {
+        let target = target.trim();
+        if target.is_empty() {
+            return Some(source);
         }
-        let mut exact = forms.iter().filter(|form| self.notes.contains_key(*form));
-        if let Some(path) = exact.next()
-            && exact.next().is_none()
+        if is_explicit_relative_target(target) {
+            let resolved_rel = resolve_relative_note_path(source, target)?;
+            return self.resolve_normalized_unique(&resolved_rel);
+        }
+        let normalized = normalize_note_path(target)?;
+        if let Some(hit) = self.resolve_normalized_unique(&normalized) {
+            return Some(hit);
+        }
+        if !target.starts_with('/')
+            && !dirname(source).is_empty()
+            && let Some(rel_candidate) = resolve_relative_note_path(source, &normalized)
+            && rel_candidate != normalized
+            && let Some(hit) = self.resolve_normalized_unique(&rel_candidate)
         {
-            return Some(LinkResolution::Note(path.clone()));
+            return Some(hit);
         }
-        let mut folded = BTreeSet::new();
-        for form in &forms {
-            if let Some(paths) = self.by_lower_path.get(&form.to_lowercase()) {
-                folded.extend(paths.iter().cloned());
+        let explicit_directory = normalized.contains('/');
+        let stem = stem_of(&normalized).to_lowercase();
+        if !explicit_directory && let Some(paths) = self.by_stem.get(&stem) {
+            if paths.len() == 1 {
+                return paths.iter().next().map(String::as_str);
+            }
+            let source_directory = dirname(source).to_lowercase();
+            let mut same_hit: Option<&str> = None;
+            for p in paths {
+                if dirname(p).to_lowercase() == source_directory {
+                    if same_hit.is_some() {
+                        return None;
+                    }
+                    same_hit = Some(p.as_str());
+                }
+            }
+            return same_hit;
+        }
+        if let Some(paths) = self.by_alias.get(&normalized.to_lowercase())
+            && paths.len() == 1
+        {
+            return paths.iter().next().map(String::as_str);
+        }
+        None
+    }
+
+    fn resolve_normalized_unique(&self, normalized: &str) -> Option<&str> {
+        const NOTE_EXTS: &[&str] = &["", ".md", ".markdown", ".mkd", ".mdown", ".mkdn", ".mmd"];
+        let exts: &[&str] = if note_extension(normalized).is_some() {
+            &[""]
+        } else {
+            NOTE_EXTS
+        };
+        let mut lower = String::with_capacity(normalized.len() + 9);
+        lower.push_str(&normalized.to_lowercase());
+        let base_lower_len = lower.len();
+
+        let mut single: Option<&str> = None;
+        let mut multiple = false;
+        for ext in exts {
+            lower.truncate(base_lower_len);
+            lower.push_str(ext);
+            if let Some(paths) = self.by_lower_path.get(lower.as_str()) {
+                for p in paths {
+                    let s = p.as_str();
+                    if let Some(first) = single {
+                        if first != s {
+                            multiple = true;
+                            break;
+                        }
+                    } else {
+                        single = Some(s);
+                    }
+                }
+                if multiple {
+                    break;
+                }
             }
         }
-        match folded.len() {
-            1 => Some(LinkResolution::Note(
-                folded.into_iter().next().unwrap_or_default(),
-            )),
-            0 => None,
-            _ => Some(LinkResolution::Ambiguous(folded.into_iter().collect())),
+        if !multiple {
+            return single;
         }
+        let mut exact = String::with_capacity(normalized.len() + 9);
+        exact.push_str(normalized);
+        let base_len = exact.len();
+        let mut exact_hit: Option<&str> = None;
+        for ext in exts {
+            exact.truncate(base_len);
+            exact.push_str(ext);
+            if let Some((k, _)) = self.notes.get_key_value(exact.as_str()) {
+                if exact_hit.is_some() {
+                    return None;
+                }
+                exact_hit = Some(k.as_str());
+            }
+        }
+        exact_hit
+    }
+
+    fn resolve_normalized_path(&self, normalized: &str) -> Option<LinkResolution> {
+        const NOTE_EXTS: &[&str] = &["", ".md", ".markdown", ".mkd", ".mdown", ".mkdn", ".mmd"];
+        let exts: &[&str] = if note_extension(normalized).is_some() {
+            &[""]
+        } else {
+            NOTE_EXTS
+        };
+        let mut lower = String::with_capacity(normalized.len() + 9);
+        lower.push_str(&normalized.to_lowercase());
+        let base_lower_len = lower.len();
+
+        let mut single: Option<&str> = None;
+        let mut multiple: Option<BTreeSet<&str>> = None;
+        for ext in exts {
+            lower.truncate(base_lower_len);
+            lower.push_str(ext);
+            if let Some(paths) = self.by_lower_path.get(lower.as_str()) {
+                for p in paths {
+                    let s = p.as_str();
+                    if let Some(set) = multiple.as_mut() {
+                        set.insert(s);
+                    } else if let Some(first) = single {
+                        if first != s {
+                            let mut set = BTreeSet::new();
+                            set.insert(first);
+                            set.insert(s);
+                            multiple = Some(set);
+                        }
+                    } else {
+                        single = Some(s);
+                    }
+                }
+            }
+        }
+
+        if let Some(set) = multiple {
+            // Multiple case-folded or multi-extension candidates: prefer a unique exact-case hit.
+            let mut exact = String::with_capacity(normalized.len() + 9);
+            exact.push_str(normalized);
+            let base_len = exact.len();
+            let mut exact_hit: Option<String> = None;
+            let mut exact_ambiguous = false;
+            for ext in exts {
+                exact.truncate(base_len);
+                exact.push_str(ext);
+                if self.notes.contains_key(exact.as_str()) {
+                    if exact_hit.is_some() {
+                        exact_ambiguous = true;
+                        break;
+                    }
+                    exact_hit = Some(exact.clone());
+                }
+            }
+            if !exact_ambiguous && let Some(hit) = exact_hit {
+                return Some(LinkResolution::Note(hit));
+            }
+            return Some(LinkResolution::Ambiguous(
+                set.into_iter().map(str::to_owned).collect(),
+            ));
+        }
+
+        single.map(|s| LinkResolution::Note(s.to_owned()))
     }
 
     pub fn resolve(&self, source: &str, target: &str) -> LinkResolution {
