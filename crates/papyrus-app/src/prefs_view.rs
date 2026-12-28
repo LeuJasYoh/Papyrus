@@ -17,10 +17,15 @@ use papyrus_core::Document;
 use papyrus_theme::{ThemeId, ViewZoom};
 
 impl Papyrus {
-    pub(super) fn preferences_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn preferences_overlay(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         if !self.prefs_panel.open {
             return None;
         }
+        let compact = f32::from(window.viewport_size().width) < 840.;
         let theme = papyrus_theme::preset(self.active_theme);
         let is_dark = theme.is_dark;
 
@@ -212,19 +217,19 @@ impl Papyrus {
         // Helper for two-column drop-action sub-row ("当拖入文件夹时  [在 Papyrus 中打开 ⌄]").
         let labeled_select = |row_label: &'static str, select_el: AnyElement| -> AnyElement {
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
-                .items_start()
-                .gap_3()
+                .when(compact, |d| d.flex_col().gap_1())
+                .when(!compact, |d| d.items_start().gap_3())
                 .child(
                     div()
-                        .w(px(164.))
-                        .flex_none()
-                        .pt(px(5.))
+                        .when(!compact, |d| d.w(px(152.)).flex_none().pt(px(5.)))
                         .text_xs()
                         .text_color(fg)
                         .child(SharedString::from(row_label)),
                 )
-                .child(div().flex_1().child(select_el))
+                .child(div().flex_1().min_w_0().w_full().child(select_el))
                 .into_any_element()
         };
 
@@ -245,17 +250,17 @@ impl Papyrus {
             Some(
                 div()
                     .mb_7()
+                    .w_full()
+                    .min_w_0()
                     .flex()
-                    .items_start()
-                    .gap_6()
+                    .when(compact, |d| d.flex_col().gap_2())
+                    .when(!compact, |d| d.items_start().gap_6())
                     .when(highlight, |d| {
                         d.pl_2().border_l_2().border_color(check_blue)
                     })
                     .child(
                         div()
-                            .w(px(196.))
-                            .flex_none()
-                            .pt(px(3.))
+                            .when(!compact, |d| d.w(px(184.)).flex_none().pt(px(3.)))
                             .flex()
                             .flex_col()
                             .gap_1()
@@ -278,6 +283,8 @@ impl Papyrus {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
+                            .w_full()
                             .max_w(px(480.))
                             .flex()
                             .flex_col()
@@ -1939,12 +1946,19 @@ impl Papyrus {
             div()
                 .id("preferences-modal")
                 .key_context("Preferences")
+                .occlude()
                 .absolute()
                 .inset_0()
                 .flex()
                 .flex_col()
                 .bg(canvas_bg)
                 .text_color(fg)
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| {
+                    cx.stop_propagation();
+                })
                 // Full-width top header bar ("偏好设置" ... | ×)
                 .child(
                     div()
@@ -1998,19 +2012,18 @@ impl Papyrus {
                         // Left navigation column (no vertical divider line)
                         .child(
                             div()
-                                .w(px(236.))
+                                .w(px(if compact { 168. } else { 236. }))
                                 .flex_none()
                                 .h_full()
-                                .pl_8()
-                                .pt_8()
-                                .pr_4()
+                                .when(compact, |d| d.pl_4().pt_5().pr_3())
+                                .when(!compact, |d| d.pl_8().pt_8().pr_4())
                                 .flex()
                                 .flex_col()
                                 .child(
                                     // Crisp search input with "查找…" placeholder + clear ×
                                     div()
                                         .relative()
-                                        .w(px(176.))
+                                        .w_full()
                                         .h(px(28.))
                                         .mb_5()
                                         .bg(input_bg)
@@ -2083,7 +2096,7 @@ impl Papyrus {
                                             )
                                         }),
                                 )
-                                .child(div().w(px(176.)).flex().flex_col().gap(px(2.)).children(
+                                .child(div().w_full().flex().flex_col().gap(px(2.)).children(
                                     PrefCategory::ALL.into_iter().enumerate().map(
                                         |(i, (c_id, label))| {
                                             let selected = cat == c_id;
@@ -2122,15 +2135,15 @@ impl Papyrus {
                             div()
                                 .id("prefs-scroll")
                                 .flex_1()
+                                .min_w_0()
                                 .h_full()
                                 .overflow_y_scroll()
-                                .pl_10()
-                                .pr_10()
-                                .pt_8()
-                                .pb_12()
+                                .when(compact, |d| d.px_5().pt_5().pb_8())
+                                .when(!compact, |d| d.pl_10().pr_10().pt_8().pb_12())
                                 .child(
                                     div()
                                         .w_full()
+                                        .min_w_0()
                                         .max_w(px(720.))
                                         .flex()
                                         .flex_col()

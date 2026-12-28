@@ -211,8 +211,15 @@ impl Render for Editor {
                     c.emit(CompletionKey(CompletionAction::Dismiss));
                     return;
                 }
-                e.cancel();
-                e.changed(w, c);
+                if e.marked().is_some() || !e.range().is_empty() {
+                    e.cancel();
+                    if !e.range().is_empty() {
+                        e.anchor = e.caret;
+                    }
+                    e.changed(w, c);
+                } else {
+                    c.propagate();
+                }
             }))
             .on_action(cx.listener(|e: &mut Self, _: &FollowLink, _, c| {
                 if !e.single_line {

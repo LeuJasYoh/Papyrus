@@ -53,6 +53,67 @@ pub fn cancel_active_ime_composition() {
 #[cfg(not(windows))]
 pub fn cancel_active_ime_composition() {}
 
+/// Sync the native Windows 10/11 titlebar chrome (light vs dark) with the
+/// active Papyrus theme for top-level windows belonging to this process.
+#[cfg(windows)]
+pub fn sync_window_dark_titlebar(is_dark: bool) {
+    use std::ffi::c_void;
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_USE_IMMERSIVE_DARK_MODE_LEGACY: u32 = 19;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnumWindows(
+            lp_enum_func: unsafe extern "system" fn(*mut c_void, isize) -> i32,
+            l_param: isize,
+        ) -> i32;
+        fn GetWindowThreadProcessId(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
+    }
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut c_void,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    unsafe extern "system" fn apply_to_own_window(hwnd: *mut c_void, l_param: isize) -> i32 {
+        let mut pid = 0u32;
+        // SAFETY: EnumWindows passes valid top-level window handles.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == std::process::id() {
+                let val: i32 = if l_param != 0 { 1 } else { 0 };
+                let hr = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    (&raw const val).cast(),
+                    std::mem::size_of::<i32>() as u32,
+                );
+                if hr != 0 {
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_USE_IMMERSIVE_DARK_MODE_LEGACY,
+                        (&raw const val).cast(),
+                        std::mem::size_of::<i32>() as u32,
+                    );
+                }
+            }
+        }
+        1
+    }
+
+    // SAFETY: Standard Win32 EnumWindows callback scoped strictly to HWNDs owned by this process.
+    unsafe {
+        EnumWindows(apply_to_own_window, if is_dark { 1 } else { 0 });
+    }
+}
+
+#[cfg(not(windows))]
+pub fn sync_window_dark_titlebar(_is_dark: bool) {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileStamp {
     pub len: u64,

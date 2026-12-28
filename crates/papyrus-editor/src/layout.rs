@@ -1247,7 +1247,8 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> SurfacePaint {
-        let width = (f32::from(bounds.size.width) - 2. * MARGIN).max(24.);
+        let h_margin = if self.single_line { 8.0 } else { MARGIN };
+        let width = (f32::from(bounds.size.width) - 2. * h_margin).max(24.);
         self.viewport = f32::from(bounds.size.height);
         let caret = self.display_caret();
         let base_row_h = self.base_row_height();
@@ -1292,10 +1293,12 @@ impl Editor {
         } else {
             width
         };
-        let left_pad = if self.is_preview() && width > col_width {
-            MARGIN + (width - col_width) * 0.5
+        let left_pad = if self.single_line {
+            h_margin
+        } else if self.is_preview() && width > col_width {
+            h_margin + (width - col_width) * 0.5
         } else {
-            MARGIN
+            h_margin
         };
         let top_pad = if self.single_line {
             px(4.)
@@ -1345,6 +1348,7 @@ impl Editor {
             } else {
                 (f32::from(bounds.size.height).max(600.) * 2.5).min(2600.)
             };
+            let mut reached_eof = false;
             while y < bounds.bottom() + px(overscan) {
                 let start_rows = state.rows.len();
                 let start_decor = state.decorations.len();
@@ -1423,9 +1427,24 @@ impl Editor {
                     self.pictures.visible.clear();
                 }
                 if last || next <= at {
+                    reached_eof = last;
                     break;
                 }
                 at = next;
+            }
+            if pass < 2
+                && !self.single_line
+                && !follow
+                && self.pin.is_none()
+                && target.is_none()
+                && reached_eof
+                && (self.top > 0 || self.skip > 0.)
+            {
+                let overshoot = f32::from(bounds.bottom() - (y + px(bottom_cushion)));
+                if overshoot > 1. {
+                    self.skip -= overshoot;
+                    continue;
+                }
             }
             if pass == 2 {
                 break;

@@ -1078,7 +1078,11 @@ impl Papyrus {
             .into_any_element()
     }
 
-    pub(super) fn menu_dropdown_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn menu_dropdown_overlay(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let group = self.open_menu?;
         let group_idx = TOP_MENUS.iter().position(|(g, _)| *g == group).unwrap_or(0);
         let ctx = self.command_context(cx);
@@ -1111,7 +1115,13 @@ impl Papyrus {
         }
 
         let lang = self.lang();
-        let left_offset = px(8. + group_idx as f32 * 48.);
+        let vp = window.viewport_size();
+        let vp_w = f32::from(vp.width);
+        let vp_h = f32::from(vp.height);
+        let menu_w = 268.0_f32;
+        let left_val = (8. + group_idx as f32 * 48.).min((vp_w - menu_w - 8.).max(4.));
+        let left_offset = px(left_val);
+        let max_menu_h = (vp_h - 38.).max(120.);
         let recent_files: Vec<std::path::PathBuf> =
             if group == MenuGroup::File && self.recent_submenu_open {
                 self.session_state
@@ -1125,10 +1135,13 @@ impl Papyrus {
                 Vec::new()
             };
         let dropdown = div()
+            .id("menu-dropdown-list")
             .absolute()
             .top(px(30.))
             .left(left_offset)
-            .w(px(268.))
+            .w(px(menu_w))
+            .max_h(px(max_menu_h))
+            .overflow_y_scroll()
             .py_1()
             .rounded_md()
             .bg(panel_bg)
@@ -1195,12 +1208,21 @@ impl Papyrus {
                 }
             }));
         let recent_panel = (!recent_files.is_empty()).then(|| {
+            let sub_w = 280.0_f32;
+            let sub_left = if left_val + menu_w - 2. + sub_w <= vp_w - 4. {
+                left_val + menu_w - 2.
+            } else {
+                (left_val - sub_w + 2.).max(4.)
+            };
+            let sub_top = 140.0_f32.min((vp_h - 180.).max(32.));
             div()
                 .id("recent-files-submenu")
                 .absolute()
-                .top(px(140.))
-                .left(left_offset + px(266.))
-                .w(px(280.))
+                .top(px(sub_top))
+                .left(px(sub_left))
+                .w(px(sub_w))
+                .max_h(px((vp_h - sub_top - 8.).max(100.)))
+                .overflow_y_scroll()
                 .py_1()
                 .rounded_md()
                 .bg(panel_bg)
@@ -1490,14 +1512,25 @@ impl Papyrus {
             ]);
         }
 
-        let est_height = if ctx.source_mode { 160. } else { 340. };
+        let mut est_height = 12.0_f32;
+        if let Some(issue) = self.editor.read(cx).spelling_issue_at_caret()
+            && !issue.suggestions.is_empty()
+        {
+            est_height += issue.suggestions.len().min(4) as f32 * 30. + 10.;
+        }
+        if !ctx.source_mode && ctx.in_table {
+            est_height += 3. * 32. + 10.;
+        }
+        est_height += if ctx.source_mode { 150. } else { 420. };
+
         let vp = window.viewport_size();
-        let left = f32::from(pos.x)
-            .min((f32::from(vp.width) - 252.).max(8.))
-            .max(8.);
+        let vp_w = f32::from(vp.width);
+        let vp_h = f32::from(vp.height);
+        let left = f32::from(pos.x).min((vp_w - 252.).max(8.)).max(8.);
         let top = f32::from(pos.y)
-            .min((f32::from(vp.height) - est_height).max(32.))
+            .min((vp_h - est_height - 8.).max(32.))
             .max(32.);
+        let max_h = (vp_h - top - 8.).max(120.);
 
         let panel = div()
             .id("context-menu")
@@ -1505,6 +1538,8 @@ impl Papyrus {
             .left(px(left))
             .top(px(top))
             .w(px(244.))
+            .max_h(px(max_h))
+            .overflow_y_scroll()
             .py_1()
             .rounded_md()
             .bg(panel_bg)

@@ -297,6 +297,11 @@ impl Papyrus {
             sidebar_before_source: None,
             pending_close_after_save: None,
         };
+        this.sync_auxiliary_editor_themes(active_theme, cx);
+        let init_dark = papyrus_theme::preset(active_theme).is_dark;
+        cx.on_next_frame(window, move |_, _, _| {
+            papyrus_platform::sync_window_dark_titlebar(init_dark);
+        });
         if !safe_mode {
             this.start_watcher(window, cx);
             this.start_recovery(window, cx);
@@ -944,12 +949,58 @@ impl Papyrus {
         cx.notify();
     }
 
+    fn dismiss_active_overlay(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.open_menu.is_some() || self.context_menu_pos.is_some() {
+            self.close_menus(cx);
+        } else if self.knowledge.rename.open {
+            self.close_rename_modal(w, cx);
+        } else if self.knowledge.link_picker.is_some() {
+            self.knowledge.link_picker = None;
+            self.editor.read(cx).focus_handle(cx).focus(w, cx);
+            cx.notify();
+        } else if self.knowledge.completion.open {
+            self.dismiss_wikilink_completion(cx);
+        } else if self.shortcuts_open {
+            self.shortcuts_open = false;
+            self.editor.read(cx).focus_handle(cx).focus(w, cx);
+            cx.notify();
+        } else if self.about_open {
+            self.about_open = false;
+            self.editor.read(cx).focus_handle(cx).focus(w, cx);
+            cx.notify();
+        } else if self.quick_open.open {
+            self.quick_open.open = false;
+            self.editor.read(cx).focus_handle(cx).focus(w, cx);
+            cx.notify();
+        } else if self.search_drawer.open {
+            self.close_search_drawer(w, cx);
+        } else if self.prefs_panel.open {
+            self.close_preferences(w, cx);
+        }
+    }
+
+    fn sync_auxiliary_editor_themes(&self, theme: ThemeId, cx: &mut Context<Self>) {
+        for input in [
+            &self.search_drawer.query_input,
+            &self.search_drawer.replace_input,
+            &self.quick_open.input,
+            &self.prefs_panel.search_input,
+            &self.workspace.search_input,
+            &self.knowledge.rename.input,
+            &self.sidebar.query,
+        ] {
+            input.update(cx, |e, c| e.set_theme(theme, c));
+        }
+    }
+
     fn select_theme(&mut self, theme: ThemeId, window: &Window, cx: &mut Context<Self>) {
         self.active_theme = theme;
         self.editor.update(cx, |e, c| e.set_theme(theme, c));
         for tab in &self.tabs {
             tab.editor.update(cx, |e, c| e.set_theme(theme, c));
         }
+        self.sync_auxiliary_editor_themes(theme, cx);
+        papyrus_platform::sync_window_dark_titlebar(papyrus_theme::preset(theme).is_dark);
         let is_dark_window = matches!(
             window.appearance(),
             gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark

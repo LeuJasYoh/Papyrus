@@ -48,7 +48,7 @@ pub(super) struct Sidebar {
     outline_id: Option<u64>,
     outline_cancel: Option<Arc<AtomicBool>>,
     outline_error: bool,
-    query: Entity<Editor>,
+    pub(super) query: Entity<Editor>,
     searching: bool,
     regex: bool,
     matches: Vec<Range<u64>>,

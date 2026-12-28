@@ -282,6 +282,12 @@ const ALERT_IMPORTANT: Color = Color::rgb(0x82, 0x50, 0xDF);
 const ALERT_WARNING: Color = Color::rgb(0x9A, 0x67, 0x00);
 const ALERT_CAUTION: Color = Color::rgb(0xCF, 0x22, 0x2E);
 
+const DARK_ALERT_NOTE: Color = Color::rgb(0x58, 0xA6, 0xFF);
+const DARK_ALERT_TIP: Color = Color::rgb(0x3F, 0xB9, 0x50);
+const DARK_ALERT_IMPORTANT: Color = Color::rgb(0xA3, 0x71, 0xF7);
+const DARK_ALERT_WARNING: Color = Color::rgb(0xD2, 0x99, 0x22);
+const DARK_ALERT_CAUTION: Color = Color::rgb(0xF8, 0x51, 0x49);
+
 pub fn preset(id: ThemeId) -> DocumentTheme {
     match id {
         ThemeId::Github => DocumentTheme {
@@ -477,11 +483,11 @@ pub fn preset(id: ThemeId) -> DocumentTheme {
             hr_color: Color::rgb(0xB4, 0xB4, 0xB4),
             highlight_bg: Color::rgb(0x5C, 0x52, 0x18),
             highlight_fg: Color::rgb(0xF2, 0xEC, 0xBF),
-            alert_note: ALERT_NOTE,
-            alert_tip: ALERT_TIP,
-            alert_important: ALERT_IMPORTANT,
-            alert_warning: ALERT_WARNING,
-            alert_caution: ALERT_CAUTION,
+            alert_note: DARK_ALERT_NOTE,
+            alert_tip: DARK_ALERT_TIP,
+            alert_important: DARK_ALERT_IMPORTANT,
+            alert_warning: DARK_ALERT_WARNING,
+            alert_caution: DARK_ALERT_CAUTION,
             writing_column_max_width_px: 832.0,
             base_font_size_px: 16.1,
             line_height: 1.618,
@@ -530,11 +536,11 @@ pub fn preset(id: ThemeId) -> DocumentTheme {
             hr_color: Color::rgb(0xB4, 0xB4, 0xB4),
             highlight_bg: Color::rgb(0x5C, 0x52, 0x18),
             highlight_fg: Color::rgb(0xF2, 0xEC, 0xBF),
-            alert_note: ALERT_NOTE,
-            alert_tip: ALERT_TIP,
-            alert_important: ALERT_IMPORTANT,
-            alert_warning: ALERT_WARNING,
-            alert_caution: ALERT_CAUTION,
+            alert_note: DARK_ALERT_NOTE,
+            alert_tip: DARK_ALERT_TIP,
+            alert_important: DARK_ALERT_IMPORTANT,
+            alert_warning: DARK_ALERT_WARNING,
+            alert_caution: DARK_ALERT_CAUTION,
             writing_column_max_width_px: 832.0,
             base_font_size_px: 16.1,
             line_height: 1.618,

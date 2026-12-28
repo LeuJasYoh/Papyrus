@@ -88,33 +88,10 @@ impl Render for Papyrus {
                 this.handle_external_drop(paths, w, c);
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, w, cx| {
-                if this.open_menu.is_some() || this.context_menu_pos.is_some() {
-                    this.close_menus(cx);
-                } else if this.knowledge.rename.open {
-                    this.close_rename_modal(w, cx);
-                } else if this.knowledge.link_picker.is_some() {
-                    this.knowledge.link_picker = None;
-                    this.editor.read(cx).focus_handle(cx).focus(w, cx);
-                    cx.notify();
-                } else if this.knowledge.completion.open {
-                    this.dismiss_wikilink_completion(cx);
-                } else if this.shortcuts_open {
-                    this.shortcuts_open = false;
-                    this.editor.read(cx).focus_handle(cx).focus(w, cx);
-                    cx.notify();
-                } else if this.about_open {
-                    this.about_open = false;
-                    this.editor.read(cx).focus_handle(cx).focus(w, cx);
-                    cx.notify();
-                } else if this.quick_open.open {
-                    this.quick_open.open = false;
-                    this.editor.read(cx).focus_handle(cx).focus(w, cx);
-                    cx.notify();
-                } else if this.search_drawer.open {
-                    this.close_search_drawer(w, cx);
-                } else if this.prefs_panel.open {
-                    this.close_preferences(w, cx);
-                }
+                this.dismiss_active_overlay(w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &papyrus_editor::Cancel, w, cx| {
+                this.dismiss_active_overlay(w, cx);
             }))
             .on_action(cx.listener(|this, _: &NewWindow, _, c| this.open_new_window(c)))
             .on_action(cx.listener(|this, _: &OpenQuickly, w, c| this.open_quick_open(w, c)))
@@ -470,10 +447,12 @@ impl Render for Papyrus {
                 d.child(overlay)
             })
             .when_some(self.quick_open_overlay(cx), |d, overlay| d.child(overlay))
-            .when_some(self.preferences_overlay(cx), |d, overlay| d.child(overlay))
+            .when_some(self.preferences_overlay(window, cx), |d, overlay| {
+                d.child(overlay)
+            })
             .when_some(self.shortcuts_overlay(cx), |d, overlay| d.child(overlay))
             .when_some(self.about_overlay(cx), |d, overlay| d.child(overlay))
-            .when_some(self.menu_dropdown_overlay(cx), |d, overlay| {
+            .when_some(self.menu_dropdown_overlay(window, cx), |d, overlay| {
                 d.child(overlay)
             })
             .when_some(self.context_menu_overlay(window, cx), |d, overlay| {
