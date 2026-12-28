@@ -988,7 +988,14 @@ impl Papyrus {
         mutation: SettingsMutation,
         cx: &mut Context<Self>,
     ) {
+        let sync_history = matches!(
+            mutation,
+            SettingsMutation::SetRecordRecentFiles(_) | SettingsMutation::ResetToDefaults
+        );
         let _effects = SettingsReducer::apply(&mut self.settings, mutation);
+        if sync_history {
+            self.record_history.set(self.settings.record_recent_files);
+        }
         self.sync_all_editors_and_persist(cx);
     }
 

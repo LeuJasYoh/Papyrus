@@ -146,6 +146,7 @@ impl Papyrus {
     ) {
         self.cancel_index();
         self.external_reload = None;
+        self.last_auto_attempt.remove(&self.editor.entity_id());
         let large = loaded.document.is_large();
         let read_only = loaded.file.is_read_only();
         self.file = loaded.file;

@@ -121,7 +121,7 @@ enum SaveMode {
 
 struct Papyrus {
     saving: std::collections::HashMap<gpui::EntityId, Option<papyrus_core::Snapshot>>,
-    last_auto_attempt: Option<u64>,
+    last_auto_attempt: std::collections::HashMap<gpui::EntityId, u64>,
     recovery: recovery::Recovery,
     editor: Entity<Editor>,
     file: FileSession,
@@ -222,7 +222,7 @@ impl Papyrus {
         let knowledge = KnowledgeUiState::new(window, cx);
         let mut this = Self {
             saving: Default::default(),
-            last_auto_attempt: None,
+            last_auto_attempt: Default::default(),
             recovery: Default::default(),
             editor,
             file: FileSession::new(),
@@ -920,6 +920,26 @@ mod cli_tests {
                 assert_eq!(app.tabs.len(), 1);
                 assert_eq!(app.editor.read(cx).document.prefix(8).unwrap(), "乙");
                 assert!(app.editor.read(cx).document.is_dirty());
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn reset_to_defaults_restores_history_recording_flag(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = cx.add_window_view(|w, cx| Papyrus::new(w, cx, None, true));
+        cx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.record_history.set(false);
+                app.apply_pref_mutation(
+                    papyrus_config::SettingsMutation::SetRecordRecentFiles(false),
+                    cx,
+                );
+                assert!(!app.record_history.get());
+                assert!(!app.settings.record_recent_files);
+
+                app.apply_pref_mutation(papyrus_config::SettingsMutation::ResetToDefaults, cx);
+                assert!(app.record_history.get());
+                assert!(app.settings.record_recent_files);
             })
         });
     }

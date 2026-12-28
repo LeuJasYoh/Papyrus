@@ -202,7 +202,9 @@ impl Papyrus {
             self.tabs.remove(self.active_slot)
         };
         let closed = self.swap_active(next);
-        self.recovery.forget(closed.editor.entity_id());
+        let closed_id = closed.editor.entity_id();
+        self.recovery.forget(closed_id);
+        self.last_auto_attempt.remove(&closed_id);
         let closed_was_dirty = closed.editor.read(cx).document.is_dirty();
         if closed_was_dirty && let Some(closed_path) = closed.file.path().map(PathBuf::from) {
             self.release_closed_tab_overlay(closed_path, cx);

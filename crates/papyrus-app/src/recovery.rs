@@ -4,29 +4,42 @@ use papyrus_config::DraftStore;
 use std::{
     collections::HashMap,
     io,
-    sync::OnceLock,
+    sync::Mutex,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 struct Lease {
     store: Arc<DraftStore>,
     id: String,
-    lock: OnceLock<std::fs::File>,
+    lock: Mutex<Option<std::fs::File>>,
     remove: AtomicBool,
 }
 
 impl Lease {
     fn claim(&self) -> io::Result<bool> {
-        if self.lock.get().is_some() {
+        let mut guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_some() {
             return Ok(true);
         }
         let Some(lock) = self.store.claim(&self.id)? else {
             return Ok(false);
         };
-        self.lock
-            .set(lock)
-            .map_err(|_| io::Error::other("草稿已锁定"))?;
+        *guard = Some(lock);
         Ok(true)
+    }
+
+    fn discard(&self) -> io::Result<()> {
+        let mut guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(lock) = guard.take() else {
+            return Ok(());
+        };
+        self.store.remove_draft_with_lock(&self.id, Some(lock))
     }
 }
 
@@ -34,8 +47,7 @@ impl Drop for Lease {
     fn drop(&mut self) {
         // A pending background writer holds the same lease until publication finishes.
         if self.remove.load(Ordering::Acquire)
-            && self.lock.get().is_some()
-            && let Err(error) = self.store.remove_draft(&self.id)
+            && let Err(error) = self.discard()
         {
             log::warn!("清理草稿失败 · {error}");
         }
@@ -121,7 +133,7 @@ impl Papyrus {
                                     Arc::new(Lease {
                                         store,
                                         id: new_id(),
-                                        lock: OnceLock::new(),
+                                        lock: Mutex::new(None),
                                         remove: AtomicBool::new(false),
                                     }),
                                     None,
@@ -215,7 +227,7 @@ impl Papyrus {
                 let lease = Arc::new(Lease {
                     store: store.clone(),
                     id,
-                    lock: OnceLock::new(),
+                    lock: Mutex::new(None),
                     remove: AtomicBool::new(false),
                 });
                 let reader = lease.clone();
@@ -288,7 +300,7 @@ impl Papyrus {
                                 this.status = format!("已恢复副本 · {name}");
                             }
                             Ok(1) => {
-                                if let Err(e) = store.remove_draft(&lease.id) {
+                                if let Err(e) = lease.discard() {
                                     this.status = format!("丢弃失败 · {e}")
                                 }
                             }

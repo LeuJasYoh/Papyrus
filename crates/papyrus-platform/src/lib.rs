@@ -131,12 +131,66 @@ pub fn move_exclusive(from: &Path, to: &Path) -> io::Result<()> {
 
 #[cfg(not(windows))]
 pub fn move_exclusive(from: &Path, to: &Path) -> io::Result<()> {
-    // No portable exclusive directory rename in std. Fail closed on unsupported moves.
-    if !fs::symlink_metadata(from)?.is_file() {
+    let from_meta = fs::symlink_metadata(from)?;
+    if from_meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "symbolic link is not supported",
+        ));
+    }
+    if from_meta.is_dir() {
+        match fs::symlink_metadata(to) {
+            Ok(_) if same_directory_entry(from, to) => return fs::rename(from, to),
+            Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        return fs::rename(from, to);
+    }
+    if !from_meta.is_file() {
         return Err(io::ErrorKind::Unsupported.into());
     }
-    fs::hard_link(from, to)?;
-    fs::remove_file(from)
+    match fs::hard_link(from, to) {
+        Ok(()) => {
+            if let Err(err) = fs::remove_file(from) {
+                let _ = fs::remove_file(to);
+                return Err(err);
+            }
+            Ok(())
+        }
+        Err(err)
+            if err.kind() == io::ErrorKind::AlreadyExists && same_directory_entry(from, to) =>
+        {
+            fs::rename(from, to)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(unix)]
+fn same_directory_entry(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if a.file_name() == b.file_name() {
+        return false;
+    }
+    let (Ok(ma), Ok(mb)) = (fs::symlink_metadata(a), fs::symlink_metadata(b)) else {
+        return false;
+    };
+    if (ma.dev(), ma.ino()) != (mb.dev(), mb.ino()) {
+        return false;
+    }
+    match (
+        a.parent().and_then(|p| fs::canonicalize(p).ok()),
+        b.parent().and_then(|p| fs::canonicalize(p).ok()),
+    ) {
+        (Some(pa), Some(pb)) => pa == pb,
+        _ => false,
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+fn same_directory_entry(_: &Path, _: &Path) -> bool {
+    false
 }
 
 /// Keep the original pathname intact until the complete temporary file is
@@ -420,5 +474,44 @@ mod tests {
                 usize::from(replace)
             );
         }
+    }
+
+    #[test]
+    fn move_exclusive_protects_existing_files_and_supports_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.md");
+        let dst = dir.path().join("dst.md");
+        let occupied = dir.path().join("occupied.md");
+        fs::write(&src, b"source").unwrap();
+        fs::write(&occupied, b"keep").unwrap();
+
+        assert!(move_exclusive(&src, &occupied).is_err());
+        assert_eq!(fs::read(&src).unwrap(), b"source");
+        assert_eq!(fs::read(&occupied).unwrap(), b"keep");
+
+        move_exclusive(&src, &dst).unwrap();
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dst).unwrap(), b"source");
+
+        #[cfg(windows)]
+        {
+            let upper = dir.path().join("DST.MD");
+            move_exclusive(&dst, &upper).unwrap();
+            assert_eq!(fs::read(&upper).unwrap(), b"source");
+        }
+
+        let dir_a = dir.path().join("folder_a");
+        let dir_b = dir.path().join("folder_b");
+        let dir_exist = dir.path().join("folder_exist");
+        fs::create_dir(&dir_a).unwrap();
+        fs::write(dir_a.join("note.md"), b"inside").unwrap();
+        fs::create_dir(&dir_exist).unwrap();
+
+        assert!(move_exclusive(&dir_a, &dir_exist).is_err());
+        assert!(dir_a.join("note.md").exists());
+
+        move_exclusive(&dir_a, &dir_b).unwrap();
+        assert!(!dir_a.exists());
+        assert_eq!(fs::read(dir_b.join("note.md")).unwrap(), b"inside");
     }
 }

@@ -178,9 +178,15 @@ impl DraftStore {
     }
 
     pub fn remove_draft(&self, id: &str) -> io::Result<()> {
+        self.remove_draft_with_lock(id, None)
+    }
+
+    /// Delete draft payload while still holding `lock`, then release the lock
+    /// handle before unlinking `.lock` so Windows does not leave delete-pending locks.
+    pub fn remove_draft_with_lock(&self, id: &str, lock: Option<fs::File>) -> io::Result<()> {
         let path = self.path(id)?;
         let legacy = path.with_extension("draft").try_exists()?;
-        for ext in ["draft", "json", "recovery", "lock"] {
+        for ext in ["draft", "json", "recovery"] {
             if !legacy && matches!(ext, "draft" | "json") {
                 continue;
             }
@@ -189,6 +195,15 @@ impl DraftStore {
             {
                 return Err(e);
             }
+        }
+        drop(lock);
+        if let Err(e) = fs::remove_file(path.with_extension("lock"))
+            && !matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+            )
+        {
+            return Err(e);
         }
         Ok(())
     }
@@ -272,5 +287,12 @@ mod tests {
         store.remove_draft("doc-2").unwrap();
         assert_eq!(store.ids().unwrap(), ["doc-1"]);
         assert!(store.load_draft("doc-1").is_err());
+
+        // Removing a claimed draft releases the lock handle cleanly and leaves no files behind.
+        store.save_draft("doc-3", None, 0, "locked").unwrap();
+        let lock = store.claim("doc-3").unwrap().unwrap();
+        store.remove_draft_with_lock("doc-3", Some(lock)).unwrap();
+        assert!(!store.path("doc-3").unwrap().exists());
+        assert!(!store.path("doc-3").unwrap().with_extension("lock").exists());
     }
 }

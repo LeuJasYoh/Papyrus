@@ -132,7 +132,9 @@ impl Papyrus {
                                     cx.notify();
                                 });
                                 if !this.editor.read(cx).document.is_dirty() {
-                                    this.recovery.forget(this.editor.entity_id());
+                                    let id = this.editor.entity_id();
+                                    this.recovery.forget(id);
+                                    this.last_auto_attempt.remove(&id);
                                 }
                                 if let Some(saved_path) = this.file.path().map(PathBuf::from) {
                                     this.session_state
@@ -204,10 +206,10 @@ impl Papyrus {
             }
             return;
         }
-        if !switching && self.last_auto_attempt == Some(content) {
+        if !switching && self.last_auto_attempt.get(&id) == Some(&content) {
             return;
         }
-        self.last_auto_attempt = Some(content);
+        self.last_auto_attempt.insert(id, content);
         self.saving.insert(id, None);
         let mut file = self.file.take_for_save();
         cx.spawn_in(w, async move |view, cx| {
@@ -341,5 +343,52 @@ mod tests {
         });
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "外部修改");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[gpui::test]
+    fn auto_save_tracks_attempts_per_editor_independently(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path_a = dir.path().join("a.md");
+        let path_b = dir.path().join("b.md");
+        std::fs::write(&path_a, "A0").unwrap();
+        std::fs::write(&path_b, "B0").unwrap();
+        let (app, cx) = cx.add_window_view(|w, cx| Papyrus::new(w, cx, None, true));
+        cx.update(|w, cx| {
+            app.update(cx, |app, cx| {
+                app.safe_mode = false;
+                app.settings.auto_save_enabled = true;
+                let loaded_a = papyrus_vfs::load(&path_a).unwrap();
+                app.file = loaded_a.file;
+                app.editor.update(cx, |e, _| {
+                    e.document = loaded_a.document;
+                    e.document.replace(0..0, "1").unwrap();
+                });
+                // External conflict causes Tab A's attempt to fail without overwriting disk.
+                std::fs::write(&path_a, "EXT").unwrap();
+                app.auto_save(false, w, cx);
+
+                app.new_tab(w, cx);
+                let loaded_b = papyrus_vfs::load(&path_b).unwrap();
+                app.file = loaded_b.file;
+                app.editor.update(cx, |e, _| {
+                    e.document = loaded_b.document;
+                    e.document.replace(0..0, "2").unwrap();
+                });
+                app.auto_save(false, w, cx);
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&path_a).unwrap(), "EXT");
+        assert_eq!(std::fs::read_to_string(&path_b).unwrap(), "2B0");
+        cx.update(|w, cx| {
+            app.update(cx, |app, cx| {
+                // Switching back to Tab A keeps its recorded failed attempt so it does not spam retries.
+                app.next_tab(w, cx);
+                app.status.clear();
+                app.auto_save(false, w, cx);
+                assert!(app.saving.is_empty());
+                assert!(app.status.is_empty());
+            })
+        });
     }
 }
