@@ -17,9 +17,17 @@ pub struct SessionState {
     pub active_index: usize,
     pub recent_files: Vec<PathBuf>,
     pub closed_files: Vec<PathBuf>,
+    pub last_folder: Option<PathBuf>,
 }
 
 impl SessionState {
+    pub fn record_folder(&mut self, path: PathBuf, record_enabled: bool) {
+        if !record_enabled {
+            return;
+        }
+        self.last_folder = Some(path);
+    }
+
     pub fn record_recent(&mut self, path: PathBuf, record_enabled: bool) {
         if !record_enabled {
             return;
@@ -49,6 +57,7 @@ impl SessionState {
     pub fn clear_recent(&mut self) {
         self.recent_files.clear();
         self.closed_files.clear();
+        self.last_folder = None;
     }
 }
 

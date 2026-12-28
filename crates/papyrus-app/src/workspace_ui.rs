@@ -169,6 +169,25 @@ impl Papyrus {
             self.set_workspace_root(folder, w, cx);
         }
     }
+    pub(super) fn open_folder_workspace(
+        &mut self,
+        dir: PathBuf,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sidebar.folder.as_ref() != Some(&dir) {
+            self.sidebar.tree.reset();
+            self.sidebar.entries.clear();
+            self.sidebar.folder = Some(dir.clone());
+        }
+        self.sidebar.visible = true;
+        self.sidebar.tab = SidebarTab::Files;
+        self.set_workspace_root(dir, w, cx);
+        self.rescan(cx);
+        self.start_watcher(w, cx);
+        cx.notify();
+    }
+
     pub(super) fn choose_folder(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.sidebar.visible = true;
         self.refresh_outline(w, cx);

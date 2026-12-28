@@ -359,7 +359,36 @@ impl Papyrus {
                                     }),
                                 ),
                             ],
-                        )],
+                        )]
+                        .into_iter()
+                        .chain(self.settings.is_startup_folder_visible().then(|| {
+                            let label = self
+                                .settings
+                                .startup_folder
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("尚未选择目录")
+                                .to_string();
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .truncate()
+                                        .child(label),
+                                )
+                                .child(action_btn(
+                                    "pref-pick-startup-folder",
+                                    "选择目录…",
+                                    Box::new(|this, w, c| this.choose_startup_folder_dialog(w, c)),
+                                ))
+                                .into_any_element()
+                        }))
+                        .collect(),
                     ),
                     make_section(
                         "大纲",
@@ -676,8 +705,7 @@ impl Papyrus {
                                 Box::new(|this, _, c| {
                                     this.settings.auto_pair_brackets =
                                         !this.settings.auto_pair_brackets;
-                                    this.persist_settings();
-                                    c.notify();
+                                    this.sync_all_editors_and_persist(c);
                                 }),
                             ),
                             check_row(
@@ -688,8 +716,7 @@ impl Papyrus {
                                 Box::new(|this, _, c| {
                                     this.settings.auto_pair_markdown =
                                         !this.settings.auto_pair_markdown;
-                                    this.persist_settings();
-                                    c.notify();
+                                    this.sync_all_editors_and_persist(c);
                                 }),
                             ),
                             check_row(
@@ -1354,6 +1381,7 @@ impl Papyrus {
                                 false,
                                 Box::new(|this, _, c| {
                                     this.settings.debug_logging = !this.settings.debug_logging;
+                                    crate::logging::set_debug_logging(this.settings.debug_logging);
                                     this.persist_settings();
                                     c.notify();
                                 }),

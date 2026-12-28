@@ -959,6 +959,8 @@ impl Papyrus {
         let copy_md = self.settings.copy_markdown_by_default;
         let line_wise = self.settings.line_wise_copy_cut;
         let indent_sz = self.settings.indent_size;
+        let pair_brackets = self.settings.auto_pair_brackets;
+        let pair_markdown = self.settings.auto_pair_markdown;
         editor.update(cx, |e, cx| {
             e.set_theme(theme_id, cx);
             e.set_zoom(zoom, cx);
@@ -967,6 +969,8 @@ impl Papyrus {
             e.copy_markdown_by_default = copy_md;
             e.line_wise_copy_cut = line_wise;
             e.indent_size = indent_sz;
+            e.auto_pair_brackets = pair_brackets;
+            e.auto_pair_markdown = pair_markdown;
             e.set_dialect(dialect, cx);
             cx.notify();
         });
@@ -992,11 +996,18 @@ impl Papyrus {
             mutation,
             SettingsMutation::SetRecordRecentFiles(_) | SettingsMutation::ResetToDefaults
         );
-        let _effects = SettingsReducer::apply(&mut self.settings, mutation);
+        let reset = matches!(mutation, SettingsMutation::ResetToDefaults);
+        let effects = SettingsReducer::apply(&mut self.settings, mutation);
         if sync_history {
             self.record_history.set(self.settings.record_recent_files);
         }
+        if reset {
+            crate::logging::set_debug_logging(self.settings.debug_logging);
+        }
         self.sync_all_editors_and_persist(cx);
+        if effects.contains(&papyrus_config::SettingsSideEffect::RefreshFileTree) {
+            self.rescan(cx);
+        }
     }
 
     pub(super) fn persist_settings(&mut self) {

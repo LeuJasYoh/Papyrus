@@ -122,7 +122,12 @@ impl RollingLogger {
 
 impl log::Log for RollingLogger {
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.level() <= log::Level::Info
+        let max = if DEBUG_LOGGING.load(Ordering::Relaxed) {
+            log::Level::Debug
+        } else {
+            log::Level::Info
+        };
+        metadata.level() <= max
     }
 
     fn log(&self, record: &log::Record<'_>) {
@@ -149,6 +154,7 @@ impl log::Log for RollingLogger {
 
 static LOGGER: RollingLogger = RollingLogger::new();
 static FIRST_FRAME_PRESENTED: AtomicBool = AtomicBool::new(false);
+static DEBUG_LOGGING: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn init() {
     if let Ok(paths) = StoragePaths::resolve() {
@@ -156,6 +162,15 @@ pub(crate) fn init() {
     }
     let _ = log::set_logger(&LOGGER);
     log::set_max_level(log::LevelFilter::Info);
+}
+
+pub(crate) fn set_debug_logging(enabled: bool) {
+    DEBUG_LOGGING.store(enabled, Ordering::Relaxed);
+    log::set_max_level(if enabled {
+        log::LevelFilter::Debug
+    } else {
+        log::LevelFilter::Info
+    });
 }
 
 pub(crate) fn mark_first_frame_presented() {

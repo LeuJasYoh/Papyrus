@@ -40,16 +40,22 @@ impl TreeState {
     }
 }
 
-fn scan(path: &Path, depth: usize, expanded: &HashSet<PathBuf>, out: &mut Vec<(usize, Entry)>) {
+fn scan(
+    path: &Path,
+    depth: usize,
+    expanded: &HashSet<PathBuf>,
+    show_hidden: bool,
+    out: &mut Vec<(usize, Entry)>,
+) {
     if depth > 8 || out.len() >= 1500 {
         return;
     }
-    if let Ok(entries) = papyrus_workspace::directory(path) {
+    if let Ok(entries) = papyrus_workspace::directory_with_options(path, show_hidden) {
         for e in entries {
             let child = (e.directory && expanded.contains(&e.path)).then(|| e.path.clone());
             out.push((depth, e));
             if let Some(child) = child {
-                scan(&child, depth + 1, expanded, out)
+                scan(&child, depth + 1, expanded, show_hidden, out)
             }
             if out.len() >= 1500 {
                 break;
@@ -78,12 +84,13 @@ impl Papyrus {
         }
         tree.running = true;
         let expanded = tree.expanded.clone();
+        let show_hidden = self.settings.show_hidden_files;
         let worker = cx.background_executor().spawn(async move {
             // Establish the next watch before taking the snapshot. A failed
             // registration falls back to the regular workspace heartbeat.
             let watch = DirectoryWatch::open(&folder).ok();
             let mut entries = Vec::new();
-            scan(&folder, 0, &expanded, &mut entries);
+            scan(&folder, 0, &expanded, show_hidden, &mut entries);
             (folder, entries, watch)
         });
         cx.spawn(async move |view, cx| {

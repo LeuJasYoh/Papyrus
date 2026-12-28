@@ -84,6 +84,9 @@ impl Render for Papyrus {
             .flex_col()
             .bg(page_bg)
             .text_color(fg)
+            .on_drop::<gpui::ExternalPaths>(cx.listener(|this, paths, w, c| {
+                this.handle_external_drop(paths, w, c);
+            }))
             .on_action(cx.listener(|this, _: &DismissOverlay, w, cx| {
                 if this.open_menu.is_some() || this.context_menu_pos.is_some() {
                     this.close_menus(cx);
@@ -136,6 +139,7 @@ impl Render for Papyrus {
             .on_action(cx.listener(|this, _: &SourceMode, w, c| this.toggle_source_mode(w, c)))
             .on_action(cx.listener(|this, _: &ToggleStatusBar, _, c| {
                 this.settings.show_status_bar = !this.settings.show_status_bar;
+                this.persist_settings();
                 c.notify();
             }))
             .on_action(cx.listener(|this, _: &ZoomIn, w, c| {
@@ -235,16 +239,19 @@ impl Render for Papyrus {
                 this.editor.update(c, |e, c| e.insert_default_table(w, c));
             }))
             .on_action(cx.listener(|this, _: &ParaOrderedList, w, c| {
+                let prefix = this.ol_prefix();
                 this.editor
-                    .update(c, |e, c| e.toggle_line_prefix("1. ", w, c));
+                    .update(c, |e, c| e.toggle_line_prefix(prefix, w, c));
             }))
             .on_action(cx.listener(|this, _: &ParaUnorderedList, w, c| {
+                let prefix = this.ul_prefix();
                 this.editor
-                    .update(c, |e, c| e.toggle_line_prefix("- ", w, c));
+                    .update(c, |e, c| e.toggle_line_prefix(prefix, w, c));
             }))
             .on_action(cx.listener(|this, _: &ParaTaskList, w, c| {
+                let prefix = this.task_prefix();
                 this.editor
-                    .update(c, |e, c| e.toggle_line_prefix("- [ ] ", w, c));
+                    .update(c, |e, c| e.toggle_line_prefix(prefix, w, c));
             }))
             .on_action(cx.listener(|this, _: &ParaQuote, w, c| {
                 this.editor

@@ -174,6 +174,10 @@ impl Papyrus {
         self.workspace.cancel_search();
         self.workspace.generation = self.workspace.generation.wrapping_add(1);
         self.workspace.root = Some(canonical.clone());
+        self.session_state
+            .borrow_mut()
+            .record_folder(canonical.clone(), self.record_history.get());
+        self.persist_history();
         self.workspace.watch = None;
         self.workspace.last_scan = None;
         self.workspace.discovered = 0;

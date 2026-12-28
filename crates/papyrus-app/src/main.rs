@@ -191,7 +191,19 @@ impl Papyrus {
                 .map(|outcome| outcome.settings)
                 .unwrap_or_default()
         };
-        let active_theme = ThemeId::from_id(&settings.light_theme_id).unwrap_or_default();
+        if !safe_mode {
+            logging::set_debug_logging(settings.debug_logging);
+        }
+        let is_dark_window = matches!(
+            window.appearance(),
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+        );
+        let theme_key = if settings.use_separate_dark_theme && is_dark_window {
+            settings.dark_theme_id.as_str()
+        } else {
+            settings.light_theme_id.as_str()
+        };
+        let active_theme = ThemeId::from_id(theme_key).unwrap_or_default();
         let zoom = ViewZoom::new(settings.default_zoom_level);
         let custom_font = settings
             .use_custom_font_size
@@ -201,6 +213,8 @@ impl Papyrus {
         let copy_md = settings.copy_markdown_by_default;
         let line_wise = settings.line_wise_copy_cut;
         let indent_sz = settings.indent_size;
+        let pair_brackets = settings.auto_pair_brackets;
+        let pair_markdown = settings.auto_pair_markdown;
         editor.update(cx, |e, cx| {
             e.preferred_newline = default_newline(&settings).into();
             e.theme_id = active_theme;
@@ -211,6 +225,8 @@ impl Papyrus {
             e.copy_markdown_by_default = copy_md;
             e.line_wise_copy_cut = line_wise;
             e.indent_size = indent_sz;
+            e.auto_pair_brackets = pair_brackets;
+            e.auto_pair_markdown = pair_markdown;
             cx.notify();
         });
         let session_state = if safe_mode || !settings.record_recent_files {
@@ -273,6 +289,8 @@ impl Papyrus {
         }
         if let Some(path) = path {
             this.open_path(path, window, cx);
+        } else if !safe_mode {
+            this.apply_startup_action(window, cx);
         }
         this
     }
@@ -381,6 +399,15 @@ impl Papyrus {
     }
 
     fn open_new_window(&mut self, cx: &mut Context<Self>) {
+        self.open_new_window_with(None, None, cx);
+    }
+
+    fn open_new_window_with(
+        &mut self,
+        path: Option<PathBuf>,
+        folder: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         let safe_mode = self.safe_mode;
         let history = self.session_state.clone();
         let recording = self.record_history.clone();
@@ -392,13 +419,282 @@ impl Papyrus {
             },
             move |window, cx| {
                 cx.new(|cx| {
-                    let mut app = Papyrus::new(window, cx, None, safe_mode);
+                    let mut app = Papyrus::new(window, cx, path, safe_mode);
                     app.session_state = history;
                     app.record_history = recording;
+                    if let Some(dir) = folder {
+                        app.open_folder_workspace(dir, window, cx);
+                    }
                     app
                 })
             },
         );
+    }
+
+    fn apply_startup_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use papyrus_config::StartupAction;
+        match self.settings.startup_action {
+            StartupAction::OpenNewBlank => {}
+            StartupAction::OpenLastFile => {
+                let candidate = {
+                    let state = self.session_state.borrow();
+                    state
+                        .recent_files
+                        .iter()
+                        .chain(state.closed_files.iter())
+                        .find(|p| p.is_file())
+                        .cloned()
+                };
+                if let Some(file) = candidate {
+                    self.open_path(file, window, cx);
+                }
+            }
+            StartupAction::RestoreLastClosed => {
+                let (folder, file) = {
+                    let state = self.session_state.borrow();
+                    let folder = state.last_folder.clone().filter(|p| p.is_dir());
+                    let file = state
+                        .recent_files
+                        .iter()
+                        .chain(state.closed_files.iter())
+                        .find(|p| p.is_file())
+                        .cloned();
+                    (folder, file)
+                };
+                if let Some(dir) = folder {
+                    self.open_folder_workspace(dir, window, cx);
+                }
+                if let Some(file) = file {
+                    self.open_path(file, window, cx);
+                }
+            }
+            StartupAction::OpenCustomFolder => {
+                if let Some(dir) = self
+                    .settings
+                    .startup_folder
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_dir())
+                {
+                    self.open_folder_workspace(dir, window, cx);
+                }
+            }
+        }
+    }
+
+    fn choose_startup_folder_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择启动目录".into()),
+        });
+        self.busy = true;
+        cx.spawn_in(window, async move |view, cx| {
+            let chosen = paths.await;
+            let _ = cx.update(|_, cx| {
+                view.update(cx, |this, cx| {
+                    this.busy = false;
+                    if let Ok(Ok(Some(list))) = chosen
+                        && let Some(dir) = list.into_iter().next()
+                    {
+                        this.settings.startup_folder = Some(dir.to_string_lossy().into_owned());
+                        this.persist_settings();
+                        this.status = format!("已设置启动目录 · {}", dir.display());
+                    }
+                    cx.notify();
+                })
+            });
+        })
+        .detach();
+    }
+
+    fn ul_prefix(&self) -> &'static str {
+        match self.settings.ul_style {
+            papyrus_config::UnorderedListStyle::Dash => "- ",
+            papyrus_config::UnorderedListStyle::Asterisk => "* ",
+            papyrus_config::UnorderedListStyle::Plus => "+ ",
+        }
+    }
+
+    fn ol_prefix(&self) -> &'static str {
+        match self.settings.ol_style {
+            papyrus_config::OrderedListStyle::Dot => "1. ",
+            papyrus_config::OrderedListStyle::Paren => "1) ",
+        }
+    }
+
+    fn task_prefix(&self) -> &'static str {
+        match self.settings.ul_style {
+            papyrus_config::UnorderedListStyle::Dash => "- [ ] ",
+            papyrus_config::UnorderedListStyle::Asterisk => "* [ ] ",
+            papyrus_config::UnorderedListStyle::Plus => "+ [ ] ",
+        }
+    }
+
+    fn handle_external_drop(
+        &mut self,
+        paths: &gpui::ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use papyrus_config::DropAction;
+        for raw in paths.paths() {
+            let Ok(meta) = std::fs::symlink_metadata(raw) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                self.status = "不支持拖入符号链接".into();
+                cx.notify();
+                continue;
+            }
+            if meta.is_dir() {
+                match self.settings.drop_folder_action {
+                    DropAction::OpenInNewWindow => {
+                        self.open_new_window_with(None, Some(raw.clone()), cx);
+                    }
+                    DropAction::OpenInCurrentWindow => {
+                        self.open_folder_workspace(raw.clone(), window, cx);
+                    }
+                    DropAction::InsertLink => {
+                        let label = raw
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| raw.display().to_string());
+                        let href = format_link_target(
+                            raw,
+                            self.file.path(),
+                            self.settings.prefer_relative_image_path,
+                            self.settings.relative_path_with_dot,
+                            self.settings.auto_escape_image_url,
+                        );
+                        let md = format!("[{label}]({href})");
+                        self.insert_dropped_markdown(&md, window, cx);
+                    }
+                }
+            } else if meta.is_file() {
+                if is_image_path(raw) {
+                    match self.prepare_dropped_image(raw) {
+                        Ok(md) => self.insert_dropped_markdown(&md, window, cx),
+                        Err(err) => {
+                            self.status = format!("插入图片失败 · {err}");
+                            cx.notify();
+                        }
+                    }
+                } else {
+                    match self.settings.drop_file_action {
+                        DropAction::OpenInNewWindow => {
+                            self.open_new_window_with(Some(raw.clone()), None, cx);
+                        }
+                        DropAction::OpenInCurrentWindow => {
+                            self.open_path(raw.clone(), window, cx);
+                        }
+                        DropAction::InsertLink => {
+                            let label = raw
+                                .file_stem()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| raw.display().to_string());
+                            let href = format_link_target(
+                                raw,
+                                self.file.path(),
+                                self.settings.prefer_relative_image_path,
+                                self.settings.relative_path_with_dot,
+                                self.settings.auto_escape_image_url,
+                            );
+                            let md = format!("[{label}]({href})");
+                            self.insert_dropped_markdown(&md, window, cx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn insert_dropped_markdown(&mut self, md: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let caret = self.editor.read(cx).caret_offset();
+        let next = caret + md.len() as u64;
+        let _ = self.editor.update(cx, |e, c| {
+            e.replace_range_undoable(caret..caret, md, next, window, c)
+        });
+        cx.notify();
+    }
+
+    fn prepare_dropped_image(&self, source: &std::path::Path) -> std::io::Result<String> {
+        use papyrus_config::ImageInsertAction;
+        let alt = source
+            .file_stem()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "image".into());
+        let doc_path = self.file.path();
+        let target_path = match self.settings.image_insert_action {
+            ImageInsertAction::KeepOriginal => source.to_path_buf(),
+            action if self.settings.apply_image_rule_to_local => {
+                if let Some(doc) = doc_path
+                    && let Some(parent) = doc.parent()
+                {
+                    let dest_dir = match action {
+                        ImageInsertAction::CopyToSameDir => parent.to_path_buf(),
+                        ImageInsertAction::CopyToAssetsDir => parent.join("assets"),
+                        ImageInsertAction::CopyToPerFileAssetsDir => {
+                            let stem = doc
+                                .file_stem()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "Untitled".into());
+                            parent.join(format!("{stem}.assets"))
+                        }
+                        ImageInsertAction::CopyToCustomFolder
+                        | ImageInsertAction::MoveToCustomFolder => {
+                            let stem = doc
+                                .file_stem()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "Untitled".into());
+                            let raw = self
+                                .settings
+                                .custom_image_folder
+                                .replace("${filename}", &stem);
+                            let candidate = PathBuf::from(&raw);
+                            if candidate.is_absolute() {
+                                candidate
+                            } else {
+                                parent.join(candidate)
+                            }
+                        }
+                        ImageInsertAction::KeepOriginal => parent.to_path_buf(),
+                    };
+                    std::fs::create_dir_all(&dest_dir)?;
+                    let file_name = source
+                        .file_name()
+                        .ok_or_else(|| std::io::Error::other("missing image filename"))?;
+                    let dest = unique_child_path(&dest_dir, file_name);
+                    let bytes = std::fs::read(source)?;
+                    papyrus_platform::atomic_write(
+                        &dest,
+                        false,
+                        |f| {
+                            use std::io::Write;
+                            f.write_all(&bytes)
+                        },
+                        || Ok(()),
+                    )?;
+                    dest
+                } else {
+                    source.to_path_buf()
+                }
+            }
+            _ => source.to_path_buf(),
+        };
+        let href = format_link_target(
+            &target_path,
+            doc_path,
+            self.settings.prefer_relative_image_path,
+            self.settings.relative_path_with_dot,
+            self.settings.auto_escape_image_url,
+        );
+        Ok(format!("![{alt}]({href})"))
     }
 
     fn persist_history(&mut self) {
@@ -545,6 +841,95 @@ impl Papyrus {
         .detach();
         cx.notify();
     }
+}
+
+fn is_image_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp"
+            )
+        })
+}
+
+fn unique_child_path(dir: &std::path::Path, file_name: &std::ffi::OsStr) -> PathBuf {
+    let candidate = dir.join(file_name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path = std::path::Path::new(file_name);
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "image".into());
+    let ext = path
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    for idx in 1..10000u32 {
+        let alt = dir.join(format!("{stem}-{idx}{ext}"));
+        if !alt.exists() {
+            return alt;
+        }
+    }
+    candidate
+}
+
+fn format_link_target(
+    target: &std::path::Path,
+    document: Option<&std::path::Path>,
+    prefer_relative: bool,
+    with_dot: bool,
+    escape_url: bool,
+) -> String {
+    let raw = if prefer_relative
+        && let Some(doc_dir) = document.and_then(|p| p.parent())
+        && let Some(rel) = relative_path(doc_dir, target)
+    {
+        if with_dot && !rel.starts_with('.') {
+            format!("./{rel}")
+        } else {
+            rel
+        }
+    } else {
+        target
+            .to_string_lossy()
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&target.to_string_lossy())
+            .replace('\\', "/")
+    };
+    if escape_url {
+        raw.replace(' ', "%20")
+            .replace('(', "%28")
+            .replace(')', "%29")
+    } else {
+        raw
+    }
+}
+
+fn relative_path(base: &std::path::Path, target: &std::path::Path) -> Option<String> {
+    let base_c = std::fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
+    let target_c = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    let base_parts: Vec<_> = base_c.components().collect();
+    let target_parts: Vec<_> = target_c.components().collect();
+    if base_parts.first() != target_parts.first() {
+        return None;
+    }
+    let common = base_parts
+        .iter()
+        .zip(target_parts.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut out = Vec::new();
+    for _ in common..base_parts.len() {
+        out.push("..".to_string());
+    }
+    for comp in &target_parts[common..] {
+        out.push(comp.as_os_str().to_string_lossy().into_owned());
+    }
+    Some(out.join("/"))
 }
 
 fn default_newline(settings: &AppSettings) -> &'static str {
@@ -724,6 +1109,7 @@ fn main() {
             KeyBinding::new("ctrl-/", SourceMode, None),
             KeyBinding::new("ctrl-shift-l", ToggleSidebar, None),
             KeyBinding::new("ctrl-shift-f", ShowSearch, None),
+            KeyBinding::new("ctrl-alt-f", ShowSearch, None),
             KeyBinding::new("escape", DismissOverlay, Some("PapyrusMenuOpen")),
             KeyBinding::new("escape", DismissOverlay, Some("SearchPanel")),
             KeyBinding::new("escape", DismissOverlay, Some("QuickOpen")),
@@ -949,6 +1335,73 @@ mod cli_tests {
                 app.apply_pref_mutation(papyrus_config::SettingsMutation::ResetToDefaults, cx);
                 assert!(app.record_history.get());
                 assert!(app.settings.record_recent_files);
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn preferences_wiring_for_auto_pair_lists_startup_and_image_drop(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::EntityInputHandler;
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("doc.md");
+        let img = dir.path().join("my photo.png");
+        std::fs::write(&note, "hello").unwrap();
+        std::fs::write(&img, b"PNGDATA").unwrap();
+
+        let (app, cx) = cx.add_window_view(|w, cx| Papyrus::new(w, cx, None, true));
+        cx.update(|w, cx| {
+            app.update(cx, |app, cx| {
+                // 1. Auto-pair brackets and Markdown delimiters + skip-over closer.
+                app.settings.auto_pair_brackets = true;
+                app.settings.auto_pair_markdown = true;
+                app.sync_all_editors_and_persist(cx);
+                app.editor.update(cx, |e, c| {
+                    e.replace_text_in_range(None, "(", w, c);
+                    assert_eq!(e.document.prefix(16).unwrap(), "()");
+                    assert_eq!(e.caret_offset(), 1);
+                    e.replace_text_in_range(None, "x", w, c);
+                    e.replace_text_in_range(None, ")", w, c);
+                    assert_eq!(e.document.prefix(16).unwrap(), "(x)");
+                    assert_eq!(e.caret_offset(), 3);
+                    e.replace_text_in_range(None, "`", w, c);
+                    assert_eq!(e.document.prefix(16).unwrap(), "(x)``");
+                });
+
+                // 2. List marker preferences.
+                app.settings.ul_style = papyrus_config::UnorderedListStyle::Asterisk;
+                app.settings.ol_style = papyrus_config::OrderedListStyle::Paren;
+                assert_eq!(app.ul_prefix(), "* ");
+                assert_eq!(app.ol_prefix(), "1) ");
+                assert_eq!(app.task_prefix(), "* [ ] ");
+
+                // 3. Image drop copy + relative path + ./ prefix + URL escaping.
+                let loaded = papyrus_vfs::load(&note).unwrap();
+                app.file = loaded.file;
+                app.settings.image_insert_action =
+                    papyrus_config::ImageInsertAction::CopyToAssetsDir;
+                app.settings.apply_image_rule_to_local = true;
+                app.settings.prefer_relative_image_path = true;
+                app.settings.relative_path_with_dot = true;
+                app.settings.auto_escape_image_url = true;
+                let md = app.prepare_dropped_image(&img).unwrap();
+                assert_eq!(md, "![my photo](./assets/my%20photo.png)");
+                assert_eq!(
+                    std::fs::read(dir.path().join("assets").join("my photo.png")).unwrap(),
+                    b"PNGDATA"
+                );
+                // Second drop never clobbers existing image copy.
+                let md2 = app.prepare_dropped_image(&img).unwrap();
+                assert_eq!(md2, "![my photo](./assets/my%20photo-1.png)");
+
+                // 4. Startup custom folder wiring.
+                app.settings.startup_action = papyrus_config::StartupAction::OpenCustomFolder;
+                app.settings.startup_folder = Some(dir.path().to_string_lossy().into_owned());
+                app.apply_startup_action(w, cx);
+                assert!(app.sidebar.visible);
+                assert_eq!(app.sidebar.tab, SidebarTab::Files);
+                assert!(app.workspace.root.is_some());
             })
         });
     }

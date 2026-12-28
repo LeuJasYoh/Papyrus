@@ -313,6 +313,10 @@ pub fn outline_from_parse(
 /// [`MARKDOWN_EXTENSIONS`] and [`TEXT_EXTENSIONS`]. Errors reading the
 /// directory itself are propagated.
 pub fn directory(path: &Path) -> io::Result<Vec<Entry>> {
+    directory_with_options(path, true)
+}
+
+pub fn directory_with_options(path: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(path)? {
         let entry = entry?;
@@ -321,7 +325,20 @@ pub fn directory(path: &Path) -> io::Result<Vec<Entry>> {
         if file_type.is_symlink() {
             continue;
         }
+        let name = entry.file_name();
+        if let Some(name_str) = name.to_str() {
+            // Never surface Papyrus internal save/export/probe temp files in the file tree.
+            if name_str.starts_with(".papyrus-") {
+                continue;
+            }
+            if !show_hidden && name_str.starts_with('.') {
+                continue;
+            }
+        }
         let path = entry.path();
+        if !show_hidden && is_os_hidden(&path) {
+            continue;
+        }
         if file_type.is_dir() {
             entries.push(Entry {
                 path,
@@ -336,6 +353,20 @@ pub fn directory(path: &Path) -> io::Result<Vec<Entry>> {
     }
     entries.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(entries)
+}
+
+#[cfg(windows)]
+fn is_os_hidden(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    fs::symlink_metadata(path)
+        .map(|m| m.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn is_os_hidden(_: &Path) -> bool {
+    false
 }
 
 fn is_markdown_or_text(path: &Path) -> bool {
@@ -848,5 +879,27 @@ mod tests {
         let file = dir.0.join("file.md");
         fs::write(&file, "x").unwrap();
         assert!(directory(&file).is_err());
+    }
+
+    #[test]
+    fn directory_with_options_respects_hidden_flag_and_skips_papyrus_temps() {
+        let dir = TempDir::new("hidden-filter").unwrap();
+        fs::write(dir.0.join("visible.md"), "ok").unwrap();
+        fs::write(dir.0.join(".hidden.md"), "secret").unwrap();
+        fs::write(dir.0.join(".papyrus-tmp123"), "temp").unwrap();
+
+        let default_names: Vec<String> = directory_with_options(&dir.0, false)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(default_names, vec!["visible.md"]);
+
+        let hidden_names: Vec<String> = directory_with_options(&dir.0, true)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(hidden_names, vec![".hidden.md", "visible.md"]);
     }
 }

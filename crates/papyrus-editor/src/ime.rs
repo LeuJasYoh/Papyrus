@@ -107,6 +107,93 @@ impl Editor {
     fn to_utf16_range(&self, range: Range<u64>) -> Option<Range<usize>> {
         Some(self.to_utf16(range.start)?..self.to_utf16(range.end)?)
     }
+
+    fn try_auto_pair(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let mut chars = text.chars();
+        let (Some(ch), None) = (chars.next(), chars.next()) else {
+            return false;
+        };
+        let range = self.range();
+        // Skip over an already-present closing bracket when typing the same closer.
+        if self.auto_pair_brackets
+            && range.is_empty()
+            && matches!(ch, ')' | ']' | '}' | '）' | '】' | '」')
+            && let Some(next) = self
+                .document
+                .read(range.end..(range.end + ch.len_utf8() as u64).min(self.document.len()))
+                .ok()
+            && next == text
+        {
+            self.move_to(range.end + ch.len_utf8() as u64, false, window, cx);
+            return true;
+        }
+
+        let bracket_close = self.auto_pair_brackets.then_some(match ch {
+            '(' => Some(")"),
+            '[' => Some("]"),
+            '{' => Some("}"),
+            '"' => Some("\""),
+            '（' => Some("）"),
+            '【' => Some("】"),
+            '「' => Some("」"),
+            _ => None,
+        });
+        let md_close = self.auto_pair_markdown.then_some(match ch {
+            '`' => Some("`"),
+            '*' => Some("*"),
+            '_' => Some("_"),
+            '~' => Some("~"),
+            _ => None,
+        });
+        let Some(close) = bracket_close.flatten().or_else(|| md_close.flatten()) else {
+            return false;
+        };
+
+        if !range.is_empty() {
+            let Ok(selected) = self.document.read(range.clone()) else {
+                return false;
+            };
+            let wrapped = format!("{text}{selected}{close}");
+            let start = range.start + text.len() as u64;
+            let end = start + selected.len() as u64;
+            let plan = papyrus_core::EditPlan {
+                base_version: self.document.version(),
+                edits: vec![papyrus_core::Edit {
+                    range,
+                    text: wrapped,
+                }],
+                selection_after: Some((papyrus_core::BytePos(start), papyrus_core::BytePos(end))),
+            };
+            return self.apply_edit_plan(plan, window, cx).is_ok();
+        }
+
+        // For symmetric quotes/markdown delimiters, only auto-pair when the next char
+        // is whitespace, punctuation, or EOF (never mid-word).
+        if matches!(ch, '"' | '`' | '*' | '_' | '~')
+            && range.end < self.document.len()
+            && let Ok(after) = self
+                .document
+                .read(range.end..(range.end + 4).min(self.document.len()))
+            && let Some(next_ch) = after.chars().next()
+        {
+            if next_ch == ch {
+                self.move_to(range.end + ch.len_utf8() as u64, false, window, cx);
+                return true;
+            }
+            if next_ch.is_alphanumeric() {
+                return false;
+            }
+        }
+
+        let pair = format!("{text}{close}");
+        let mid = papyrus_core::BytePos(range.start + text.len() as u64);
+        let plan = papyrus_core::EditPlan {
+            base_version: self.document.version(),
+            edits: vec![papyrus_core::Edit { range, text: pair }],
+            selection_after: Some((mid, mid)),
+        };
+        self.apply_edit_plan(plan, window, cx).is_ok()
+    }
 }
 impl EntityInputHandler for Editor {
     fn accepts_text_input(&self, _: &mut Window, _: &mut Context<Self>) -> bool {
@@ -168,7 +255,16 @@ impl EntityInputHandler for Editor {
                 Some(r) => r,
                 None => return,
             },
-            None => self.range(),
+            None => {
+                if !self.single_line
+                    && !self.read_only
+                    && self.document.is_writable()
+                    && self.try_auto_pair(text, window, cx)
+                {
+                    return;
+                }
+                self.range()
+            }
         };
         self.edit(range, text, typing.then_some(EditGroup::Typing), window, cx);
     }

@@ -712,16 +712,19 @@ impl Papyrus {
                     .update(cx, |e, c| e.insert_default_table(window, c));
             }
             CommandId::ParagraphOrderedList => {
+                let prefix = self.ol_prefix();
                 self.editor
-                    .update(cx, |e, c| e.toggle_line_prefix("1. ", window, c));
+                    .update(cx, |e, c| e.toggle_line_prefix(prefix, window, c));
             }
             CommandId::ParagraphUnorderedList => {
+                let prefix = self.ul_prefix();
                 self.editor
-                    .update(cx, |e, c| e.toggle_line_prefix("- ", window, c));
+                    .update(cx, |e, c| e.toggle_line_prefix(prefix, window, c));
             }
             CommandId::ParagraphTaskList => {
+                let prefix = self.task_prefix();
                 self.editor
-                    .update(cx, |e, c| e.toggle_line_prefix("- [ ] ", window, c));
+                    .update(cx, |e, c| e.toggle_line_prefix(prefix, window, c));
             }
             CommandId::ParagraphTaskToggle => {
                 self.editor
