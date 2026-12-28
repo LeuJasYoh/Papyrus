@@ -17,10 +17,9 @@ impl Papyrus {
             Navigation::Close => {
                 if let Some(path) = self.file.path().map(PathBuf::from) {
                     self.session_state
-                        .push_closed(path, self.settings.record_recent_files);
-                    if let Ok(paths) = StoragePaths::resolve() {
-                        let _ = SessionStore::from_paths(&paths).save(&self.session_state);
-                    }
+                        .borrow_mut()
+                        .push_closed(path, self.record_history.get());
+                    self.persist_history();
                 }
                 self.close_tab(window, cx);
             }
@@ -160,12 +159,9 @@ impl Papyrus {
         self.open_workspace_parent(window, cx);
         if let Some(path) = self.file.path().map(PathBuf::from) {
             self.session_state
-                .record_recent(path.clone(), self.settings.record_recent_files);
-            if !self.safe_mode
-                && let Ok(paths) = StoragePaths::resolve()
-            {
-                let _ = SessionStore::from_paths(&paths).save(&self.session_state);
-            }
+                .borrow_mut()
+                .record_recent(path.clone(), self.record_history.get());
+            self.persist_history();
             if let Some((pending_path, range)) = self.pending_reveal.take() {
                 let canon_open = std::fs::canonicalize(&path).unwrap_or(path);
                 let canon_pending = std::fs::canonicalize(&pending_path).unwrap_or(pending_path);

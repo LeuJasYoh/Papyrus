@@ -561,7 +561,7 @@ impl Papyrus {
             in_task_list: true,
             has_selection: editor.has_selection(),
             has_last_export: self.last_export.is_some(),
-            has_recent_files: !self.session_state.recent_files.is_empty(),
+            has_recent_files: !self.session_state.borrow().recent_files.is_empty(),
             can_undo: true,
             can_redo: true,
             show_status_bar: self.settings.show_status_bar,

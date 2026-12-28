@@ -110,11 +110,11 @@ impl Drop for Sidebar {
         self.cancel()
     }
 }
-fn name(file: &FileSession) -> String {
+fn name(file: &FileSession, extension: &str) -> String {
     file.path()
         .and_then(|p| p.file_name())
         .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "未命名.md".into())
+        .unwrap_or_else(|| format!("未命名.{extension}"))
 }
 impl Papyrus {
     pub(super) fn refresh_outline(&mut self, w: &mut Window, cx: &mut Context<Self>) {

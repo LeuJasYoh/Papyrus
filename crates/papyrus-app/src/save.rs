@@ -24,12 +24,13 @@ impl Papyrus {
                 .and_then(|p| p.parent())
                 .map(|p| p.to_path_buf())
                 .unwrap_or_else(default_save_directory);
+            let untitled = format!("Untitled.{}", self.new_extension());
             let suggestion = self
                 .file
                 .path()
                 .and_then(|p| p.file_name())
                 .and_then(|p| p.to_str())
-                .unwrap_or("Untitled.md");
+                .unwrap_or(&untitled);
             let converted_name = (mode == SaveMode::Utf8).then(|| {
                 let stem = self
                     .file
@@ -134,16 +135,9 @@ impl Papyrus {
                                     this.recovery.forget(this.editor.entity_id());
                                 }
                                 if let Some(saved_path) = this.file.path().map(PathBuf::from) {
-                                    this.session_state.record_recent(
-                                        saved_path,
-                                        this.settings.record_recent_files,
-                                    );
-                                    if !this.safe_mode
-                                        && let Ok(paths) = StoragePaths::resolve()
-                                    {
-                                        let _ = SessionStore::from_paths(&paths)
-                                            .save(&this.session_state);
-                                    }
+                                    this.session_state
+                                        .borrow_mut()
+                                        .record_recent(saved_path, this.record_history.get());
                                 }
                                 this.workspace.synced_active_sig = None;
                                 this.sync_active_buffer_to_index(cx);
@@ -156,6 +150,9 @@ impl Papyrus {
                                 "已保存"
                             }
                             .into();
+                            if !raw_copy {
+                                this.persist_history();
+                            }
                             if let Some(nav) = pending_nav {
                                 let still_dirty = match nav {
                                     Navigation::Close => this.editor.read(cx).document.is_dirty(),

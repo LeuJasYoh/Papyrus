@@ -574,7 +574,7 @@ impl Papyrus {
         let mut ws_recents: Vec<String> = Vec::new();
         let mut ws_recent_set: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut external_recents: Vec<PathBuf> = Vec::new();
-        for p in &self.session_state.recent_files {
+        for p in &self.session_state.borrow().recent_files {
             if let Some(rel) = self.workspace_rel_path(p) {
                 if ws_recent_set.insert(rel.clone()) {
                     ws_recents.push(rel);
@@ -992,9 +992,15 @@ impl Papyrus {
         self.sync_all_editors_and_persist(cx);
     }
 
-    pub(super) fn persist_settings(&self) {
-        if let Ok(paths) = StoragePaths::resolve() {
-            let _ = SettingsStore::new(paths).save(&self.settings);
+    pub(super) fn persist_settings(&mut self) {
+        self.settings.record_recent_files = self.record_history.get();
+        if self.safe_mode {
+            return;
+        }
+        if let Err(err) =
+            StoragePaths::resolve().and_then(|paths| SettingsStore::new(paths).save(&self.settings))
+        {
+            self.status = format!("偏好设置写入失败 · {err}");
         }
     }
 

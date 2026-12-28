@@ -138,7 +138,8 @@ struct Papyrus {
     watching: bool,
     external_reload: Option<(PathBuf, u64, u64)>,
     settings: AppSettings,
-    session_state: SessionState,
+    record_history: std::rc::Rc<std::cell::Cell<bool>>,
+    session_state: std::rc::Rc<std::cell::RefCell<SessionState>>,
     active_theme: ThemeId,
     zoom: ViewZoom,
     zoom_hint_rev: u64,
@@ -163,11 +164,7 @@ impl Papyrus {
         path: Option<PathBuf>,
         safe_mode: bool,
     ) -> Self {
-        let editor = cx.new(|cx| {
-            let mut editor = Editor::new(Document::new(""), cx);
-            editor.preferred_newline = "\r\n".into();
-            editor
-        });
+        let editor = cx.new(|cx| Editor::new(Document::new(""), cx));
         editor.read(cx).focus_handle(cx).focus(window, cx);
         Self::attach_editor_subscriptions(&editor, window, cx);
         let weak = cx.weak_entity();
@@ -203,6 +200,7 @@ impl Papyrus {
         let line_wise = settings.line_wise_copy_cut;
         let indent_sz = settings.indent_size;
         editor.update(cx, |e, cx| {
+            e.preferred_newline = default_newline(&settings).into();
             e.theme_id = active_theme;
             e.zoom = zoom;
             e.custom_font_size = custom_font;
@@ -213,7 +211,7 @@ impl Papyrus {
             e.indent_size = indent_sz;
             cx.notify();
         });
-        let session_state = if safe_mode {
+        let session_state = if safe_mode || !settings.record_recent_files {
             SessionState::default()
         } else {
             StoragePaths::resolve()
@@ -248,8 +246,9 @@ impl Papyrus {
             pending_reveal: None,
             watching: false,
             external_reload: None,
+            record_history: std::rc::Rc::new(std::cell::Cell::new(settings.record_recent_files)),
             settings,
-            session_state,
+            session_state: std::rc::Rc::new(std::cell::RefCell::new(session_state)),
             active_theme,
             zoom,
             zoom_hint_rev: 0,
@@ -368,21 +367,57 @@ impl Papyrus {
 
     fn open_new_window(&mut self, cx: &mut Context<Self>) {
         let safe_mode = self.safe_mode;
+        let history = self.session_state.clone();
+        let recording = self.record_history.clone();
         let bounds = Bounds::centered(None, size(px(1024.), px(720.)), cx);
         let _ = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            move |window, cx| cx.new(|cx| Papyrus::new(window, cx, None, safe_mode)),
+            move |window, cx| {
+                cx.new(|cx| {
+                    let mut app = Papyrus::new(window, cx, None, safe_mode);
+                    app.session_state = history;
+                    app.record_history = recording;
+                    app
+                })
+            },
         );
     }
 
+    fn persist_history(&mut self) {
+        if self.safe_mode {
+            return;
+        }
+        if let Err(err) = StoragePaths::resolve()
+            .and_then(|paths| SessionStore::from_paths(&paths).save(&self.session_state.borrow()))
+        {
+            self.status = format!("历史记录写入失败 · {err}");
+        }
+    }
+
+    fn clear_history(&mut self) {
+        self.session_state.borrow_mut().clear_recent();
+        self.status = "已清除历史文件记录".into();
+        self.persist_history();
+    }
+
+    fn new_extension(&self) -> &str {
+        match self.settings.default_file_extension.as_str() {
+            "markdown" => "markdown",
+            "txt" => "txt",
+            _ => "md",
+        }
+    }
+
     fn reopen_closed_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(path) = self.session_state.pop_closed() {
-            if let Ok(paths) = StoragePaths::resolve() {
-                let _ = SessionStore::from_paths(&paths).save(&self.session_state);
-            }
+        if self.busy {
+            return;
+        }
+        let path = self.session_state.borrow_mut().pop_closed();
+        if let Some(path) = path {
+            self.persist_history();
             self.open_path(path, window, cx);
         } else {
             self.status = "暂无最近关闭的文件".into();
@@ -461,9 +496,7 @@ impl Papyrus {
         } else {
             self.settings.light_theme_id = theme.id().to_string();
         }
-        if let Ok(paths) = StoragePaths::resolve() {
-            let _ = SettingsStore::new(paths).save(&self.settings);
-        }
+        self.persist_settings();
         cx.notify();
     }
 
@@ -474,9 +507,7 @@ impl Papyrus {
         for tab in &self.tabs {
             tab.editor.update(cx, |e, c| e.set_zoom(zoom, c));
         }
-        if let Ok(paths) = StoragePaths::resolve() {
-            let _ = SettingsStore::new(paths).save(&self.settings);
-        }
+        self.persist_settings();
         self.zoom_hint_rev = self.zoom_hint_rev.wrapping_add(1);
         let rev = self.zoom_hint_rev;
         self.zoom_hint_visible = true;
@@ -495,6 +526,13 @@ impl Papyrus {
         })
         .detach();
         cx.notify();
+    }
+}
+
+fn default_newline(settings: &AppSettings) -> &'static str {
+    match settings.default_line_ending {
+        papyrus_config::DefaultLineEnding::Lf => "\n",
+        papyrus_config::DefaultLineEnding::Crlf => "\r\n",
     }
 }
 
@@ -827,6 +865,24 @@ fn main() {
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+
+    #[gpui::test]
+    fn document_defaults_only_apply_to_new_tabs(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = cx.add_window_view(|w, cx| Papyrus::new(w, cx, None, true));
+        cx.update(|w, cx| {
+            app.update(cx, |app, cx| {
+                assert_eq!(app.editor.read(cx).preferred_newline, "\r\n");
+                app.settings.default_line_ending = papyrus_config::DefaultLineEnding::Lf;
+                app.settings.default_file_extension = "txt".into();
+                app.new_tab(w, cx);
+                assert_eq!(app.editor.read(cx).preferred_newline, "\n");
+                assert_eq!(app.tabs[0].editor.read(cx).preferred_newline, "\r\n");
+                assert_eq!(app.new_extension(), "txt");
+                app.settings.default_file_extension = "../outside".into();
+                assert_eq!(app.new_extension(), "md");
+            })
+        });
+    }
 
     #[test]
     fn parses_safe_mode_and_file_path_in_any_order() {

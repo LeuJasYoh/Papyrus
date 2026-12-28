@@ -9,15 +9,17 @@ impl Render for Papyrus {
             .path()
             .and_then(|p| p.file_name())
             .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "未命名.md".into());
+            .unwrap_or_else(|| format!("未命名.{}", self.new_extension()));
         let dirty = editor.document.is_dirty();
         let size = editor.document.len();
         let title = format!("{}{} — Papyrus", name, if dirty { " •" } else { "" });
         window.set_window_title(&title);
         let session_status = if dirty
             && (self.status.is_empty()
-                || matches!(self.status.as_str(), "已保存" | "已另存 UTF-8 副本"))
-        {
+                || matches!(
+                    self.status.as_str(),
+                    "已保存" | "已自动保存" | "已另存 UTF-8 副本"
+                )) {
             "有未保存的修改"
         } else if editor.document.is_large()
             && editor.document.line_index().is_none()

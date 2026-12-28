@@ -469,16 +469,17 @@ impl Papyrus {
                             check_row(
                                 "pref-recent-files",
                                 "记录历史文件和文件夹",
-                                self.settings.record_recent_files,
+                                self.record_history.get(),
                                 false,
                                 Box::new(|this, _, c| {
-                                    let next = !this.settings.record_recent_files;
+                                    let next = !this.record_history.get();
+ this.record_history.set(next);
                                     this.apply_pref_mutation(
                                         SettingsMutation::SetRecordRecentFiles(next),
                                         c,
                                     );
                                     if !next {
-                                        this.session_state.clear_recent();
+                                        this.clear_history();
                                     }
                                 }),
                             ),
@@ -489,8 +490,7 @@ impl Papyrus {
                                     "pref-clear-recent",
                                     "清除历史文件记录",
                                     Box::new(|this, _, c| {
-                                        this.session_state.clear_recent();
-                                        this.status = "已清除历史文件记录".into();
+                                        this.clear_history();
                                         c.notify();
                                     }),
                                 ))

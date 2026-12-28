@@ -18,10 +18,10 @@ impl Papyrus {
             })
             .collect()
     }
-    fn empty_editor(w: &mut Window, cx: &mut Context<Self>) -> Entity<Editor> {
+    fn empty_editor(&self, w: &mut Window, cx: &mut Context<Self>) -> Entity<Editor> {
         let e = cx.new(|cx| {
             let mut e = Editor::new(Document::new(""), cx);
-            e.preferred_newline = "\r\n".into();
+            e.preferred_newline = default_newline(&self.settings).into();
             e
         });
         Self::attach_editor_subscriptions(&e, w, cx);
@@ -85,7 +85,7 @@ impl Papyrus {
     pub(crate) fn new_tab(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.auto_save(true, w, cx);
         self.leave_tab(w, cx);
-        let editor = Self::empty_editor(w, cx);
+        let editor = self.empty_editor(w, cx);
         self.sync_editor_settings(&editor, cx);
         let fresh = Tab {
             editor,
@@ -171,7 +171,7 @@ impl Papyrus {
         self.leave_tab(w, cx);
         let next = if self.tabs.is_empty() {
             self.active_slot = 0;
-            let editor = Self::empty_editor(w, cx);
+            let editor = self.empty_editor(w, cx);
             self.sync_editor_settings(&editor, cx);
             Tab {
                 editor,
@@ -207,7 +207,11 @@ impl Papyrus {
                     let tab = &self.tabs[if i > self.active_slot { i - 1 } else { i }];
                     (&tab.file, &tab.editor)
                 };
-                (i, name(file), e.read(cx).document.is_dirty())
+                (
+                    i,
+                    name(file, self.new_extension()),
+                    e.read(cx).document.is_dirty(),
+                )
             })
             .collect::<Vec<_>>();
         div()
