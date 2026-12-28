@@ -78,6 +78,10 @@ try {
     if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
         throw "Release binary not found: $exePath"
     }
+    $binaryVersion = (Get-Item -LiteralPath $exePath).VersionInfo.ProductVersion
+    if ($binaryVersion -cne $appVersion) {
+        throw "papyrus.exe version '$binaryVersion' differs from Cargo '$appVersion'. Rebuild before packaging."
+    }
 
     # 4. Assemble clean whitelist staging directory.
     Write-Host "[4/6] Assembling clean whitelist staging directory: $stagingDir" -ForegroundColor Cyan

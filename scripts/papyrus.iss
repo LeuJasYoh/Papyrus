@@ -2,7 +2,7 @@
 ; Built via scripts/package_release.ps1 from the whitelisted target/release-staging directory.
 
 #ifndef AppVersion
-  #define AppVersion "0.5.0"
+  #error AppVersion is required. Run scripts/package_release.ps1.
 #endif
 #ifndef StagingDir
   #define StagingDir "..\target\release-staging"
