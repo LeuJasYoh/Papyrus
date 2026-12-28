@@ -608,6 +608,11 @@ impl Papyrus {
     }
 
     pub(crate) fn apply_rename_modal(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || !self.saving.is_empty() {
+            self.status = "正在保存，请稍后重试".into();
+            cx.notify();
+            return;
+        }
         let Some(root) = self.workspace.root.clone() else {
             return;
         };

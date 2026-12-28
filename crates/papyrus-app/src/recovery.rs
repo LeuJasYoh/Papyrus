@@ -97,6 +97,7 @@ impl Papyrus {
                             startup = false;
                             this.review(w, cx, true);
                         }
+                        this.auto_save(false, w, cx);
                         let mut jobs = vec![];
                         for editor in
                             std::iter::once(&this.editor).chain(this.tabs.iter().map(|t| &t.editor))

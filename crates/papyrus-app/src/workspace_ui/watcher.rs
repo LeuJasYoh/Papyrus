@@ -45,7 +45,10 @@ impl Papyrus {
         .detach();
     }
     fn check_external(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.external_reload.is_some() {
+        if self.busy
+            || self.saving.contains_key(&self.editor.entity_id())
+            || self.external_reload.is_some()
+        {
             return;
         }
         let Some(path) = self.file.path().map(PathBuf::from) else {

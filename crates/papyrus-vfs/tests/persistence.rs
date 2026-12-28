@@ -419,3 +419,26 @@ fn storage_mode_switches_at_disk_threshold() {
         assert_eq!(loaded.document.is_writable(), !is_large);
     }
 }
+
+#[test]
+fn background_save_keeps_path_and_rechecks_external_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("原件.md");
+    fs::write(&path, "原文\r\n").unwrap();
+    let mut loaded = load(&path).unwrap();
+    loaded.document.replace(0..0, "修改").unwrap();
+    let mut worker = loaded.file.take_for_save();
+    assert_eq!(worker.path(), loaded.file.path());
+    let snap = loaded.document.snapshot();
+    loaded.document.replace(0..0, "继续输入").unwrap();
+    worker.save_snapshot(&snap).unwrap();
+    loaded.document.mark_saved(snap.content_id());
+    assert!(loaded.document.is_dirty());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "修改原文\r\n");
+    loaded.file = worker;
+    let mut worker = loaded.file.take_for_save();
+    fs::write(&path, "外部修改").unwrap();
+    assert!(worker.save_snapshot(&loaded.document.snapshot()).is_err());
+    assert!(loaded.document.is_dirty());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "外部修改");
+}

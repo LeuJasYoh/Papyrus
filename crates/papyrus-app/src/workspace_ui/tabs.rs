@@ -83,6 +83,7 @@ impl Papyrus {
         cx.notify();
     }
     pub(crate) fn new_tab(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.auto_save(true, w, cx);
         self.leave_tab(w, cx);
         let editor = Self::empty_editor(w, cx);
         self.sync_editor_settings(&editor, cx);
@@ -144,6 +145,7 @@ impl Papyrus {
         if index == self.active_slot || index > self.tabs.len() || self.busy {
             return;
         }
+        self.auto_save(true, w, cx);
         self.leave_tab(w, cx);
         let old_index = self.active_slot;
         let target = self

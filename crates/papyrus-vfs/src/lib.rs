@@ -262,6 +262,18 @@ impl FileSession {
         }
     }
 
+    /// Move the baseline to a worker while leaving path and display metadata
+    /// available to the tab. Restore the returned session even on failure.
+    pub fn take_for_save(&mut self) -> Self {
+        Self {
+            path: self.path.clone(),
+            encoding: self.encoding,
+            newline: self.newline,
+            readonly: self.readonly,
+            baseline: self.baseline.take(),
+        }
+    }
+
     pub fn disk_changed(&self) -> io::Result<bool> {
         let Some(path) = self.path() else {
             return Ok(false);

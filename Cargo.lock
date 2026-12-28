@@ -4331,6 +4331,7 @@ dependencies = [
  "papyrus-theme",
  "papyrus-vfs",
  "papyrus-workspace",
+ "tempfile",
 ]
 
 [[package]]
@@ -4425,6 +4426,7 @@ dependencies = [
  "ratex-types",
  "resvg",
  "serde",
+ "tempfile",
 ]
 
 [[package]]

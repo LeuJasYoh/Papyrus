@@ -40,11 +40,10 @@
 //! back to upright shapes when the system font has no italic face.
 
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use image::{ImageFormat, ImageReader};
@@ -2382,15 +2381,12 @@ fn render_page(body: &str, options: &usvg::Options<'static>) -> io::Result<(Vec<
 // Streaming PDF writing
 // ---------------------------------------------------------------------------
 
-static TEMP_PDF_SEQ: AtomicU64 = AtomicU64::new(0);
-
 /// Minimal streaming PDF 1.4 writer: writes each page JPEG directly to a
 /// sibling temporary file so peak memory stays bounded to a single page raster
 /// instead of holding all pages plus a full serialized PDF buffer in RAM.
 struct StreamingPdf {
     writer: Option<BufWriter<File>>,
-    temp_path: PathBuf,
-    committed: bool,
+    temp_path: tempfile::TempPath,
     written: u64,
     /// Byte offsets for objects 1..=N (`offsets[id - 1]`).
     /// Slots 0..3 are reserved for catalog (1), page tree (2), and info (3).
@@ -2404,23 +2400,14 @@ impl StreamingPdf {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let seq = TEMP_PDF_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let temp_path = parent.join(format!(
-            ".papyrus-pdf-{}-{nanos}-{seq}.tmp",
-            std::process::id()
-        ));
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)?;
+        let (file, temp_path) = tempfile::Builder::new()
+            .prefix(".papyrus-pdf-")
+            .tempfile_in(parent)?
+            .into_parts();
         let mut this = Self {
             writer: Some(BufWriter::with_capacity(64 * 1024, file)),
             temp_path,
-            committed: false,
+
             written: 0,
             offsets: vec![0; 3],
             page_ids: Vec::new(),
@@ -2534,42 +2521,9 @@ impl StreamingPdf {
         }
 
         // Atomically publish without ever overwriting an existing target.
-        match fs::hard_link(&self.temp_path, target) {
-            Ok(()) => {
-                let _ = fs::remove_file(&self.temp_path);
-                self.committed = true;
-                Ok(())
-            }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Err(err),
-            Err(_) => {
-                // Fallback for filesystems without hard links (e.g., FAT32/exFAT):
-                // open target with `create_new(true)` and stream-copy.
-                let mut src = File::open(&self.temp_path)?;
-                let mut dst = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(target)?;
-                let copy_res = io::copy(&mut src, &mut dst).and_then(|_| dst.sync_all());
-                drop(dst);
-                drop(src);
-                if let Err(err) = copy_res {
-                    let _ = fs::remove_file(target);
-                    return Err(err);
-                }
-                let _ = fs::remove_file(&self.temp_path);
-                self.committed = true;
-                Ok(())
-            }
-        }
-    }
-}
-
-impl Drop for StreamingPdf {
-    fn drop(&mut self) {
-        self.writer.take();
-        if !self.committed {
-            let _ = fs::remove_file(&self.temp_path);
-        }
+        self.temp_path
+            .persist_noclobber(target)
+            .map_err(|e| e.error)
     }
 }
 

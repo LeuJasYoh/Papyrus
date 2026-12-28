@@ -150,7 +150,8 @@ impl Render for Papyrus {
                 this.export_to(export_ui::Format::Html, w, c)
             }))
             .on_action(cx.listener(|this, _: &ExportHtmlPlain, w, c| {
-                this.export_html_plain(w, c);
+                this.last_export = Some(export_ui::Format::PlainHtml);
+                this.export_to(export_ui::Format::PlainHtml, w, c);
             }))
             .on_action(cx.listener(|this, _: &ExportPdf, w, c| {
                 this.last_export = Some(export_ui::Format::Pdf);

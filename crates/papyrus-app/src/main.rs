@@ -120,6 +120,8 @@ enum SaveMode {
 }
 
 struct Papyrus {
+    saving: std::collections::HashMap<gpui::EntityId, Option<papyrus_core::Snapshot>>,
+    last_auto_attempt: Option<u64>,
     recovery: recovery::Recovery,
     editor: Entity<Editor>,
     file: FileSession,
@@ -171,7 +173,7 @@ impl Papyrus {
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             weak.update(cx, |this, cx| {
-                if this.busy || this.any_dirty(cx) {
+                if this.busy || !this.saving.is_empty() || this.any_dirty(cx) {
                     this.navigate(Navigation::CloseWindow, window, cx);
                     false
                 } else {
@@ -225,6 +227,8 @@ impl Papyrus {
         let workspace = WorkspaceIndexState::new(window, cx);
         let knowledge = KnowledgeUiState::new(window, cx);
         let mut this = Self {
+            saving: Default::default(),
+            last_auto_attempt: None,
             recovery: Default::default(),
             editor,
             file: FileSession::new(),
@@ -279,7 +283,11 @@ impl Papyrus {
     }
 
     fn navigate(&mut self, navigation: Navigation, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy
+            || (matches!(navigation, Navigation::CloseWindow) && !self.saving.is_empty())
+            || (matches!(navigation, Navigation::Close)
+                && self.saving.contains_key(&self.editor.entity_id()))
+        {
             self.status = "正在处理文件，请稍候。".into();
             cx.notify();
             return;
@@ -387,6 +395,7 @@ impl Papyrus {
             return;
         };
         if self.busy
+            || self.saving.contains_key(&self.editor.entity_id())
             || self.editor.read(cx).document.is_dirty()
             || self.editor.read(cx).is_composing()
         {
@@ -439,54 +448,6 @@ impl Papyrus {
         let _ = papyrus_platform::clipboard::write_clipboard_text_and_html(&summary, None);
         self.status = "已复制脱敏诊断摘要（不含任何文档内容或用户名路径）".into();
         cx.notify();
-    }
-
-    fn export_html_plain(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let doc = &self.editor.read(cx).document;
-        if doc.is_large() {
-            self.status = "大文件暂不支持无样式 HTML 导出".into();
-            cx.notify();
-            return;
-        }
-        let Ok(source) = doc.read(0..doc.len()) else {
-            return;
-        };
-        let path = self.file.path().map(PathBuf::from);
-        let dialect = self.settings.dialect.clone();
-        let Ok(html) =
-            papyrus_media::export::html_without_styles(&source, path.as_deref(), &dialect)
-        else {
-            return;
-        };
-        let dir = path
-            .as_deref()
-            .and_then(|p| p.parent())
-            .map(PathBuf::from)
-            .unwrap_or_else(default_save_directory);
-        let pick = cx.prompt_for_new_path(&dir, Some("export-plain.html"));
-        cx.spawn_in(window, async move |view, cx| {
-            if let Ok(Ok(Some(target))) = pick.await {
-                let res = papyrus_platform::atomic_write(
-                    &target,
-                    target.exists(),
-                    |f| {
-                        use std::io::Write;
-                        f.write_all(html.as_bytes())
-                    },
-                    || Ok(()),
-                );
-                let _ = cx.update(|_, cx| {
-                    let _ = view.update(cx, |this, cx| {
-                        this.status = match res {
-                            Ok(()) => "已导出无样式 HTML".into(),
-                            Err(e) => format!("导出失败 · {e}"),
-                        };
-                        cx.notify();
-                    });
-                });
-            }
-        })
-        .detach();
     }
 
     fn select_theme(&mut self, theme: ThemeId, cx: &mut Context<Self>) {

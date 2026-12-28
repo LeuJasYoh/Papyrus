@@ -3,10 +3,16 @@ use super::*;
 
 impl Papyrus {
     pub(super) fn save(&mut self, mode: SaveMode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving.contains_key(&self.editor.entity_id()) {
+            self.status = "正在自动保存，请稍后重试".into();
+            cx.notify();
+            return;
+        }
         if self.busy {
             return;
         }
         if self.editor.read(cx).read_only && mode != SaveMode::As {
+            self.pending_close_after_save = None;
             self.status = "当前文档只读，无法保存。".into();
             cx.notify();
             return;
@@ -90,6 +96,7 @@ impl Papyrus {
                 .iter()
                 .any(|tab| tab.file.path().is_some_and(|path| path == target))
             {
+                self.pending_close_after_save = None;
                 self.status = "目标文件已在其他标签打开".into();
                 cx.notify();
                 return;
@@ -168,5 +175,179 @@ impl Papyrus {
         })
         .detach();
         cx.notify();
+    }
+}
+
+// Keep the session path visible while a worker owns the baseline. Tab movement
+// is allowed, so match the completion by editor identity, never by tab position.
+impl Papyrus {
+    pub(super) fn auto_save(&mut self, switching: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let editor = self.editor.clone();
+        let id = editor.entity_id();
+        let e = editor.read(cx);
+        let enabled = if switching {
+            self.settings.save_on_switch
+        } else {
+            self.settings.auto_save_enabled
+        };
+        if self.safe_mode
+            || self.busy
+            || !papyrus_config::can_auto_save(papyrus_config::AutoSaveCheck {
+                auto_save_enabled: enabled,
+                has_disk_path: self.file.path().is_some(),
+                is_dirty: e.document.is_dirty() || self.saving.contains_key(&id),
+                is_readonly: e.read_only || self.file.is_read_only(),
+                is_large_unindexed: e.document.is_large() && e.document.line_index().is_none(),
+                disk_changed_conflict: self.external_reload.is_some(),
+                ime_composing: e.is_composing(),
+            })
+        {
+            return;
+        }
+        let snapshot = e.document.snapshot();
+        let content = snapshot.content_id();
+        if let Some(pending) = self.saving.get_mut(&id) {
+            if switching {
+                *pending = Some(snapshot);
+            }
+            return;
+        }
+        if !switching && self.last_auto_attempt == Some(content) {
+            return;
+        }
+        self.last_auto_attempt = Some(content);
+        self.saving.insert(id, None);
+        let mut file = self.file.take_for_save();
+        cx.spawn_in(w, async move |view, cx| {
+            let mut snap = snapshot;
+            loop {
+                let saved = snap.content_id();
+                let (session, result) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let result = file.save_snapshot(&snap);
+                        (file, result)
+                    })
+                    .await;
+                file = session;
+                let Ok(Ok(Some(next))) = cx.update(|_, cx| {
+                    view.update(cx, |this, cx| {
+                        let queued = this.saving.remove(&id)?;
+                        let active = this.editor == editor;
+                        if let Err(err) = result {
+                            this.status =
+                                format!("自动保存失败 · {} · {err}", file.path()?.display());
+                        } else {
+                            editor.update(cx, |e, cx| {
+                                e.document.mark_saved(saved);
+                                cx.notify();
+                            });
+                            if !editor.read(cx).document.is_dirty() {
+                                this.recovery.forget(id);
+                            }
+                            if active {
+                                this.status = "已自动保存".into();
+                                this.workspace.synced_active_sig = None;
+                                this.sync_active_buffer_to_index(cx);
+                            }
+                            if let Some(next) = queued
+                                && next.content_id() != saved
+                            {
+                                this.saving.insert(id, None);
+                                return Some(next);
+                            }
+                        }
+                        if active {
+                            this.file = std::mem::take(&mut file);
+                        } else if let Some(tab) = this.tabs.iter_mut().find(|t| t.editor == editor)
+                        {
+                            tab.file = std::mem::take(&mut file);
+                        }
+                        cx.notify();
+                        None
+                    })
+                }) else {
+                    break;
+                };
+                snap = next;
+            }
+        })
+        .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn rapid_switches_save_only_the_departing_editor(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("switch.md");
+        std::fs::File::create_new(&path).unwrap();
+        let (app, cx) = cx.add_window_view(|w, cx| Papyrus::new(w, cx, None, true));
+        cx.update(|w, cx| {
+            app.update(cx, |app, cx| {
+                app.safe_mode = false;
+                let loaded = papyrus_vfs::load(&path).unwrap();
+                app.file = loaded.file;
+                app.editor.update(cx, |e, _| {
+                    e.document = loaded.document;
+                    e.document.replace(0..0, "一").unwrap();
+                });
+                app.auto_save(false, w, cx);
+                app.auto_save(true, w, cx);
+                assert!(app.saving.is_empty());
+                app.settings.save_on_switch = true;
+                app.auto_save(false, w, cx);
+                assert!(app.saving.is_empty());
+                app.new_tab(w, cx);
+                assert_eq!(app.saving.len(), 1);
+                app.next_tab(w, cx);
+                app.editor.update(cx, |e, _| {
+                    e.document.replace(0..0, "二").unwrap();
+                });
+                app.next_tab(w, cx);
+                app.editor.update(cx, |e, _| {
+                    e.document.replace(0..0, "未命名").unwrap();
+                });
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "二一");
+        cx.update(|w, cx| {
+            app.update(cx, |app, cx| {
+                assert!(app.saving.is_empty());
+                assert!(app.editor.read(cx).document.is_dirty());
+                app.next_tab(w, cx);
+                assert!(!app.editor.read(cx).document.is_dirty());
+                app.settings.auto_save_enabled = true;
+                app.editor.update(cx, |e, _| {
+                    e.document.replace(0..0, "三").unwrap();
+                });
+                app.auto_save(false, w, cx);
+                app.editor.update(cx, |e, _| {
+                    e.document.replace(0..0, "四").unwrap();
+                });
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "三二一");
+        std::fs::write(&path, "外部修改").unwrap();
+        cx.update(|w, cx| {
+            app.update(cx, |app, cx| {
+                assert!(app.editor.read(cx).document.is_dirty());
+                app.auto_save(false, w, cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                assert!(app.editor.read(cx).document.is_dirty());
+                assert!(app.status.contains("自动保存失败"), "{}", app.status);
+            })
+        });
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "外部修改");
+        std::fs::remove_file(path).unwrap();
     }
 }

@@ -15,12 +15,16 @@
 //! Callers must pass a frozen document snapshot as `source`; this module does
 //! not read the document itself. PDF export is handled elsewhere.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Cursor, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(test)]
 use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(test)]
+use std::{fs::OpenOptions, path::PathBuf};
 
 use image::ImageFormat;
 use pulldown_cmark::{CowStr, Event, Tag, TagEnd, html};
@@ -40,11 +44,6 @@ pub(crate) const MAX_SVG_EXPORT_SIDE: u32 = 1024;
 pub(crate) const MAX_SVG_EXPORT_PIXELS: u64 = 1024 * 1024;
 /// Maximum Pandoc stderr characters kept in failure messages.
 const MAX_PANDOC_STDERR: usize = 4096;
-/// Upper bound on attempts to find a free temporary file name.
-const MAX_NAME_ATTEMPTS: u32 = 1024;
-
-static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
 /// Export `source` as a single-file HTML document with Chinese CSS.
 ///
 /// `path` is the document's own path, used to resolve relative image links;
@@ -155,16 +154,23 @@ pub fn pandoc(source: &str, target: &Path, dir: Option<&Path>) -> io::Result<()>
     // Absolute paths keep temporary file arguments from looking like options.
     let parent = fs::canonicalize(parent)?;
 
-    let input_tmp = TempFile::create(&parent, "papyrus-pandoc-in", "md")?;
-    let output_tmp = TempFile::create(&parent, "papyrus-pandoc-out", extension)?;
-    fs::write(input_tmp.path(), source)?;
-
+    let input_tmp = tempfile::Builder::new()
+        .prefix(".papyrus-pandoc-in-")
+        .suffix(".md")
+        .tempfile_in(&parent)?
+        .into_temp_path();
+    let output_tmp = tempfile::Builder::new()
+        .prefix(".papyrus-pandoc-out-")
+        .suffix(&format!(".{extension}"))
+        .tempfile_in(&parent)?
+        .into_temp_path();
+    fs::write(&input_tmp, source)?;
     let mut command = Command::new("pandoc");
     command
         .arg("--from=markdown")
         .arg(format!("--to={format}"))
-        .arg(format!("--output={}", output_tmp.path().display()))
-        .arg(input_tmp.path());
+        .arg(format!("--output={}", output_tmp.display()))
+        .arg(&*input_tmp);
     if format == "html" {
         command.arg("--standalone");
     }
@@ -192,30 +198,18 @@ pub fn pandoc(source: &str, target: &Path, dir: Option<&Path>) -> io::Result<()>
             output.status
         )));
     }
-    if !output_tmp.path().is_file() {
+    if !output_tmp.is_file() || output_tmp.metadata()?.len() == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "pandoc produced no output file",
         ));
     }
 
-    // Publish without overwriting: exclusive create, then copy and sync.
-    let mut destination = OpenOptions::new()
+    fs::OpenOptions::new()
         .write(true)
-        .create_new(true)
-        .open(target)?;
-    let result = (|| -> io::Result<()> {
-        let mut produced = fs::File::open(output_tmp.path())?;
-        io::copy(&mut produced, &mut destination)?;
-        destination.sync_all()?;
-        Ok(())
-    })();
-    drop(destination);
-    if let Err(err) = result {
-        let _ = fs::remove_file(target);
-        return Err(err);
-    }
-    Ok(())
+        .open(&output_tmp)?
+        .sync_all()?;
+    output_tmp.persist_noclobber(target).map_err(|e| e.error)
 }
 
 /// Running total of embedded image bytes and count.
@@ -1024,48 +1018,6 @@ fn map_spawn_error(err: io::Error) -> io::Error {
 
 fn invalid_input(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
-}
-
-/// Temporary file removed on drop; created exclusively so it never clobbers.
-struct TempFile(PathBuf);
-
-impl TempFile {
-    fn create(dir: &Path, prefix: &str, extension: &str) -> io::Result<Self> {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_nanos())
-            .unwrap_or(0);
-        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        for attempt in 0..MAX_NAME_ATTEMPTS {
-            let name = format!(
-                "{prefix}-{}-{stamp}-{sequence}-{attempt}.{extension}",
-                std::process::id()
-            );
-            let path = dir.join(name);
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(file) => {
-                    drop(file);
-                    return Ok(TempFile(path));
-                }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(err) => return Err(err),
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "no unique temporary export name available",
-        ))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempFile {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
 }
 
 fn expand_inline_text_ext(
