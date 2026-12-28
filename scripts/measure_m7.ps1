@@ -3,12 +3,14 @@
 param(
     [ValidateSet('Preview','Idle','Core','Layout','Media','Images','Window','All')] [string] $Mode = 'Preview',
     [ValidateRange(5,3600)] [int] $Seconds = 300,
-    [ValidateSet('debug','release')] [string] $Profile = 'release'
+    [ValidateSet('debug','perf')] [string] $Profile = 'perf'
 )
 $ErrorActionPreference = 'Stop'
 Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
-    # CPU suites use Release even when measuring a debug application.
+    $profileArgs = @()
+    if ($Profile -eq 'perf') { $profileArgs = @('--profile', 'perf') }
+    Write-Host "Measurement profile: $Profile"
     $suites = [ordered]@{
         Preview = @('-p','papyrus-markdown','--test','preview_latency')
         Core = @('-p','papyrus-core','--test','piece_table_latency')
@@ -18,19 +20,18 @@ try {
     foreach ($name in $suites.Keys) {
         if ($Mode -ne 'All' -and $Mode -ne $name) { continue }
         $testArgs = $suites[$name]
-        cargo test --release --locked @testArgs -- --ignored --nocapture --test-threads=1
+        cargo test @profileArgs --locked @testArgs -- --ignored --nocapture --test-threads=1
         if ($LASTEXITCODE) { throw "$name measurement failed" }
     }
     if ($Mode -in 'Images','All') {
         # Isolate the process-wide byte counters from other image tests.
-        cargo test --locked -p papyrus-editor --lib shared_image_memory -- --ignored --nocapture --test-threads=1
+        cargo test @profileArgs --locked -p papyrus-editor --lib shared_image_memory -- --ignored --nocapture --test-threads=1
         if ($LASTEXITCODE) { throw 'Shared bitmap measurement failed' }
     }
     if ($Mode -notin 'Idle','Window','All') { return }
     $buildArgs = @('build','--locked','-p','papyrus-app')
-    if ($Profile -eq 'release') { $buildArgs += '--release' }
     if ($Mode -eq 'Window') { $buildArgs += @('--features','native-smoke') }
-    cargo @buildArgs
+    cargo @buildArgs @profileArgs
     if ($LASTEXITCODE) { throw 'Application build failed' }
 
     # A separate portable install prevents changes to the developer's session.
