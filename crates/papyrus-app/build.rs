@@ -27,7 +27,7 @@ fn embed_windows_resources() {
         icon_path.display()
     );
 
-    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.4.0".to_string());
+    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.5.0".to_string());
     let mut parts = pkg_version.split('.').map(|part| {
         part.split('-')
             .next()
