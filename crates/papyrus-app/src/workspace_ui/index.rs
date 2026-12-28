@@ -434,8 +434,12 @@ impl Papyrus {
         let worker_cancel = cancel.clone();
 
         let task = cx.background_executor().spawn(async move {
-            let guard = index.read().ok()?;
-            guard.full_text_search(
+            if worker_cancel.load(Ordering::Acquire) {
+                return None;
+            }
+            // End the read guard before scanning so live edits can update the index.
+            let snapshot = index.read().ok()?.search_snapshot();
+            snapshot.search(
                 &trimmed,
                 FULL_TEXT_MAX_MATCHES_PER_NOTE,
                 FULL_TEXT_MAX_NOTES,

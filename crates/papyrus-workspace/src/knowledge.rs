@@ -258,6 +258,10 @@ impl FolderIndex {
             .quick_open_with_recents(query, recent_paths, limit)
     }
 
+    pub fn search_snapshot(&self) -> papyrus_search::SearchSnapshot {
+        self.search.snapshot()
+    }
+
     pub fn full_text_search(
         &self,
         query: &str,

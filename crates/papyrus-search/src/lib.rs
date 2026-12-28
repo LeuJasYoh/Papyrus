@@ -5,6 +5,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -90,6 +91,7 @@ pub struct FullTextResult {
 
 #[derive(Clone, Debug)]
 struct Note {
+    path: Arc<str>,
     title: String,
     text: String,
     /// `true` when no non-ASCII char in `text` folds to an ASCII char under `char::to_lowercase`.
@@ -178,7 +180,7 @@ struct QuickCandidate {
 }
 
 pub struct SearchIndex {
-    notes: BTreeMap<String, Note>,
+    notes: BTreeMap<Arc<str>, Arc<Note>>,
 }
 
 impl Default for SearchIndex {
@@ -242,9 +244,11 @@ impl SearchIndex {
         let title_folded = pre_fold(&title);
         let path_folded = pre_fold(&path);
         let file_name_folded = pre_fold(file_name_slice);
+        let path: Arc<str> = path.into();
         self.notes.insert(
-            path,
-            Note {
+            path.clone(),
+            Arc::new(Note {
+                path,
                 title,
                 text,
                 ascii_fold_safe,
@@ -252,7 +256,7 @@ impl SearchIndex {
                 path_folded,
                 file_name_folded,
                 file_name_range,
-            },
+            }),
         );
     }
 
@@ -306,9 +310,9 @@ impl SearchIndex {
                 if out.len() >= limit {
                     break;
                 }
-                if !recent_rank.contains_key(path.as_str()) {
+                if !recent_rank.contains_key(path.as_ref()) {
                     out.push(QuickOpenResult {
-                        path: path.clone(),
+                        path: path.to_string(),
                         title: note.title.clone(),
                         title_matches: vec![],
                         path_matches: vec![],
@@ -338,7 +342,7 @@ impl SearchIndex {
                     fuzzy_match_folded(path, &note.path_folded, &query_chars, &mut found_scratch);
                 let file_name = path
                     .get(note.file_name_range.clone())
-                    .unwrap_or(path.as_str());
+                    .unwrap_or(path.as_ref());
                 let file_name_match = fuzzy_match_folded(
                     file_name,
                     &note.file_name_folded,
@@ -363,14 +367,14 @@ impl SearchIndex {
                 .flatten()
                 .min_by(quick_candidate_order)?;
                 let recency = recent_rank
-                    .get(path.as_str())
+                    .get(path.as_ref())
                     .copied()
                     .unwrap_or(usize::MAX);
                 Some((
                     candidate,
                     recency,
                     QuickOpenResult {
-                        path: path.clone(),
+                        path: path.to_string(),
                         title: note.title.clone(),
                         title_matches: title.map(|value| value.ranges).unwrap_or_default(),
                         path_matches: path_match.map(|value| value.ranges).unwrap_or_default(),
@@ -411,88 +415,129 @@ impl SearchIndex {
         max_notes: Option<usize>,
         cancelled: Option<&AtomicBool>,
     ) -> Option<Vec<FullTextResult>> {
-        if max_notes == Some(0) {
-            return (!is_cancelled(cancelled)).then_some(vec![]);
+        scan_notes(
+            self.notes.values(),
+            query,
+            max_matches_per_note,
+            max_notes,
+            cancelled,
+        )
+    }
+
+    /// Capture path order and note generations without cloning text or fold tables.
+    pub fn snapshot(&self) -> SearchSnapshot {
+        SearchSnapshot(self.notes.values().cloned().collect())
+    }
+}
+
+pub struct SearchSnapshot(Vec<Arc<Note>>);
+
+impl SearchSnapshot {
+    pub fn search(
+        &self,
+        query: &str,
+        max_matches_per_note: usize,
+        max_notes: usize,
+        cancelled: &AtomicBool,
+    ) -> Option<Vec<FullTextResult>> {
+        scan_notes(
+            &self.0,
+            query,
+            max_matches_per_note,
+            Some(max_notes),
+            Some(cancelled),
+        )
+    }
+}
+
+fn scan_notes<'a>(
+    notes: impl IntoIterator<Item = &'a Arc<Note>>,
+    query: &str,
+    max_matches_per_note: usize,
+    max_notes: Option<usize>,
+    cancelled: Option<&AtomicBool>,
+) -> Option<Vec<FullTextResult>> {
+    if max_notes == Some(0) {
+        return (!is_cancelled(cancelled)).then_some(vec![]);
+    }
+    let Some(pattern) = CompiledPattern::new(query) else {
+        return Some(vec![]);
+    };
+    struct UnicodeScratch {
+        chars: Vec<char>,
+        prefix: Vec<usize>,
+        queue: std::collections::VecDeque<(usize, usize)>,
+    }
+    let mut results = Vec::new();
+    let mut unicode_scratch: Option<UnicodeScratch> = None;
+    for note in notes {
+        if cancelled.is_some_and(|token| token.load(AtomicOrdering::Acquire)) {
+            return None;
         }
-        let Some(pattern) = CompiledPattern::new(query) else {
-            return Some(vec![]);
-        };
-        struct UnicodeScratch {
-            chars: Vec<char>,
-            prefix: Vec<usize>,
-            queue: std::collections::VecDeque<(usize, usize)>,
-        }
-        let mut results = Vec::new();
-        let mut unicode_scratch: Option<UnicodeScratch> = None;
-        for (path, note) in &self.notes {
-            if cancelled.is_some_and(|token| token.load(AtomicOrdering::Acquire)) {
-                return None;
-            }
-            let (count, matches) = match &pattern {
-                CompiledPattern::Ascii {
-                    bytes,
-                    first_lower,
-                    first_upper,
-                    prefix,
-                } if note.ascii_fold_safe => substring_matches_ascii(
-                    &note.text,
-                    bytes,
-                    *first_lower,
-                    *first_upper,
-                    prefix,
-                    max_matches_per_note,
-                    cancelled,
-                )?,
-                CompiledPattern::Ascii { bytes, .. } => {
-                    let scratch = unicode_scratch.get_or_insert_with(|| {
-                        let chars: Vec<char> = bytes.iter().map(|&b| b as char).collect();
-                        let prefix = kmp_prefix(&chars);
-                        let queue = std::collections::VecDeque::with_capacity(chars.len());
-                        UnicodeScratch {
-                            chars,
-                            prefix,
-                            queue,
-                        }
-                    });
-                    substring_matches_unicode(
-                        &note.text,
-                        &scratch.chars,
-                        &scratch.prefix,
-                        &mut scratch.queue,
-                        max_matches_per_note,
-                        cancelled,
-                    )?
-                }
-                CompiledPattern::Unicode { chars, prefix } => {
-                    let scratch = unicode_scratch.get_or_insert_with(|| UnicodeScratch {
-                        chars: Vec::new(),
-                        prefix: Vec::new(),
-                        queue: std::collections::VecDeque::with_capacity(chars.len()),
-                    });
-                    substring_matches_unicode(
-                        &note.text,
+        let (count, matches) = match &pattern {
+            CompiledPattern::Ascii {
+                bytes,
+                first_lower,
+                first_upper,
+                prefix,
+            } if note.ascii_fold_safe => substring_matches_ascii(
+                &note.text,
+                bytes,
+                *first_lower,
+                *first_upper,
+                prefix,
+                max_matches_per_note,
+                cancelled,
+            )?,
+            CompiledPattern::Ascii { bytes, .. } => {
+                let scratch = unicode_scratch.get_or_insert_with(|| {
+                    let chars: Vec<char> = bytes.iter().map(|&b| b as char).collect();
+                    let prefix = kmp_prefix(&chars);
+                    let queue = std::collections::VecDeque::with_capacity(chars.len());
+                    UnicodeScratch {
                         chars,
                         prefix,
-                        &mut scratch.queue,
-                        max_matches_per_note,
-                        cancelled,
-                    )?
-                }
-            };
-            if count > 0 {
-                results.push(FullTextResult {
-                    path: path.clone(),
-                    title: note.title.clone(),
-                    count,
-                    matches,
+                        queue,
+                    }
                 });
-                if max_notes.is_some_and(|limit| results.len() >= limit) {
-                    break;
-                }
+                substring_matches_unicode(
+                    &note.text,
+                    &scratch.chars,
+                    &scratch.prefix,
+                    &mut scratch.queue,
+                    max_matches_per_note,
+                    cancelled,
+                )?
+            }
+            CompiledPattern::Unicode { chars, prefix } => {
+                let scratch = unicode_scratch.get_or_insert_with(|| UnicodeScratch {
+                    chars: Vec::new(),
+                    prefix: Vec::new(),
+                    queue: std::collections::VecDeque::with_capacity(chars.len()),
+                });
+                substring_matches_unicode(
+                    &note.text,
+                    chars,
+                    prefix,
+                    &mut scratch.queue,
+                    max_matches_per_note,
+                    cancelled,
+                )?
+            }
+        };
+        if count > 0 {
+            results.push(FullTextResult {
+                path: note.path.to_string(),
+                title: note.title.clone(),
+                count,
+                matches,
+            });
+            if max_notes.is_some_and(|limit| results.len() >= limit) {
+                break;
             }
         }
-        Some(results)
     }
+    Some(results)
 }
 
 fn file_name(path: &str) -> String {
@@ -972,6 +1017,26 @@ mod tests {
         assert_eq!(index.search("new", 5).len(), 1);
         index.remove("note.md");
         assert!(index.is_empty());
+    }
+
+    #[test]
+    fn snapshot_is_stable_across_replacement_deletion_and_cancel() {
+        let mut index = SearchIndex::new();
+        index.upsert("b.md", "中文 中文");
+        index.upsert("a.md", "中文");
+        let expected = index.search("中文", 1);
+        let snapshot = index.snapshot();
+        index.upsert("a.md", "changed");
+        index.remove("b.md");
+        assert!(index.search("中文", 1).is_empty());
+        let cancel = AtomicBool::new(false);
+        assert_eq!(snapshot.search("中文", 1, 10, &cancel).unwrap(), expected);
+        assert_eq!(
+            snapshot.search("中文", 1, 1, &cancel).unwrap(),
+            expected[..1]
+        );
+        cancel.store(true, AtomicOrdering::Release);
+        assert!(snapshot.search("中文", 1, 10, &cancel).is_none());
     }
 
     #[test]
