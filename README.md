@@ -52,7 +52,7 @@ pwsh -NoProfile -File scripts/test_quality_gates.ps1
 
 ## TODO
 
-- [ ] 补齐 KaTeX 的 `\mapsfrom`、`\mathreflectbox` 和 `\reflectbox`，验证编辑器与导出结果。
+- [x] 补齐 KaTeX 的 `\mapsfrom`、`\mathreflectbox` 和 `\reflectbox`，验证编辑器与导出结果。
 - [x] 让 Pandoc 导出的 DOCX 显示 Mermaid 图表。
 - [x] 在 PDF 中保留 HTML 表格的跨行、跨列边框。
 - [ ] 排查关闭窗口后异步焦点回调偶发的 `window not found`。
