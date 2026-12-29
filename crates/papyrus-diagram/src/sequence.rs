@@ -35,6 +35,7 @@ pub struct SequenceMessage {
     pub from: usize,
     pub to: usize,
     pub line: EdgeLine,
+    pub start_marker: Marker,
     pub marker: Marker,
     pub text: SequenceText,
     /// `+` 简写：接收方在本条消息后激活。
@@ -153,25 +154,27 @@ fn id_char(ch: char) -> bool {
     is_id_char(ch) || !ch.is_ascii()
 }
 
-const ARROWS: &[(&str, EdgeLine, Marker)] = &[
-    ("-->>", EdgeLine::Dotted, Marker::Arrow),
-    ("-->", EdgeLine::Dotted, Marker::None),
-    ("--x", EdgeLine::Dotted, Marker::Cross),
-    ("--)", EdgeLine::Dotted, Marker::Circle),
-    ("->>", EdgeLine::Solid, Marker::Arrow),
-    ("->", EdgeLine::Solid, Marker::None),
-    ("-x", EdgeLine::Solid, Marker::Cross),
-    ("-)", EdgeLine::Solid, Marker::Circle),
+const ARROWS: &[(&str, EdgeLine, Marker, Marker)] = &[
+    ("<<-->>", EdgeLine::Dotted, Marker::Arrow, Marker::Arrow),
+    ("<<->>", EdgeLine::Solid, Marker::Arrow, Marker::Arrow),
+    ("-->>", EdgeLine::Dotted, Marker::None, Marker::Arrow),
+    ("-->", EdgeLine::Dotted, Marker::None, Marker::None),
+    ("--x", EdgeLine::Dotted, Marker::None, Marker::Cross),
+    ("--)", EdgeLine::Dotted, Marker::None, Marker::Circle),
+    ("->>", EdgeLine::Solid, Marker::None, Marker::Arrow),
+    ("->", EdgeLine::Solid, Marker::None, Marker::None),
+    ("-x", EdgeLine::Solid, Marker::None, Marker::Cross),
+    ("-)", EdgeLine::Solid, Marker::None, Marker::Circle),
 ];
 
-fn find_arrow(text: &str) -> Option<(usize, &'static str, EdgeLine, Marker)> {
+fn find_arrow(text: &str) -> Option<(usize, &'static str, EdgeLine, Marker, Marker)> {
     for (at, ch) in text.char_indices() {
-        if ch != '-' {
+        if ch != '-' && ch != '<' {
             continue;
         }
-        for (token, line, marker) in ARROWS {
+        for (token, line, start_marker, marker) in ARROWS {
             if text[at..].starts_with(*token) {
-                return Some((at, token, *line, *marker));
+                return Some((at, token, *line, *start_marker, *marker));
             }
         }
     }
@@ -206,6 +209,7 @@ struct Parser {
     /// 与 `participants` 对齐的激活栈深；用于校验 deactivate 的平衡。
     activation: Vec<usize>,
     open_fragments: Vec<(FragmentKind, Range<usize>)>,
+    in_acc_descr: bool,
 }
 
 /// `Note` 大小写不敏感的词头；返回词长。
@@ -217,8 +221,35 @@ fn note_head(text: &str) -> Option<usize> {
 impl Parser {
     fn parse_statement(&mut self, text: &str, at: usize) -> Result<(), DiagramError> {
         let statement = at..at + text.len();
-        if starts_word(text, "title") {
-            let (value, range) = trimmed_tail(text, "title".len());
+        if self.in_acc_descr {
+            if text.contains('}') {
+                self.in_acc_descr = false;
+            }
+            return Ok(());
+        }
+        if text.starts_with("accTitle:") || text.starts_with("accTitle ") {
+            return Ok(());
+        }
+        if text.starts_with("accDescr:") || text.starts_with("accDescr ") || text == "accDescr{" {
+            if text.contains('{') && !text.contains('}') {
+                self.in_acc_descr = true;
+            }
+            return Ok(());
+        }
+        if starts_word(text, "title") || text.starts_with("title:") {
+            let after_word = if text.starts_with("title:") {
+                "title:".len()
+            } else {
+                "title".len()
+            };
+            let (raw_value, mut range) = trimmed_tail(text, after_word);
+            let value = if let Some(stripped) = raw_value.strip_prefix(':') {
+                let lead = stripped.len() - stripped.trim_start().len();
+                range.start += 1 + lead;
+                stripped.trim()
+            } else {
+                raw_value
+            };
             self.diagram.title = Some(SequenceText {
                 text: value.into(),
                 range: at + range.start..at + range.end,
@@ -487,7 +518,7 @@ impl Parser {
 
     fn parse_message(&mut self, text: &str, at: usize) -> Result<(), DiagramError> {
         let statement = at..at + text.len();
-        let Some((arrow_at, token, line, marker)) = find_arrow(text) else {
+        let Some((arrow_at, token, line, start_marker, marker)) = find_arrow(text) else {
             return Err(syntax(statement, "unknown_statement"));
         };
         let from_raw = text[..arrow_at].trim();
@@ -541,6 +572,7 @@ impl Parser {
                 from,
                 to,
                 line,
+                start_marker,
                 marker,
                 text: SequenceText {
                     text: value.into(),

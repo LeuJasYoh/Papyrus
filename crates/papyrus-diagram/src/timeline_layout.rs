@@ -365,8 +365,8 @@ fn render_horizontal_section(
                     shape: Shape::Rounded,
                     outline: crate::shape_outline(Shape::Rounded, ev_rect),
                     details: Vec::new(),
-                    fill: theme.card_fill,
-                    stroke: theme.card_stroke,
+                    fill: theme.surface_fill,
+                    stroke: theme.container_stroke,
                     stroke_width: CARD_STROKE_WIDTH,
                 });
                 let mut ev_prims = ev_layout.primitives;
@@ -574,8 +574,8 @@ fn render_vertical_section(
                 shape: Shape::Rounded,
                 outline: crate::shape_outline(Shape::Rounded, ev_rect),
                 details: Vec::new(),
-                fill: theme.card_fill,
-                stroke: theme.card_stroke,
+                fill: theme.surface_fill,
+                stroke: theme.container_stroke,
                 stroke_width: CARD_STROKE_WIDTH,
             });
             let mut ev_prims = ev_layout.primitives;

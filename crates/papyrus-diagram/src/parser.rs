@@ -676,7 +676,7 @@ fn parse_tree_body(source: &str) -> Result<Tree, DiagramError> {
         )?;
     } else {
         let direction = header.strip_prefix(kind).unwrap().trim();
-        if !matches!(direction, "TB" | "TD" | "BT" | "LR" | "RL") {
+        if !matches!(direction, "" | "TB" | "TD" | "BT" | "LR" | "RL") {
             return Err(syntax(
                 header_at..header_at + header.len(),
                 "invalid_direction",

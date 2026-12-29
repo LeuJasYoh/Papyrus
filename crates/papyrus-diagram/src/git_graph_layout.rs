@@ -1297,7 +1297,7 @@ fn push_commit_node(
                 shape: Shape::Circle,
                 outline: body,
                 details: cross,
-                fill: theme.card_fill,
+                fill: theme.surface_fill,
                 stroke: color,
                 stroke_width: 2.0,
             });

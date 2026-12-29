@@ -500,7 +500,7 @@ fn render_column(
             height: card_prep.height,
         };
 
-        // 微浮底影 + 白/深灰圆角卡片
+        // 洁净纸面圆角任务卡片，与所属列主题色自然融合
         theme.push_card_shadow(primitives, card_rect, Shape::Rounded);
         let card_r = (CARD_RADIUS - 2.0)
             .min(card_rect.width / 2.0)
@@ -509,8 +509,8 @@ fn render_column(
             primitives,
             card_rect,
             card_r,
-            theme.card_fill,
-            theme.card_stroke,
+            theme.surface_fill,
+            theme.container_stroke,
             CARD_STROKE_WIDTH,
         );
 

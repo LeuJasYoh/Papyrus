@@ -689,13 +689,14 @@ fn measure_c4_card(
         )
     });
 
-    let mut body_h = 8.0;
+    let has_body = tech_pill_w.is_some() || descr_layout.is_some();
+    let mut body_h = if has_body { 8.0 } else { 0.0 };
     if tech_pill_w.is_some() {
         body_h += TECH_H + 6.0;
     }
     if let Some(ref d) = descr_layout {
         body_h += d.height + 8.0;
-    } else {
+    } else if has_body {
         body_h += 4.0;
     }
 
@@ -883,6 +884,7 @@ fn render_c4_element(
 
     ctx.theme
         .push_card_shadow(ctx.primitives, rect, Shape::Rounded);
+    let has_body = card.tech_pill_w.is_some() || card.descr_layout.is_some();
     let outline = shape_outline(Shape::Rounded, rect);
     ctx.primitives.push(Primitive::GraphShape {
         rect: bounding_rect(&outline),
@@ -893,13 +895,26 @@ fn render_c4_element(
         stroke: style.stroke,
         stroke_width: CARD_STROKE_WIDTH,
     });
-    DiagramTheme::push_card_header_band(
-        ctx.primitives,
-        rect,
-        card.header_h,
-        style.header_fill,
-        style.divider,
-    );
+    if has_body {
+        DiagramTheme::push_card_header_band(
+            ctx.primitives,
+            rect,
+            card.header_h,
+            style.header_fill,
+            style.divider,
+        );
+    } else if !external && rect.width > 24.0 {
+        ctx.primitives.push(Primitive::RoundedRect {
+            rect: Rect {
+                x: rect.x + 12.0,
+                y: rect.y + 1.0,
+                width: rect.width - 24.0,
+                height: 2.6,
+            },
+            radius: 1.3,
+            color: ink.with_alpha(if ctx.theme.dark { 0.85 } else { 0.78 }),
+        });
+    }
 
     let pad_x = if rect.width < 130.0 { 8.0 } else { 12.0 };
     let text_w = (rect.width - pad_x * 2.0).max(16.0);

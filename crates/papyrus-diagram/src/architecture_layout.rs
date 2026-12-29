@@ -904,8 +904,8 @@ fn render_service(svc: &ArchitectureService, rect: Rect, ctx: &mut ArchRenderCtx
         shape: Shape::Rounded,
         outline,
         details: Vec::new(),
-        fill: ctx.theme.card_fill,
-        stroke: ctx.theme.card_stroke,
+        fill: ctx.theme.surface_fill,
+        stroke: ctx.theme.container_stroke,
         stroke_width: CARD_STROKE_WIDTH,
     });
 

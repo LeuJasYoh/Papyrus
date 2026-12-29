@@ -193,7 +193,7 @@ impl Layout<'_> {
         };
         let ink = self.theme.pseudo_ink;
         let (fill, stroke, stroke_w) = match node.kind {
-            StateKind::End => (self.theme.card_fill, ink, 1.45),
+            StateKind::End => (self.theme.surface_fill, ink, 1.45),
             StateKind::Choice => {
                 let (choice_fill, choice_stroke) = self.theme.semantic_tint(Accent::Amber);
                 (choice_fill, choice_stroke, theme::CARD_STROKE_WIDTH)

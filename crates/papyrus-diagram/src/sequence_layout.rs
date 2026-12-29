@@ -840,7 +840,7 @@ impl Layout<'_> {
                         source_range: message.source_range.clone(),
                         label_range: None,
                         line: message.line,
-                        start: Marker::None,
+                        start: message.start_marker,
                         end: message.marker,
                         color,
                         width: theme::EDGE_WIDTH,

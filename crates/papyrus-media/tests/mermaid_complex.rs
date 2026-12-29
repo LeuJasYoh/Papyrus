@@ -298,3 +298,31 @@ fn math_syntax_diagnostics_report_exact_source_positions() {
         .expect("deep nesting must diagnose");
     assert!(too_deep.message.contains("128"));
 }
+
+#[test]
+fn official_mermaid_grammar_extensions_render_in_both_themes() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "flowchart_default_direction",
+            "flowchart\n  A[起稿] --> B{校对}\n  B -->|通过| C([成稿])",
+        ),
+        (
+            "sequence_bidirectional_and_acc",
+            "sequenceDiagram\n  title: 双向同步\n  accTitle: 同步时序\n  accDescr: 描述客户端与存储层的双向同步\n  participant A as 编辑器\n  participant B as 磁盘\n  A<<->>B: 校验哈希\n  A<<-->>B: 增量状态",
+        ),
+        (
+            "gantt_frontmatter_display_mode",
+            "---\n# compact timeline\ntitle: 紧凑排期\ndisplayMode: compact\nconfig:\n  theme: default\n---\ngantt\n  dateFormat YYYY-MM-DD\n  section 发布\n  开发 :a1, 2026-01-01, 4d\n  验收 :after a1, 2d",
+        ),
+        (
+            "multiline_init_theme",
+            "%%{\n  init: { \"theme\": \"dark\" }\n}%%\nflowchart LR\n  A[输入] --> B[输出]",
+        ),
+    ];
+    for &(name, src) in cases {
+        let light = diagram_preview(src, false).unwrap_or_else(|| panic!("{name} light failed"));
+        let dark = diagram_preview(src, true).unwrap_or_else(|| panic!("{name} dark failed"));
+        assert_valid_raster(&format!("{name}_light"), &light);
+        assert_valid_raster(&format!("{name}_dark"), &dark);
+    }
+}

@@ -610,8 +610,8 @@ fn render_wide_task_card(
         primitives,
         rect,
         CARD_RADIUS,
-        theme.card_fill,
-        theme.card_stroke,
+        theme.surface_fill,
+        theme.container_stroke,
         CARD_STROKE_WIDTH,
     );
 
@@ -944,8 +944,8 @@ fn render_vertical(
                 primitives,
                 card_rect,
                 CARD_RADIUS,
-                theme.card_fill,
-                theme.card_stroke,
+                theme.surface_fill,
+                theme.container_stroke,
                 CARD_STROKE_WIDTH,
             );
 

@@ -8,11 +8,11 @@ use crate::sequence::FragmentKind;
 use crate::{Color, Point, Primitive, Rect, Shape, Style, Theme};
 
 /// 统一画布外圆角（贴合 Papyrus 纸面书卷克制风格）。
-pub const CANVAS_RADIUS: f64 = 5.0;
+pub const CANVAS_RADIUS: f64 = 6.0;
 /// 统一画布 1 px 细腻外描边宽度。
 pub const CANVAS_BORDER_WIDTH: f64 = 1.0;
-/// 统一卡片圆角（克制微圆角，与 `shape::outline` 保持一致）。
-pub const CARD_RADIUS: f64 = 4.0;
+/// 统一卡片圆角（克制书卷微圆角，与 `shape::outline` 及表头着色带完全同心一致）。
+pub const CARD_RADIUS: f64 = 7.0;
 /// 统一卡片描边线宽。
 pub const CARD_STROKE_WIDTH: f64 = 1.0;
 /// 统一容器（Subgraph / Namespace / Composite / Fragment）描边线宽。
@@ -34,17 +34,17 @@ pub const EDGE_LABEL_PAD_X: f64 = 6.0;
 /// 极窄短边（如 28 px 节点间隙）无法居中容纳宽胶囊时的紧凑回退内边距。
 pub const EDGE_LABEL_PAD_X_COMPACT: f64 = 2.0;
 
-/// 统一 6 色低饱和协调 OKLCH 色相序列：蓝 / 青绿 / 靛紫 / 琥珀 / 翠绿 / 玫红。
-pub const ACCENT_HUES: [f64; 6] = [252.0, 192.0, 286.0, 66.0, 154.0, 12.0];
+/// 统一 6 色 Papyrus 品牌丝带 OKLCH 色相序列：钴蓝 / 青碧 / 暖橙 / 翠绿 / 靛紫 / 珊瑚红。
+pub const ACCENT_HUES: [f64; 6] = [250.0, 180.0, 56.0, 152.0, 282.0, 22.0];
 
-/// 语义点缀色枚举。
+/// 语义点缀色枚举（前三顺位依次对应 Papyrus 品牌丝带：蓝 → 青绿 → 暖橙）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Accent {
     Blue,
     Teal,
-    Indigo,
     Amber,
     Emerald,
+    Indigo,
     Rose,
 }
 
@@ -52,9 +52,9 @@ impl Accent {
     pub const ALL: [Self; 6] = [
         Self::Blue,
         Self::Teal,
-        Self::Indigo,
         Self::Amber,
         Self::Emerald,
+        Self::Indigo,
         Self::Rose,
     ];
 
@@ -62,9 +62,9 @@ impl Accent {
         match self {
             Self::Blue => ACCENT_HUES[0],
             Self::Teal => ACCENT_HUES[1],
-            Self::Indigo => ACCENT_HUES[2],
-            Self::Amber => ACCENT_HUES[3],
-            Self::Emerald => ACCENT_HUES[4],
+            Self::Amber => ACCENT_HUES[2],
+            Self::Emerald => ACCENT_HUES[3],
+            Self::Indigo => ACCENT_HUES[4],
             Self::Rose => ACCENT_HUES[5],
         }
     }
@@ -126,8 +126,10 @@ pub struct DiagramTheme {
 impl DiagramTheme {
     pub fn new(theme: Theme) -> Self {
         let dark = theme == Theme::Dark;
-        // Papyrus ribbon: blue ink for structure, turquoise for actors and
-        // stored data, warm orange for annotations and decision points.
+        // Papyrus archival paper-and-ink visual language:
+        // Quiet warm paper canvas and crisp white/charcoal cards with neutral stone borders;
+        // brand ribbon colors (cobalt blue, turquoise, warm orange) act as restrained accents,
+        // semantic indicators, and data series rather than flooding cards with blue fill.
         let ink = |light: u32, night: u32| {
             let rgb = if dark { night } else { light };
             Color {
@@ -137,40 +139,40 @@ impl DiagramTheme {
                 a: 1.0,
             }
         };
-        let paper = ink(0xfcfdff, 0x20262d);
-        let surface = ink(0xffffff, 0x242c35);
-        let text = ink(0x192e42, 0xe6eef6);
+        let paper = ink(0xfaf9f6, 0x222220);
+        let surface = ink(0xffffff, 0x2b2b28);
+        let text = ink(0x22201d, 0xeae7e1);
         Self {
             theme,
             dark,
             canvas_bg: paper,
-            canvas_border: ink(0xe0e8f0, 0x35414b),
+            canvas_border: ink(0xe6e2da, 0x383733),
             surface_fill: surface,
-            card_fill: ink(0xeaf4ff, 0x253d55),
-            card_stroke: ink(0x5085ba, 0x76abdf),
+            card_fill: surface,
+            card_stroke: ink(0xc6c0b6, 0x55524b),
             card_shadow: Color::TRANSPARENT,
-            card_header_fill: ink(0xd6eaff, 0x2c4c6d),
-            divider: ink(0xbaccdc, 0x4d6982),
-            container_fill: ink(0xf3f7fb, 0x242f39),
-            container_stroke: ink(0xa9c0d4, 0x506c82),
-            container_header_fill: ink(0xe5eef6, 0x2c404f),
-            container_title: ink(0x205479, 0xaddaff),
+            card_header_fill: ink(0xf4f2ed, 0x33322e),
+            divider: ink(0xe3dfd7, 0x42403a),
+            container_fill: ink(0xf4f2ee, 0x262623),
+            container_stroke: ink(0xd5cfc4, 0x45433d),
+            container_header_fill: ink(0xece9e2, 0x302f2b),
+            container_title: ink(0x2d2925, 0xe6e2da),
             text,
-            text_secondary: ink(0x42586b, 0xc0cfdd),
-            text_muted: ink(0x526679, 0xaec3d6),
-            edge: ink(0x46657e, 0x93b6ce),
-            edge_reply: ink(0x327879, 0x75c6be),
-            edge_label_bg: paper,
-            edge_label_border: ink(0xc8d7e4, 0x476073),
-            edge_label_text: ink(0x294962, 0xd0e1ee),
-            lifeline: ink(0x93b0c4, 0x617c90),
-            activation_fill: ink(0x3286fe, 0x71b6ff).with_alpha(0.26),
-            actor_fill: ink(0xe0f6f4, 0x1b4347),
-            actor_icon: ink(0x087478, 0x69d3cc),
-            note_fill: ink(0xfff3dc, 0x473527),
-            note_stroke: ink(0xc28231, 0xe5a35d),
-            note_text: ink(0x643c11, 0xffdfae),
-            pseudo_ink: ink(0x275f96, 0x89c6ff),
+            text_secondary: ink(0x57534c, 0xc0bbb2),
+            text_muted: ink(0x6d6860, 0xaba69c),
+            edge: ink(0x5b564e, 0x9b968d),
+            edge_reply: ink(0x1d7d72, 0x5ec9bc),
+            edge_label_bg: surface,
+            edge_label_border: ink(0xdcd7ce, 0x4a4842),
+            edge_label_text: ink(0x45413b, 0xdcd7ce),
+            lifeline: ink(0xc9c3b8, 0x55524c),
+            activation_fill: ink(0x3286fe, 0x6eb5ff).with_alpha(if dark { 0.22 } else { 0.16 }),
+            actor_fill: ink(0xeef8f6, 0x213533),
+            actor_icon: ink(0x138578, 0x55cfc0),
+            note_fill: ink(0xfff7eb, 0x362b1f),
+            note_stroke: ink(0xd1822b, 0xe99e4e),
+            note_text: ink(0x6e4112, 0xfce0ba),
+            pseudo_ink: ink(0x2d2925, 0xe6e2da),
         }
     }
 
@@ -216,7 +218,7 @@ impl DiagramTheme {
         )
     }
 
-    /// 语义形状的极克制纸面点缀填充与描边（低饱和书卷调校，保留辨识度而不喧宾夺主）。
+    /// 语义形状的极克制宣纸淡彩填充与品牌色描边（保留辨识度而不喧宾夺主）。
     pub fn semantic_tint(self, accent: Accent) -> (Color, Color) {
         match accent {
             Accent::Amber => return (self.note_fill, self.note_stroke),
@@ -225,13 +227,13 @@ impl DiagramTheme {
         }
         let hue = accent.hue();
         let fill = Color::oklch(
-            if self.dark { 0.322 } else { 0.957 },
-            if self.dark { 0.055 } else { 0.034 },
+            if self.dark { 0.285 } else { 0.974 },
+            if self.dark { 0.028 } else { 0.016 },
             hue,
         );
         let stroke = Color::oklch(
-            if self.dark { 0.712 } else { 0.56 },
-            if self.dark { 0.108 } else { 0.102 },
+            if self.dark { 0.69 } else { 0.57 },
+            if self.dark { 0.098 } else { 0.095 },
             hue,
         );
         (fill, stroke)
@@ -322,17 +324,9 @@ impl DiagramTheme {
         } else {
             let step = (depth.min(6)) as f64;
             if self.dark {
-                Color::oklch(
-                    (0.222 + step * 0.024).min(0.35),
-                    0.011 + step * 0.002,
-                    260.0,
-                )
+                Color::oklch((0.235 + step * 0.020).min(0.35), 0.005, 80.0)
             } else {
-                Color::oklch(
-                    (0.958 - step * 0.022).max(0.865),
-                    0.010 + step * 0.002,
-                    255.0,
-                )
+                Color::oklch((0.958 - step * 0.018).max(0.875), 0.006, 80.0)
             }
         };
         let default_stroke = if depth == 0 {
@@ -340,9 +334,9 @@ impl DiagramTheme {
         } else {
             let step = (depth.min(6)) as f64;
             if self.dark {
-                Color::oklch((0.355 + step * 0.036).min(0.56), 0.018, 260.0)
+                Color::oklch((0.365 + step * 0.030).min(0.55), 0.008, 80.0)
             } else {
-                Color::oklch((0.832 - step * 0.038).max(0.64), 0.018, 255.0)
+                Color::oklch((0.835 - step * 0.032).max(0.66), 0.010, 80.0)
             }
         };
 
@@ -391,25 +385,17 @@ impl DiagramTheme {
         }
         let step = (depth.min(6)) as f64;
         if self.dark {
-            Color::oklch(
-                (0.258 + step * 0.026).min(0.39),
-                0.016 + step * 0.002,
-                260.0,
-            )
+            Color::oklch((0.265 + step * 0.022).min(0.39), 0.007, 80.0)
         } else {
-            Color::oklch(
-                (0.935 - step * 0.024).max(0.835),
-                0.015 + step * 0.002,
-                255.0,
-            )
+            Color::oklch((0.935 - step * 0.020).max(0.845), 0.008, 80.0)
         }
     }
 
-    /// Class / ER 实体卡片视觉样式（统一表头着色带与 `classDef` 主题调和）。
+    /// Class / ER 实体卡片视觉样式（统一表头着色带与纯净纸白正文区，支持 `classDef` 主题调和）。
     pub fn uml_card(self, style: Option<&Style>) -> CardStyle {
         let Some(style) = style else {
             return CardStyle {
-                fill: self.card_fill,
+                fill: self.surface_fill,
                 header_fill: self.card_header_fill,
                 stroke: self.card_stroke,
                 text: self.text,
@@ -433,7 +419,7 @@ impl DiagramTheme {
             .and_then(Color::parse_css)
             .map(Color::hue);
 
-        let fill = fill_hue.map_or(self.card_fill, |h| {
+        let fill = fill_hue.map_or(self.surface_fill, |h| {
             Color::oklch(
                 if self.dark { 0.258 } else { 0.986 },
                 if self.dark { 0.022 } else { 0.012 },
@@ -601,14 +587,18 @@ impl DiagramTheme {
         }
     }
 
-    /// 根据背景明度挑选高对比度前景文字色。
+    /// 根据背景明度挑选高对比度前景文字色（深色饱和品牌色优先清透亮白，浅色底使用深墨）。
     pub fn contrast_text(self, background: Color) -> Color {
         if background.a < 0.15 {
             return self.text;
         }
-        let dark_ink = Color::oklch(0.18, 0.014, 260.0);
-        let light_ink = Color::oklch(0.95, 0.008, 255.0);
-        if dark_ink.contrast_ratio(background) >= light_ink.contrast_ratio(background) {
+        let dark_ink = Color::oklch(0.18, 0.014, 255.0);
+        let light_ink = Color::oklch(0.975, 0.004, 255.0);
+        let light_ratio = light_ink.contrast_ratio(background);
+        let dark_ratio = dark_ink.contrast_ratio(background);
+        if background.relative_luminance() <= 0.30 && light_ratio >= 4.2 {
+            light_ink
+        } else if dark_ratio >= light_ratio {
             dark_ink
         } else {
             light_ink
@@ -762,19 +752,19 @@ impl DiagramTheme {
     }
 
     /// 图表系列协调强调色（用于 `pie` 扇区、`quadrantChart` 数据点等）。
-    /// 前 6 项直接取 `ACCENT_HUES`，超出 6 项平滑步进色相与明度，避免撞色。
+    /// 前 3 项直接对应 Papyrus 品牌丝带（钴蓝 → 青绿 → 暖橙），超出 6 项平滑步进色相与明度。
     pub fn chart_series_color(self, index: usize) -> Color {
         let base_idx = index % ACCENT_HUES.len();
         let cycle = index / ACCENT_HUES.len();
         let base_hue = ACCENT_HUES[base_idx];
         let hue = (base_hue + (cycle as f64) * 23.0).rem_euclid(360.0);
-        let warm = (hue - 66.0).abs().min(360.0 - (hue - 66.0).abs()) < 26.0;
+        let warm = (hue - 56.0).abs().min(360.0 - (hue - 56.0).abs()) < 26.0;
         let base_l: f64 = if self.dark {
-            if warm { 0.72 } else { 0.66 }
+            if warm { 0.72 } else { 0.64 }
         } else if warm {
-            0.68
+            0.66
         } else {
-            0.54
+            0.52
         };
         let step_l = match cycle % 3 {
             0 => 0.0,
@@ -793,8 +783,8 @@ impl DiagramTheme {
                 }
             }
         };
-        let l = (base_l + step_l).clamp(0.45, 0.79);
-        let c = if self.dark { 0.118 } else { 0.128 };
+        let l = (base_l + step_l).clamp(0.44, 0.78);
+        let c = if self.dark { 0.122 } else { 0.132 };
         Color::oklch(l, c, hue)
     }
 
@@ -946,67 +936,67 @@ impl DiagramTheme {
         }
     }
 
-    /// 柔和色系分组容器配色（用于看板列表头带、矩形树图分组容器等）：返回 `(fill, header_fill, stroke)`。
+    /// 柔和书卷分组容器配色（用于看板列表头带、矩形树图分组容器等）：返回 `(fill, header_fill, stroke)`。
     pub fn accent_container(self, accent: Accent) -> (Color, Color, Color) {
         let hue = accent.hue();
         let fill = Color::oklch(
-            if self.dark { 0.236 } else { 0.962 },
-            if self.dark { 0.020 } else { 0.015 },
+            if self.dark { 0.238 } else { 0.968 },
+            if self.dark { 0.010 } else { 0.008 },
             hue,
         );
         let header_fill = Color::oklch(
-            if self.dark { 0.278 } else { 0.936 },
-            if self.dark { 0.032 } else { 0.026 },
+            if self.dark { 0.275 } else { 0.948 },
+            if self.dark { 0.022 } else { 0.018 },
             hue,
         );
         let stroke = Color::oklch(
-            if self.dark { 0.44 } else { 0.80 },
-            if self.dark { 0.062 } else { 0.056 },
+            if self.dark { 0.42 } else { 0.82 },
+            if self.dark { 0.042 } else { 0.038 },
             hue,
         );
         (fill, header_fill, stroke)
     }
 
-    /// 矩形树图叶子块同色系低饱和配色（按同组序号微调明度，保证正文高对比度）：返回 `(fill, stroke)`。
+    /// 矩形树图叶子块宣纸淡彩配色（按同组序号微调明度，克制清透不泛蓝）：返回 `(fill, stroke)`。
     pub fn treemap_leaf_colors(self, accent: Accent, index: usize) -> (Color, Color) {
         let hue = accent.hue();
         let step = (index % 4) as f64;
         let fill = Color::oklch(
             if self.dark {
-                0.285 + step * 0.015
+                0.275 + step * 0.014
             } else {
-                0.928 - step * 0.012
+                0.958 - step * 0.012
             },
-            if self.dark { 0.044 } else { 0.036 },
+            if self.dark { 0.026 } else { 0.020 },
             hue,
         );
         let stroke = Color::oklch(
-            if self.dark { 0.45 } else { 0.775 },
-            if self.dark { 0.062 } else { 0.056 },
+            if self.dark { 0.44 } else { 0.79 },
+            if self.dark { 0.048 } else { 0.044 },
             hue,
         );
         (fill, stroke)
     }
 
-    /// 协调点缀色卡片样式（用于需求卡片、C4 内部系统/容器/组件卡等）：返回标准 `CardStyle`。
+    /// 协调点缀色卡片样式（用于需求卡片、C4 内部系统/容器/组件卡等）：纸白正文 + 轻柔书卷表头带。
     pub fn accent_card(self, accent: Accent) -> CardStyle {
         let hue = accent.hue();
         CardStyle {
             fill: self.surface_fill,
             header_fill: Color::oklch(
-                if self.dark { 0.292 } else { 0.946 },
-                if self.dark { 0.036 } else { 0.028 },
+                if self.dark { 0.285 } else { 0.962 },
+                if self.dark { 0.022 } else { 0.015 },
                 hue,
             ),
             stroke: Color::oklch(
-                if self.dark { 0.46 } else { 0.77 },
-                if self.dark { 0.066 } else { 0.060 },
+                if self.dark { 0.44 } else { 0.79 },
+                if self.dark { 0.048 } else { 0.042 },
                 hue,
             ),
             text: self.text,
             divider: Color::oklch(
-                if self.dark { 0.37 } else { 0.865 },
-                if self.dark { 0.036 } else { 0.030 },
+                if self.dark { 0.36 } else { 0.88 },
+                if self.dark { 0.022 } else { 0.018 },
                 hue,
             ),
         }

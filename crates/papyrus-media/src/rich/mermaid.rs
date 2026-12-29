@@ -31,8 +31,9 @@ pub(super) fn svg(source: &str, dark: bool) -> Option<String> {
     };
     // The native parser reads the title and maintains source offsets. Never
     // forward the user's frontmatter to the fallback renderer.
-    let native_source = if source.starts_with("---") {
-        source
+    let trimmed_source = source.trim_start_matches('\u{feff}').trim_start();
+    let native_source = if trimmed_source.starts_with("---") {
+        trimmed_source
     } else {
         parsed.body
     };
@@ -48,20 +49,42 @@ pub(super) fn svg(source: &str, dark: bool) -> Option<String> {
     // try `merman` first; if `merman` cannot render math on a diagram family
     // (such as `stateDiagram-v2`, `classDiagram`, `mindmap`, or chemical arrows),
     // fall back to `papyrus-diagram` with native RaTeX SVG embedding.
-    if let Some(svg) =
-        render_with_merman(parsed.body, effective_theme, parsed.theme.is_some() || dark)
-    {
+    if let Some(svg) = render_with_merman(
+        parsed.body,
+        effective_theme,
+        parsed.theme.is_some() || dark,
+        parsed.title,
+    ) {
         return Some(svg);
     }
     if parsed.body.contains("$$") {
-        return crate::diagram::render_svg_with_math(parsed.body, DEFAULT_WIDTH, native_theme);
+        return crate::diagram::render_svg_with_math(native_source, DEFAULT_WIDTH, native_theme);
     }
     None
 }
 
-fn render_with_merman(body: &str, theme: &str, include_header: bool) -> Option<String> {
-    let source = if include_header {
-        format!("---\nconfig:\n  theme: {theme}\n---\n{body}")
+fn render_with_merman(
+    body: &str,
+    theme: &str,
+    include_header: bool,
+    title: Option<&str>,
+) -> Option<String> {
+    let source = if include_header || title.is_some() {
+        let mut header = String::from("---\n");
+        if let Some(t) = title {
+            let safe = t.replace(['\r', '\n'], " ");
+            header.push_str("title: ");
+            header.push_str(&safe);
+            header.push('\n');
+        }
+        if include_header {
+            header.push_str("config:\n  theme: ");
+            header.push_str(theme);
+            header.push('\n');
+        }
+        header.push_str("---\n");
+        header.push_str(body);
+        header
     } else {
         body.to_owned()
     };
@@ -132,7 +155,7 @@ fn render_with_merman(body: &str, theme: &str, include_header: bool) -> Option<S
 /// - Round sharp flowchart node rectangles (`basic label-container`) so math flowcharts
 ///   match native rounded cards instead of hard square boxes on transparent backgrounds.
 fn apply_papyrus_merman_frame(svg: &str, palette: papyrus_diagram::DiagramTheme) -> String {
-    let rounded = round_merman_node_rects(svg, &palette.card_fill.svg());
+    let rounded = harmonize_merman_svg(svg, palette);
     let Some(open_end) = rounded.find('>') else {
         return rounded;
     };
@@ -257,6 +280,42 @@ fn replace_or_insert_attr(tag: &str, name: &str, value: &str) -> String {
     tag.to_owned()
 }
 
+fn harmonize_merman_svg(svg: &str, palette: papyrus_diagram::DiagramTheme) -> String {
+    // Harmonize ZenUML's default stark monochrome palette into Papyrus paper & ink
+    // without touching custom theme presets (this helper runs only for default/dark).
+    let svg_owned;
+    let src = if svg.contains("stroke=\"#000000\"")
+        || svg.contains("stroke=\"#666666\"")
+        || svg.contains("fill=\"#E0E0E0\"")
+    {
+        svg_owned = svg
+            .replace(
+                "stroke=\"#000000\"",
+                &format!("stroke=\"{}\"", palette.edge.svg()),
+            )
+            .replace(
+                "fill=\"#000000\"",
+                &format!("fill=\"{}\"", palette.edge.svg()),
+            )
+            .replace(
+                "stroke=\"#666666\"",
+                &format!("stroke=\"{}\"", palette.card_stroke.svg()),
+            )
+            .replace(
+                "fill=\"#E0E0E0\"",
+                &format!("fill=\"{}\"", palette.card_header_fill.svg()),
+            )
+            .replace(
+                "fill=\"#FFFFFF\"",
+                &format!("fill=\"{}\"", palette.surface_fill.svg()),
+            );
+        svg_owned.as_str()
+    } else {
+        svg
+    };
+    round_merman_node_rects(src, &palette.card_fill.svg())
+}
+
 fn round_merman_node_rects(svg: &str, card_fill_hex: &str) -> String {
     let mut out = String::with_capacity(svg.len() + 128);
     let mut rest = svg;
@@ -282,7 +341,7 @@ fn round_merman_node_rects(svg: &str, card_fill_hex: &str) -> String {
                 tag.len() - 1
             };
             out.push_str(&tag[..insert_at]);
-            out.push_str(" rx=\"8\" ry=\"8\"");
+            out.push_str(" rx=\"7\" ry=\"7\"");
             out.push_str(&tag[insert_at..]);
         } else {
             out.push_str(tag);
@@ -295,6 +354,7 @@ fn round_merman_node_rects(svg: &str, card_fill_hex: &str) -> String {
 
 struct ParsedSource<'a> {
     theme: Option<&'a str>,
+    title: Option<&'a str>,
     body: &'a str,
 }
 
@@ -303,45 +363,89 @@ struct ParsedSource<'a> {
 fn parse_static_source(source: &str) -> Option<ParsedSource<'_>> {
     let source = source.trim_start_matches('\u{feff}').trim_start();
     let first = source.lines().next()?.trim_end();
-    let (theme, body) = if first == "---" {
+    let (theme, title, body) = if first == "---" {
         let mut rest = source.split_once('\n')?.1;
-        let mut title = false;
-        let mut theme = None;
+        let mut title: Option<&str> = None;
+        let mut theme: Option<&str> = None;
+        let mut saw_key = false;
+        let mut in_config = false;
         loop {
             let (line, tail) = rest.split_once('\n')?;
             rest = tail;
-            match line.trim_end() {
-                "---" if title || theme.is_some() => break,
-                "config:" if theme.is_none() => {
-                    let (setting, tail) = rest.split_once('\n')?;
-                    theme = Some(setting.strip_prefix("  theme:")?.trim());
-                    rest = tail;
+            let trimmed_end = line.trim_end();
+            let trimmed = trimmed_end.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if trimmed_end == "---" {
+                if !saw_key {
+                    return None;
                 }
-                line if !title
+                break;
+            }
+            let indented = line.starts_with([' ', '\t']);
+            if indented {
+                if !in_config {
+                    return None;
+                }
+                if let Some(setting) = trimmed.strip_prefix("theme:")
+                    && theme.is_none()
+                {
+                    theme = Some(setting.trim());
+                    saw_key = true;
+                } else {
+                    let val = trimmed.strip_prefix("displayMode:")?.trim();
+                    if !matches!(val, "compact" | "default" | "\"compact\"" | "'compact'") {
+                        return None;
+                    }
+                    saw_key = true;
+                }
+                continue;
+            }
+            in_config = false;
+            match trimmed_end {
+                "config:" if theme.is_none() => {
+                    in_config = true;
+                }
+                line if title.is_none()
                     && line
                         .strip_prefix("title:")
                         .is_some_and(|s| !s.trim().is_empty()) =>
                 {
-                    title = true;
+                    title = line.strip_prefix("title:").map(str::trim);
+                    saw_key = true;
+                }
+                line if line.starts_with("displayMode:") => {
+                    let val = line.strip_prefix("displayMode:").unwrap_or("").trim();
+                    if !matches!(val, "compact" | "default" | "\"compact\"" | "'compact'") {
+                        return None;
+                    }
+                    saw_key = true;
                 }
                 _ => return None,
             }
         }
-        (theme, rest)
+        (theme, title, rest)
     } else if first.starts_with("%%{") {
-        let config = first.strip_prefix("%%{init:")?.strip_suffix("}%%")?.trim();
+        let end_dir = source.find("}%%")?;
+        let directive = source[..end_dir + 3].trim();
+        let after = source[end_dir + 3..].trim_start_matches([' ', '\t', '\r']);
+        let body = after.strip_prefix('\n')?;
+        let inner = directive.strip_prefix("%%{")?.strip_suffix("}%%")?.trim();
+        let config = inner.strip_prefix("init:")?.trim();
         let pair = config.strip_prefix('{')?.strip_suffix('}')?.trim();
         let (key, value) = pair.split_once(':')?;
         if !matches!(key.trim(), "\"theme\"" | "'theme'") {
             return None;
         }
-        (Some(value.trim()), source.split_once('\n')?.1)
+        (Some(value.trim()), None, body)
     } else {
         if source.starts_with("---") || source.contains("%%{") {
             return None;
         }
         return Some(ParsedSource {
             theme: None,
+            title: None,
             body: source,
         });
     };
@@ -360,7 +464,7 @@ fn parse_static_source(source: &str) -> Option<ParsedSource<'_>> {
     if body.trim().is_empty() || body.trim_start().starts_with("---") || body.contains("%%{") {
         return None;
     }
-    Some(ParsedSource { theme, body })
+    Some(ParsedSource { theme, title, body })
 }
 
 #[cfg(test)]
@@ -381,7 +485,7 @@ mod tests {
             "missing canvas_border"
         );
         assert!(
-            out.contains("rx=\"8\"") || out.contains("rx=\"6\""),
+            out.contains("rx=\"7\"") || out.contains("rx=\"6\""),
             "expected rounded node rect in merman SVG: {}",
             &out[..out.len().min(1200)]
         );

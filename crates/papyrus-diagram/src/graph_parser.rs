@@ -34,7 +34,7 @@ fn parse_mode(source: &str, tree_probe: bool) -> Result<Graph, DiagramError> {
         });
     }
     let direction = match header[kind.len()..].trim() {
-        "TB" | "TD" => Direction::TopToBottom,
+        "" | "TB" | "TD" => Direction::TopToBottom,
         "BT" => Direction::BottomToTop,
         "LR" => Direction::LeftToRight,
         "RL" => Direction::RightToLeft,
