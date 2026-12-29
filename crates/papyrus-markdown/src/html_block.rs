@@ -12,7 +12,7 @@
 
 use std::ops::Range;
 
-use pulldown_cmark::{HeadingLevel, LinkType};
+use pulldown_cmark::{Alignment, HeadingLevel, LinkType};
 
 use crate::Block;
 use crate::projection::{LinkSpan, ProjectedBlock, Segment, SegmentKind, Style, StyleRun};
@@ -25,7 +25,25 @@ pub struct ParsedOpenTag {
     pub href: Option<String>,
     pub src: Option<String>,
     pub alt: Option<String>,
+    pub colspan: Option<u16>,
+    pub rowspan: Option<u16>,
     pub self_closing: bool,
+}
+
+/// A parsed cell from a static HTML `<table>`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HtmlTableCell {
+    pub text: String,
+    pub is_header: bool,
+    pub colspan: usize,
+    pub rowspan: usize,
+    pub align: Alignment,
+}
+
+/// A parsed static HTML `<table>` with `colspan`/`rowspan` metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HtmlTable {
+    pub rows: Vec<Vec<HtmlTableCell>>,
 }
 
 /// Parses an opening HTML tag like `<span style="color: #e11d48; font-weight: bold">`.
@@ -57,7 +75,7 @@ pub fn parse_open_tag(raw_tag: &str) -> Option<ParsedOpenTag> {
         "u" | "ins" => styles.push(Style::Underline),
         "del" | "s" | "strike" => styles.push(Style::Strikethrough),
         "mark" => styles.push(Style::Highlight),
-        "sup" => styles.push(Style::Superscript),
+        "sup" | "rt" => styles.push(Style::Superscript),
         "sub" => styles.push(Style::Subscript),
         "code" | "kbd" | "samp" | "tt" | "pre" => styles.push(Style::Code),
         "a" => styles.push(Style::Link),
@@ -75,11 +93,27 @@ pub fn parse_open_tag(raw_tag: &str) -> Option<ParsedOpenTag> {
     let mut href = None;
     let mut src = None;
     let mut alt = None;
+    let mut colspan = None;
+    let mut rowspan = None;
     for (k, v) in attrs {
         match k.as_str() {
             "href" if is_safe_url(&v) => href = Some(v),
             "src" if is_safe_url(&v) => src = Some(v),
             "alt" => alt = Some(v),
+            "colspan" => {
+                if let Ok(n) = v.trim().parse::<u16>()
+                    && (1..=64).contains(&n)
+                {
+                    colspan = Some(n);
+                }
+            }
+            "rowspan" => {
+                if let Ok(n) = v.trim().parse::<u16>()
+                    && (1..=64).contains(&n)
+                {
+                    rowspan = Some(n);
+                }
+            }
             "align" => match v.trim().to_ascii_lowercase().as_str() {
                 "center" => styles.push(Style::AlignCenter),
                 "right" => styles.push(Style::AlignRight),
@@ -106,6 +140,8 @@ pub fn parse_open_tag(raw_tag: &str) -> Option<ParsedOpenTag> {
         href,
         src,
         alt,
+        colspan,
+        rowspan,
         self_closing,
     })
 }
@@ -154,6 +190,9 @@ pub fn is_supported_inline_tag(name: &str) -> bool {
             | "q"
             | "time"
             | "bdi"
+            | "ruby"
+            | "rt"
+            | "rp"
     )
 }
 
@@ -191,6 +230,7 @@ pub fn is_static_block_tag(name: &str) -> bool {
             | "summary"
             | "table"
             | "caption"
+            | "center"
             | "tr"
     )
 }
@@ -498,7 +538,7 @@ pub fn project_html_block(block: &Block, source: &str) -> ProjectedBlock {
                         } else {
                             push_hidden(&mut segments, display.len() as u32, src_range.clone());
                         }
-                        in_table_row_cells += 1;
+                        in_table_row_cells += open.colspan.unwrap_or(1) as usize;
                     }
                     "tr" => {
                         in_table_row_cells = 0;
@@ -591,6 +631,179 @@ pub fn project_html_block(block: &Block, source: &str) -> ProjectedBlock {
         links,
         Vec::new(),
     )
+}
+
+/// Parses a top-level static HTML `<table>...</table>` block into structured
+/// rows and cells with `colspan` / `rowspan` preserved. Dangerous elements
+/// (`<script>`, `<style>`, `<iframe>`, etc.) are stripped.
+pub fn parse_static_html_table(raw: &str) -> Option<HtmlTable> {
+    let trimmed = raw.trim();
+    if trimmed.len() > 256 * 1024 {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if !bytes
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"<table"))
+        || !bytes
+            .get(6)
+            .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'>'))
+    {
+        return None;
+    }
+
+    let mut rows: Vec<Vec<HtmlTableCell>> = Vec::new();
+    let mut current_row: Option<Vec<HtmlTableCell>> = None;
+    let mut current_cell: Option<HtmlTableCell> = None;
+    let mut hidden_tag: Option<String> = None;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if trimmed[i..].starts_with("<!--") {
+            i = trimmed[i + 4..]
+                .find("-->")
+                .map_or(bytes.len(), |rel| i + 4 + rel + 3);
+            continue;
+        }
+        if bytes[i] == b'<'
+            && let Some(rel_end) = find_tag_end(&trimmed[i..])
+        {
+            let tag_str = &trimmed[i..=i + rel_end];
+            i += rel_end + 1;
+
+            if let Some(ref skip) = hidden_tag {
+                if parse_close_tag(tag_str).as_deref() == Some(skip.as_str()) {
+                    hidden_tag = None;
+                }
+                continue;
+            }
+
+            if let Some(close) = parse_close_tag(tag_str) {
+                match close.as_str() {
+                    "td" | "th" => {
+                        if let Some(mut cell) = current_cell.take() {
+                            cell.text = cell.text.trim().to_owned();
+                            if let Some(row) = current_row.as_mut() {
+                                row.push(cell);
+                            }
+                        }
+                    }
+                    "tr" => {
+                        if let Some(mut cell) = current_cell.take() {
+                            cell.text = cell.text.trim().to_owned();
+                            if let Some(row) = current_row.as_mut() {
+                                row.push(cell);
+                            }
+                        }
+                        if let Some(row) = current_row.take()
+                            && !row.is_empty()
+                        {
+                            rows.push(row);
+                            if rows.len() > 2000 {
+                                return None;
+                            }
+                        }
+                    }
+                    "table" => break,
+                    _ => {}
+                }
+                continue;
+            }
+
+            if let Some(open) = parse_open_tag(tag_str) {
+                if matches!(
+                    open.name.as_str(),
+                    "script" | "style" | "iframe" | "object" | "embed" | "noscript"
+                ) {
+                    if !open.self_closing {
+                        hidden_tag = Some(open.name);
+                    }
+                    continue;
+                }
+                match open.name.as_str() {
+                    "tr" => {
+                        if let Some(mut cell) = current_cell.take() {
+                            cell.text = cell.text.trim().to_owned();
+                            if let Some(row) = current_row.as_mut() {
+                                row.push(cell);
+                            }
+                        }
+                        if let Some(row) = current_row.take()
+                            && !row.is_empty()
+                        {
+                            rows.push(row);
+                        }
+                        current_row = Some(Vec::new());
+                    }
+                    "td" | "th" => {
+                        if let Some(mut cell) = current_cell.take() {
+                            cell.text = cell.text.trim().to_owned();
+                            if let Some(row) = current_row.as_mut() {
+                                row.push(cell);
+                            }
+                        }
+                        if current_row.is_none() {
+                            current_row = Some(Vec::new());
+                        }
+                        let align = if open.styles.contains(&Style::AlignCenter) {
+                            Alignment::Center
+                        } else if open.styles.contains(&Style::AlignRight) {
+                            Alignment::Right
+                        } else {
+                            Alignment::None
+                        };
+                        current_cell = Some(HtmlTableCell {
+                            text: String::new(),
+                            is_header: open.name == "th",
+                            colspan: open.colspan.unwrap_or(1) as usize,
+                            rowspan: open.rowspan.unwrap_or(1) as usize,
+                            align,
+                        });
+                    }
+                    "br" => {
+                        if let Some(cell) = current_cell.as_mut() {
+                            cell.text.push('\n');
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+        }
+
+        let start = i;
+        i += utf8_char_len(bytes[i]);
+        while i < bytes.len() && bytes[i] != b'<' {
+            i += utf8_char_len(bytes[i]);
+        }
+        if hidden_tag.is_some() {
+            continue;
+        }
+        if let Some(cell) = current_cell.as_mut() {
+            let chunk = decode_basic_entities(&trimmed[start..i]);
+            let collapsed = chunk.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !collapsed.is_empty() {
+                if !cell.text.is_empty() && !cell.text.ends_with('\n') {
+                    cell.text.push(' ');
+                }
+                cell.text.push_str(&collapsed);
+            }
+        }
+    }
+
+    if let Some(mut cell) = current_cell.take() {
+        cell.text = cell.text.trim().to_owned();
+        if let Some(row) = current_row.as_mut() {
+            row.push(cell);
+        }
+    }
+    if let Some(row) = current_row.take()
+        && !row.is_empty()
+    {
+        rows.push(row);
+    }
+
+    (!rows.is_empty()).then_some(HtmlTable { rows })
 }
 
 fn is_void_html_element(name: &str) -> bool {

@@ -671,6 +671,15 @@ fn parse_blocks(
                             blocks.push(Block::Code(raw));
                             continue;
                         }
+                        if let Some(html_table) =
+                            papyrus_markdown::html_block::parse_static_html_table(&raw)
+                            && let Some(table_block) =
+                                convert_html_table_to_pdf_block(html_table, budget)?
+                        {
+                            budget.block()?;
+                            blocks.push(table_block);
+                            continue;
+                        }
                         let block = papyrus_markdown::Block {
                             source: 0..raw.len() as u64,
                             events: 0..0,
@@ -732,6 +741,110 @@ fn parse_table_row(
         }
     }
     Ok(if cells.is_empty() { None } else { Some(cells) })
+}
+
+/// Expand a parsed static HTML table (including `colspan`/`rowspan`) into a
+/// normalized rectangular PDF `Block::Table`.
+fn convert_html_table_to_pdf_block(
+    table: papyrus_markdown::html_block::HtmlTable,
+    budget: &mut Budget,
+) -> io::Result<Option<Block>> {
+    if table.rows.is_empty() || table.rows.len() > MAX_TABLE_ROWS {
+        return Ok(None);
+    }
+    let mut grid: Vec<Vec<Option<String>>> = Vec::new();
+    let mut row_is_header: Vec<bool> = Vec::new();
+    let mut col_aligns: Vec<Alignment> = Vec::new();
+
+    for (r_idx, row) in table.rows.iter().enumerate() {
+        while grid.len() <= r_idx {
+            grid.push(Vec::new());
+            row_is_header.push(false);
+        }
+        let all_headers = !row.is_empty() && row.iter().all(|c| c.is_header);
+        if all_headers {
+            row_is_header[r_idx] = true;
+        }
+        let mut c_idx = 0usize;
+        for cell in row {
+            while c_idx < grid[r_idx].len() && grid[r_idx][c_idx].is_some() {
+                c_idx += 1;
+            }
+            let colspan = cell.colspan.clamp(1, MAX_TABLE_COLS);
+            let rowspan = cell.rowspan.clamp(1, 64);
+            if c_idx + colspan > MAX_TABLE_COLS {
+                return Ok(None);
+            }
+            for dr in 0..rowspan {
+                let target_r = r_idx + dr;
+                if target_r >= MAX_TABLE_ROWS {
+                    return Ok(None);
+                }
+                while grid.len() <= target_r {
+                    grid.push(Vec::new());
+                    row_is_header.push(false);
+                }
+                if grid[target_r].len() < c_idx + colspan {
+                    grid[target_r].resize(c_idx + colspan, None);
+                }
+                for dc in 0..colspan {
+                    let text = if dr == 0 && dc == 0 {
+                        cell.text.clone()
+                    } else {
+                        String::new()
+                    };
+                    if grid[target_r][c_idx + dc].is_none() {
+                        grid[target_r][c_idx + dc] = Some(text);
+                    }
+                }
+            }
+            if col_aligns.len() < c_idx + colspan {
+                col_aligns.resize(c_idx + colspan, Alignment::None);
+            }
+            if cell.align != Alignment::None && col_aligns[c_idx] == Alignment::None {
+                col_aligns[c_idx] = cell.align;
+            }
+            c_idx += colspan;
+        }
+    }
+
+    let col_count = grid.iter().map(Vec::len).max().unwrap_or(0);
+    if col_count == 0 || col_count > MAX_TABLE_COLS {
+        return Ok(None);
+    }
+    col_aligns.resize(col_count, Alignment::None);
+
+    let mut pdf_rows: Vec<Vec<Vec<Inline>>> = Vec::with_capacity(grid.len());
+    for mut row in grid {
+        row.resize(col_count, None);
+        let mut cells = Vec::with_capacity(col_count);
+        for slot in row {
+            budget.cell()?;
+            let text = slot.unwrap_or_default();
+            let mut inlines = Vec::new();
+            for (line_idx, part) in text.split('\n').enumerate() {
+                if line_idx > 0 {
+                    inlines.push(Inline::Break);
+                }
+                if !part.is_empty() {
+                    push_text(&mut inlines, part, Style::default(), budget)?;
+                }
+            }
+            cells.push(inlines);
+        }
+        pdf_rows.push(cells);
+    }
+
+    let header = if row_is_header.first().copied().unwrap_or(false) {
+        pdf_rows.remove(0)
+    } else {
+        Vec::new()
+    };
+    Ok(Some(Block::Table {
+        aligns: col_aligns,
+        header,
+        rows: pdf_rows,
+    }))
 }
 
 fn prepend_label(body: &mut Vec<Block>, label: &str, budget: &mut Budget) -> io::Result<()> {
@@ -885,7 +998,58 @@ fn inline_run(
                 push_text(&mut out, &format!("[^{label}]"), Style::default(), budget)?;
             }
             Event::Html(raw) | Event::InlineHtml(raw) => {
-                if let Some(tag) = papyrus_markdown::html_block::parse_open_tag(&raw) {
+                if papyrus_markdown::html_block::is_svg_html_block(&raw) {
+                    let mut svg_buf = raw.to_string();
+                    let mut svg_depth = 1usize;
+                    let mut closed = raw.trim_end().ends_with("/>")
+                        || raw.trim_end().to_ascii_lowercase().ends_with("</svg>");
+                    if closed {
+                        svg_depth = 0;
+                    }
+                    while svg_depth > 0 {
+                        match events.peek() {
+                            Some(Event::InlineHtml(_) | Event::Html(_)) => {
+                                let Some(Event::InlineHtml(part) | Event::Html(part)) =
+                                    events.next()
+                                else {
+                                    break;
+                                };
+                                if svg_buf.len() + part.len() <= 65_536 {
+                                    svg_buf.push_str(&part);
+                                    if papyrus_markdown::html_block::is_svg_html_block(&part)
+                                        && !part.trim_end().ends_with("/>")
+                                    {
+                                        svg_depth += 1;
+                                    } else if part.trim().eq_ignore_ascii_case("</svg>") {
+                                        svg_depth = svg_depth.saturating_sub(1);
+                                        if svg_depth == 0 {
+                                            closed = true;
+                                        }
+                                    }
+                                } else {
+                                    svg_buf.push_str(&part);
+                                    break;
+                                }
+                            }
+                            Some(Event::Text(_)) if svg_buf.len() < 65_536 => {
+                                if let Some(Event::Text(part)) = events.next() {
+                                    svg_buf.push_str(&part);
+                                }
+                            }
+                            Some(Event::SoftBreak) if svg_buf.len() < 65_536 => {
+                                events.next();
+                                svg_buf.push('\n');
+                            }
+                            _ => break,
+                        }
+                    }
+                    budget.text(&svg_buf)?;
+                    if closed && crate::rich::is_standalone_svg(&svg_buf) {
+                        out.push(Inline::Rich(crate::rich::Kind::InlineSvg, svg_buf));
+                    } else {
+                        push_text(&mut out, &svg_buf, Style::default(), budget)?;
+                    }
+                } else if let Some(tag) = papyrus_markdown::html_block::parse_open_tag(&raw) {
                     match tag.name.as_str() {
                         "br" => out.push(Inline::Break),
                         "img" => push_text(
@@ -1840,14 +2004,22 @@ fn tokenize_with_inline_math(
     let mut pieces = Vec::new();
     let mut start = 0;
     for (i, item) in run.iter().enumerate() {
-        if let Inline::Rich(crate::rich::Kind::Inline, source) = item
+        if let Inline::Rich(
+            kind @ (crate::rich::Kind::Inline | crate::rich::Kind::InlineSvg),
+            source,
+        ) = item
             && ctx.images < MAX_IMAGES
-            && let Some(image) = crate::rich::render(crate::rich::Kind::Inline, source, [25; 3])
+            && let Some(image) = crate::rich::render(*kind, source, [25; 3])
         {
             pieces.extend(tokenize(&run[start..i]));
-            let scale = (base.size / 48.)
-                .min(max_width / image.width() as f32)
-                .min(max_height / image.height() as f32);
+            let target_scale = if *kind == crate::rich::Kind::Inline {
+                base.size / 48.
+            } else {
+                (base.size * 1.35 / image.height().max(1) as f32).min(0.75)
+            };
+            let scale = target_scale
+                .min(max_width / image.width().max(1) as f32)
+                .min(max_height / image.height().max(1) as f32);
             pieces.push(Piece::Formula(std::sync::Arc::new(FormulaImage {
                 width: image.width() as f32 * scale,
                 height: image.height() as f32 * scale,

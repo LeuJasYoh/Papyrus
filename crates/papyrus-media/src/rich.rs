@@ -60,13 +60,14 @@ pub enum Kind {
     Display,
     Mermaid,
     Svg,
+    InlineSvg,
 }
 
 impl Kind {
     pub(crate) fn export_scale(self) -> f32 {
         match self {
             Self::Svg => 1.0,
-            Self::Mermaid => 0.5,
+            Self::InlineSvg | Self::Mermaid => 0.5,
             Self::Inline | Self::Display => 0.375,
         }
     }
@@ -74,10 +75,12 @@ impl Kind {
 
 /// Cheap syntax-only standalone `<svg>...</svg>` check without a size cap.
 pub fn has_standalone_svg_wrapper(source: &str) -> bool {
-    let source = source.trim();
-    source.strip_prefix("<svg").is_some_and(|tail| {
-        tail.starts_with([' ', '\r', '\n', '\t', '>']) && tail.ends_with("</svg>")
-    })
+    let trimmed = source.trim();
+    let bytes = trimmed.as_bytes();
+    bytes.len() >= 10
+        && bytes[..4].eq_ignore_ascii_case(b"<svg")
+        && matches!(bytes[4], b' ' | b'\r' | b'\n' | b'\t' | b'>' | b'/')
+        && bytes[bytes.len() - 6..].eq_ignore_ascii_case(b"</svg>")
 }
 
 /// Cheap block recognition only. The vector parser validates the entire XML
@@ -206,7 +209,7 @@ pub fn render(kind: Kind, source: &str, ink: [u8; 3]) -> Option<RgbaImage> {
         return None;
     }
     let svg = match kind {
-        Kind::Svg => return standalone_svg(source),
+        Kind::Svg | Kind::InlineSvg => return standalone_svg(source),
         Kind::Mermaid => return diagram_preview(source, false),
         _ => math_svg(source, kind == Kind::Display, ink)?,
     };

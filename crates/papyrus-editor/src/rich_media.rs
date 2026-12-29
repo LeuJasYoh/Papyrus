@@ -775,6 +775,19 @@ pub(super) fn diagram_bitmap(
     media
 }
 
+pub(super) fn inline_bitmap(
+    span: Range<u64>,
+    bounds: Bounds<Pixels>,
+    img: Arc<RenderImage>,
+) -> Media {
+    Media {
+        bounds,
+        source: span,
+        hits: Vec::new(),
+        shapes: vec![Draw::Diagram(bounds, img)],
+    }
+}
+
 pub(super) fn block_bitmap(
     span: Range<u64>,
     origin: Point<Pixels>,

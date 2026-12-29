@@ -132,10 +132,15 @@ impl PreviewRow {
             .shape_line(self.text.clone().into(), self.font_size, &self.runs, None)
     }
 }
+enum InlineKind {
+    Math(String),
+    Svg(Arc<RenderImage>),
+}
+
 struct Inline {
     display: Range<usize>,
     span: Range<u64>,
-    source: String,
+    kind: InlineKind,
     font_size: f32,
     height: f32,
     width: f32,
@@ -286,13 +291,175 @@ fn inline_formulas(
         objects.push(Inline {
             display: start..replaced_end,
             span: event.source.clone(),
-            source: source.to_string(),
+            kind: InlineKind::Math(source.to_string()),
             font_size,
             height: f32::from(test.bounds.size.height),
             width: f32::from(test.bounds.size.width),
         });
     }
     (row, objects, active_preview, diagnostics)
+}
+
+/// Replace complete inline `<svg ...>...</svg>` snippets within a text row with
+/// bounded placeholders and inline bitmap objects, revealing raw XML whenever
+/// the caret enters the span or the line is actively being edited.
+#[allow(clippy::too_many_arguments)]
+fn inline_svgs(
+    mut row: PreviewRow,
+    mut objects: Vec<Inline>,
+    caret: u64,
+    read_only: bool,
+    is_editing_line: bool,
+    width: f32,
+    theme: &papyrus_theme::DocumentTheme,
+    pictures: &mut pictures::Pictures,
+    w: &Window,
+) -> (PreviewRow, Vec<Inline>) {
+    if is_editing_line
+        || row.boundaries.is_empty()
+        || !(row.text.contains("<svg") || row.text.contains("<SVG"))
+    {
+        return (row, objects);
+    }
+    let font_size = f32::from(row.font_size);
+    let max_inline_h = (font_size * 1.45).max(16.);
+    let font = base(w, theme, true);
+    let space = "\u{2007}";
+    let space_width = f32::from(
+        w.text_system()
+            .shape_line(
+                space.into(),
+                row.font_size,
+                &[TextRun {
+                    len: space.len(),
+                    ..font.clone()
+                }],
+                None,
+            )
+            .width,
+    )
+    .max(1.);
+
+    let mut search_from = 0usize;
+    while search_from < row.text.len() {
+        let tail = &row.text[search_from..];
+        let Some(rel_open) = tail.find("<svg").into_iter().chain(tail.find("<SVG")).min() else {
+            break;
+        };
+        let open_pos = search_from + rel_open;
+        let Some(after_open) = row.text.as_bytes().get(open_pos + 4) else {
+            break;
+        };
+        if !matches!(after_open, b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/') {
+            search_from = open_pos + 4;
+            continue;
+        }
+        let after = &row.text[open_pos..];
+        let Some(rel_close) = after
+            .find("</svg>")
+            .into_iter()
+            .chain(after.find("</SVG>"))
+            .min()
+        else {
+            break;
+        };
+        let close_end = open_pos + rel_close + 6;
+        let svg_src = &row.text[open_pos..close_end];
+        let has_inline_geometry = (svg_src.contains("viewBox")
+            || (svg_src.contains("width") && svg_src.contains("height")))
+            && svg_src[4..svg_src.len() - 6].contains('<');
+        if !has_inline_geometry || !papyrus_media::rich::is_standalone_svg(svg_src) {
+            search_from = close_end;
+            continue;
+        }
+        let Some(src_start) = row
+            .boundaries
+            .iter()
+            .find(|(d, _)| *d == open_pos)
+            .map(|(_, s)| *s)
+        else {
+            search_from = close_end;
+            continue;
+        };
+        let Some(src_end) = row
+            .boundaries
+            .iter()
+            .rfind(|(d, _)| *d == close_end)
+            .map(|(_, s)| *s)
+        else {
+            search_from = close_end;
+            continue;
+        };
+        let caret_in_span = !read_only && src_start <= caret && caret <= src_end;
+        if caret_in_span {
+            search_from = close_end;
+            continue;
+        }
+        let Some((img, dims)) = pictures.svg(svg_src.to_owned()) else {
+            search_from = close_end;
+            continue;
+        };
+        let raw_w = f32::from(dims.width).max(1.);
+        let raw_h = f32::from(dims.height).max(1.);
+        let scale = (max_inline_h / raw_h).min(width / raw_w).min(1.0);
+        let draw_w = (raw_w * scale).max(6.);
+        let draw_h = (raw_h * scale).max(6.);
+        let reserved = ((draw_w + 2.) / space_width).ceil() as usize;
+        if reserved > 200 || reserved as f32 * space_width > width {
+            search_from = close_end;
+            continue;
+        }
+        let placeholder = space.repeat(reserved.max(1));
+        let old_len = close_end - open_pos;
+        let new_len = placeholder.len();
+        let replaced_end = open_pos + new_len;
+
+        // Shift existing inline objects that come after this replacement.
+        for obj in &mut objects {
+            if obj.display.start >= close_end {
+                obj.display.start = obj.display.start + new_len - old_len;
+                obj.display.end = obj.display.end + new_len - old_len;
+            }
+        }
+
+        let mut runs = slice_runs(&row.runs, 0..open_pos);
+        runs.push(TextRun {
+            len: new_len,
+            ..font.clone()
+        });
+        runs.extend(slice_runs(&row.runs, close_end..row.text.len()));
+        let mut boundaries: Vec<_> = row
+            .boundaries
+            .iter()
+            .filter(|(d, s)| *d < open_pos || (*d == open_pos && *s < src_start))
+            .copied()
+            .collect();
+        boundaries.extend(
+            placeholder
+                .char_indices()
+                .map(|(i, _)| (open_pos + i, src_start)),
+        );
+        boundaries.push((replaced_end, src_end));
+        boundaries.extend(
+            row.boundaries
+                .iter()
+                .filter(|(d, s)| *d > close_end || (*d == close_end && *s > src_end))
+                .map(|(d, s)| (replaced_end + (*d - close_end), *s)),
+        );
+        row.text.replace_range(open_pos..close_end, &placeholder);
+        row.runs = runs;
+        row.boundaries = boundaries;
+        objects.push(Inline {
+            display: open_pos..replaced_end,
+            span: src_start..src_end,
+            kind: InlineKind::Svg(img),
+            font_size,
+            height: draw_h,
+            width: draw_w,
+        });
+        search_from = replaced_end;
+    }
+    (row, objects)
 }
 struct Line {
     breaks: bool,
@@ -389,16 +556,30 @@ impl Line {
             let ink = rgb(theme.text_primary.to_u32_rgb());
             for item in visible_inline {
                 let x = row_x + fragment.x_for_index(item.display.start - range.start);
-                if let Some(media) = rich_media::formula_at(
-                    &item.source,
-                    item.span.clone(),
-                    point(x, y + px((height - item.height) * 0.5)),
-                    item.width,
-                    item.font_size,
-                    ink,
-                    w,
-                ) {
-                    state.media.push(media);
+                let top = y + px((height - item.height) * 0.5);
+                match &item.kind {
+                    InlineKind::Math(source) => {
+                        if let Some(media) = rich_media::formula_at(
+                            source,
+                            item.span.clone(),
+                            point(x, top),
+                            item.width,
+                            item.font_size,
+                            ink,
+                            w,
+                        ) {
+                            state.media.push(media);
+                        }
+                    }
+                    InlineKind::Svg(img) => {
+                        let bounds =
+                            Bounds::new(point(x, top), size(px(item.width), px(item.height)));
+                        state.media.push(rich_media::inline_bitmap(
+                            item.span.clone(),
+                            bounds,
+                            img.clone(),
+                        ));
+                    }
                 }
             }
             state.rows.push(Row {
@@ -1076,7 +1257,7 @@ impl Editor {
             while hi < evs.len() && evs[hi].source.start <= end {
                 hi += 1;
             }
-            inline_formulas(
+            let (line, inline, active, diags) = inline_formulas(
                 line,
                 &evs[lo..hi],
                 caret,
@@ -1085,7 +1266,19 @@ impl Editor {
                 width,
                 &theme,
                 window,
-            )
+            );
+            let (line, inline) = inline_svgs(
+                line,
+                inline,
+                caret,
+                self.read_only,
+                is_editing_line,
+                width,
+                &theme,
+                &mut self.pictures,
+                window,
+            );
+            (line, inline, active, diags)
         } else {
             (line, vec![], None, vec![])
         };

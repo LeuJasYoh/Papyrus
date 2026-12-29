@@ -484,8 +484,15 @@ fn is_static_formatting_tag(name: &str) -> bool {
     name != "a" && papyrus_markdown::html_block::is_supported_inline_tag(name)
 }
 
-/// Accept only complete, balanced blocks. Never copy attributes or implicit closing
-/// tags into the outer document. Fall back atomically on unsupported markup.
+/// Accept only complete, balanced static HTML blocks.
+///
+/// Only strictly validated structural attributes are reconstructed:
+/// - `th`/`td`: numeric `colspan`/`rowspan` (1..=64), `align` (`left`/`center`/`right`), `scope`
+/// - `details`: boolean `open`
+/// - `ol`: numeric `start`, boolean `reversed`
+///
+/// Any event handler, `style`, `href`, `src`, active tag, or unknown attribute
+/// causes an atomic fallback to escaped source text.
 fn static_html_block(mut raw: &str) -> Option<String> {
     let mut stack = Vec::new();
     let mut out = String::new();
@@ -493,40 +500,176 @@ fn static_html_block(mut raw: &str) -> Option<String> {
         out.push_str(&escape_html(
             &papyrus_markdown::html_block::decode_basic_entities(text),
         ));
-        let (token, tail) = rest.split_once('>')?;
-        raw = tail;
-        let normalized = token.trim_end().to_ascii_lowercase();
-        let token = normalized.as_str();
-        if matches!(token.trim_end_matches('/').trim_end(), "hr" | "br") {
-            out.push_str(if token.starts_with("hr") {
-                "<hr>"
-            } else {
-                "<br>"
-            });
+        if let Some(after_comment) = rest.strip_prefix("!--") {
+            let (_, tail) = after_comment.split_once("-->")?;
+            raw = tail;
             continue;
         }
-        if let Some(name) = token.strip_prefix('/') {
+        let (token, tail) = rest.split_once('>')?;
+        raw = tail;
+        let trimmed = token.trim();
+        let lower_trim = trimmed.to_ascii_lowercase();
+        if matches!(
+            lower_trim.trim_end_matches('/').trim_end(),
+            "hr" | "br" | "wbr"
+        ) {
+            let void_name = lower_trim.trim_end_matches('/').trim_end();
+            out.push('<');
+            out.push_str(void_name);
+            out.push('>');
+            continue;
+        }
+        if let Some(name) = lower_trim.strip_prefix('/') {
+            let name = name.trim();
             if stack.pop()? != name {
                 return None;
             }
-        } else {
-            if stack.len() >= 64
-                || !(papyrus_markdown::html_block::is_static_block_tag(token)
-                    || is_static_formatting_tag(token)
-                    || matches!(token, "thead" | "tbody" | "tfoot" | "th" | "td"))
-            {
+            out.push_str("</");
+            out.push_str(name);
+            out.push('>');
+            continue;
+        }
+
+        let self_closing = trimmed.ends_with('/');
+        let inner = trimmed.trim_end_matches('/').trim_end();
+        let name_end = inner
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(inner.len());
+        let name = inner[..name_end].to_ascii_lowercase();
+        let attr_slice = inner[name_end..].trim();
+
+        let is_void = name == "col";
+        let allowed_tag = papyrus_markdown::html_block::is_static_block_tag(&name)
+            || is_static_formatting_tag(&name)
+            || matches!(
+                name.as_str(),
+                "thead" | "tbody" | "tfoot" | "th" | "td" | "colgroup" | "col"
+            );
+        if !allowed_tag {
+            return None;
+        }
+        let safe_attrs = sanitize_static_html_attrs(&name, attr_slice)?;
+        if !is_void && !self_closing {
+            if stack.len() >= 64 {
                 return None;
             }
-            stack.push(token.to_owned());
+            stack.push(name.clone());
         }
         out.push('<');
-        out.push_str(token);
+        out.push_str(&name);
+        out.push_str(&safe_attrs);
         out.push('>');
     }
     out.push_str(&escape_html(
         &papyrus_markdown::html_block::decode_basic_entities(raw),
     ));
     stack.is_empty().then_some(out)
+}
+
+/// Strictly whitelist and re-serialize safe structural attributes only.
+/// Any attribute outside the tiny static whitelist returns `None`.
+fn sanitize_static_html_attrs(tag: &str, attr_slice: &str) -> Option<String> {
+    if attr_slice.is_empty() {
+        return Some(String::new());
+    }
+    let bytes = attr_slice.as_bytes();
+    let mut i = 0usize;
+    let mut out = String::new();
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let k_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            i += 1;
+        }
+        let key = attr_slice[k_start..i].to_ascii_lowercase();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let value = if bytes.get(i) == Some(&b'=') {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return None;
+            }
+            if matches!(bytes[i], b'"' | b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let v_start = i;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return None;
+                }
+                let v = &attr_slice[v_start..i];
+                i += 1;
+                Some(v)
+            } else {
+                let v_start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                Some(&attr_slice[v_start..i])
+            }
+        } else {
+            None
+        };
+
+        match (tag, key.as_str(), value) {
+            ("td" | "th", "colspan" | "rowspan", Some(v)) => {
+                let n: u16 = v.trim().parse().ok()?;
+                if !(1..=64).contains(&n) {
+                    return None;
+                }
+                out.push_str(&format!(" {key}=\"{n}\""));
+            }
+            ("td" | "th", "align", Some(v)) => {
+                let a = v.trim().to_ascii_lowercase();
+                if !matches!(a.as_str(), "left" | "center" | "right") {
+                    return None;
+                }
+                out.push_str(&format!(" align=\"{a}\""));
+            }
+            ("th", "scope", Some(v)) => {
+                let s = v.trim().to_ascii_lowercase();
+                if !matches!(s.as_str(), "row" | "col" | "rowgroup" | "colgroup") {
+                    return None;
+                }
+                out.push_str(&format!(" scope=\"{s}\""));
+            }
+            ("col", "span", Some(v)) => {
+                let n: u16 = v.trim().parse().ok()?;
+                if !(1..=64).contains(&n) {
+                    return None;
+                }
+                out.push_str(&format!(" span=\"{n}\""));
+            }
+            ("details", "open", None) => out.push_str(" open"),
+            ("details", "open", Some(v)) if v.is_empty() || v.eq_ignore_ascii_case("open") => {
+                out.push_str(" open")
+            }
+            ("ol", "start", Some(v)) => {
+                let n: u32 = v.trim().parse().ok()?;
+                if n > 999_999 {
+                    return None;
+                }
+                out.push_str(&format!(" start=\"{n}\""));
+            }
+            ("ol", "reversed", None) => out.push_str(" reversed"),
+            ("ol", "reversed", Some(v)) if v.is_empty() || v.eq_ignore_ascii_case("reversed") => {
+                out.push_str(" reversed")
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
 }
 
 fn embedded_rich(
@@ -547,12 +690,15 @@ fn embedded_rich(
     budget.total += bytes;
     let factor = kind.export_scale();
     let width = (pixels.width() as f32 * factor).ceil() as u32;
-    let style = if kind == crate::rich::Kind::Inline {
+    let style = if matches!(
+        kind,
+        crate::rich::Kind::Inline | crate::rich::Kind::InlineSvg
+    ) {
         "vertical-align:middle"
     } else {
         "display:block;margin:auto"
     };
-    let alt = if kind == crate::rich::Kind::Svg {
+    let alt = if matches!(kind, crate::rich::Kind::Svg | crate::rich::Kind::InlineSvg) {
         "SVG"
     } else {
         source
@@ -645,9 +791,64 @@ fn sanitize<'a>(
             Event::Html(raw) => {
                 out.push(Event::Text(raw.into_static()));
             }
-            // Inline HTML: allow strict attribute-free formatting whitelist; escape everything else.
+            // Inline HTML: rasterize safe inline `<svg>...</svg>` snippets, allow strict
+            // attribute-free formatting whitelist, and escape everything else.
             Event::InlineHtml(raw) => {
-                if is_whitelisted_inline_html(&raw) {
+                if papyrus_markdown::html_block::is_svg_html_block(&raw) {
+                    let mut svg_buf = raw.to_string();
+                    let mut svg_depth = 1usize;
+                    let mut closed = raw.trim_end().ends_with("/>")
+                        || raw.trim_end().to_ascii_lowercase().ends_with("</svg>");
+                    if closed {
+                        svg_depth = 0;
+                    }
+                    let mut deferred = Vec::new();
+                    while svg_depth > 0 {
+                        let Some(next) = parser.next() else {
+                            break;
+                        };
+                        match next {
+                            Event::InlineHtml(part) | Event::Html(part) => {
+                                if svg_buf.len() + part.len() <= 65_536 {
+                                    svg_buf.push_str(&part);
+                                    if papyrus_markdown::html_block::is_svg_html_block(&part)
+                                        && !part.trim_end().ends_with("/>")
+                                    {
+                                        svg_depth += 1;
+                                    } else if part.trim().eq_ignore_ascii_case("</svg>") {
+                                        svg_depth = svg_depth.saturating_sub(1);
+                                        if svg_depth == 0 {
+                                            closed = true;
+                                        }
+                                    }
+                                } else {
+                                    svg_buf.push_str(&part);
+                                    break;
+                                }
+                            }
+                            Event::Text(part) if svg_buf.len() + part.len() <= 65_536 => {
+                                svg_buf.push_str(&part);
+                            }
+                            Event::SoftBreak if svg_buf.len() < 65_536 => {
+                                svg_buf.push('\n');
+                            }
+                            other => {
+                                deferred.push(other.into_static());
+                                break;
+                            }
+                        }
+                    }
+                    if closed
+                        && crate::rich::is_standalone_svg(&svg_buf)
+                        && let Some(image) =
+                            embedded_rich(crate::rich::Kind::InlineSvg, &svg_buf, budget)
+                    {
+                        out.push(image);
+                    } else {
+                        out.push(Event::Text(svg_buf.into()));
+                    }
+                    out.extend(deferred);
+                } else if is_whitelisted_inline_html(&raw) {
                     out.push(Event::InlineHtml(raw.into_static()));
                 } else {
                     out.push(Event::Text(raw.into_static()));

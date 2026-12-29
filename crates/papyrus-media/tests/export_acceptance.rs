@@ -394,3 +394,103 @@ fn bench_export_boundary_limits() {
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     eprintln!("EXPORT_BOUNDARY_PDF_OVER_2MIB=rejected({err})");
 }
+
+#[test]
+fn static_html_table_spans_inline_svg_and_complex_svg_export_consistently() {
+    let dialect = DialectOptions::default();
+    let doc = concat!(
+        "# 图文与跨行列 HTML 表格\n\n",
+        "状态指示 <svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><circle cx=\"8\" cy=\"8\" r=\"6\" fill=\"#138578\"/></svg> 已就绪，带注音 <ruby>纸<rt>zhǐ</rt></ruby>。\n\n",
+        "<table>\n",
+        "<thead><tr><th colspan=\"2\" align=\"center\">汇总表</th></tr></thead>\n",
+        "<tbody>\n",
+        "<tr><td rowspan=\"2\">分组甲</td><td>项目一</td></tr>\n",
+        "<tr><td>项目二</td></tr>\n",
+        "</tbody>\n",
+        "</table>\n\n",
+        "<details open><summary>展开详情</summary><ol start=\"3\"><li>第三项</li></ol></details>\n\n",
+        "```svg\n",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"120\" height=\"48\" viewBox=\"0 0 120 48\">\n",
+        "  <defs>\n",
+        "    <linearGradient id=\"g1\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"0\">\n",
+        "      <stop offset=\"0%\" stop-color=\"#3286fe\"/>\n",
+        "      <stop offset=\"100%\" stop-color=\"#138578\"/>\n",
+        "    </linearGradient>\n",
+        "    <clipPath id=\"cp\"><rect x=\"4\" y=\"4\" width=\"112\" height=\"40\" rx=\"6\"/></clipPath>\n",
+        "    <circle id=\"dot\" cx=\"24\" cy=\"24\" r=\"8\" fill=\"#e88b25\"/>\n",
+        "  </defs>\n",
+        "  <g clip-path=\"url(#cp)\">\n",
+        "    <rect x=\"4\" y=\"4\" width=\"112\" height=\"40\" fill=\"url(#g1)\"/>\n",
+        "    <use href=\"#dot\"/>\n",
+        "    <use href=\"#dot\" x=\"72\"/>\n",
+        "  </g>\n",
+        "</svg>\n",
+        "```\n",
+    );
+
+    // HTML export preserves safe structural table spans, ruby, details open, ol start,
+    // and rasterizes both inline SVG and complex SVG (gradients + clipPath + internal <use>).
+    let html_out = html_with_sidebar(doc, None, &dialect, false).expect("html export");
+    assert!(
+        html_out.contains(r#"<th colspan="2" align="center">汇总表</th>"#),
+        "colspan/align missing in HTML export"
+    );
+    assert!(
+        html_out.contains(r#"<td rowspan="2">分组甲</td>"#),
+        "rowspan missing in HTML export"
+    );
+    assert!(html_out.contains("<details open>"), "details open missing");
+    assert!(html_out.contains(r#"<ol start="3">"#), "ol start missing");
+    assert!(
+        html_out.contains("<ruby>纸<rt>zhǐ</rt></ruby>"),
+        "ruby missing"
+    );
+    assert!(
+        html_out.matches("data:image/png;base64,").count() >= 2,
+        "expected both inline SVG and complex fenced SVG rasterized in HTML"
+    );
+    assert!(
+        !html_out.contains("<svg"),
+        "raw SVG must never enter HTML sink directly"
+    );
+
+    // PDF export renders the same document with embedded images and structured table without errors.
+    let temp = tempfile::tempdir().unwrap();
+    let pdf_path = temp.path().join("html_svg.pdf");
+    let cancel = AtomicBool::new(false);
+    let mut pages = 0usize;
+    export_with_paper_cancellable(
+        doc,
+        None,
+        &pdf_path,
+        &dialect,
+        PageSize::A4,
+        &cancel,
+        |done, _| {
+            pages = done;
+        },
+    )
+    .expect("pdf export");
+    assert!(pages >= 1);
+    let pdf_bytes = fs::read(&pdf_path).unwrap();
+    assert!(pdf_bytes.starts_with(b"%PDF-"));
+    assert!(
+        pdf_bytes
+            .windows(b"/Subtype /Image".len())
+            .any(|w| w == b"/Subtype /Image"),
+        "PDF must embed rasterized inline/complex SVG images"
+    );
+
+    // Active / untrusted content inside inline SVG or HTML attributes must be blocked.
+    let hostile = concat!(
+        "恶意 <svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\" onclick=\"alert(1)\"><script>x()</script><circle cx=\"8\" cy=\"8\" r=\"6\"/></svg> 结束\n\n",
+        "<table><tr><td colspan=\"2\" onclick=\"bad()\">危险</td></tr></table>\n",
+    );
+    let safe_html = html_with_sidebar(hostile, None, &dialect, false).expect("safe html");
+    assert!(!safe_html.contains("data:image/png;base64,"));
+    assert!(!safe_html.contains("<script"));
+    assert!(!safe_html.contains("<svg"));
+    assert!(!safe_html.contains("<td "));
+    assert!(safe_html.contains("&lt;svg"));
+    assert!(safe_html.contains("&lt;table&gt;"));
+}
