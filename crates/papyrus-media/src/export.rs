@@ -78,7 +78,7 @@ pub fn html_with_sidebar(
     dialect: &papyrus_config::DialectOptions,
     include_sidebar: bool,
 ) -> io::Result<String> {
-    let (body, toc) = render_html_body_with_toc(source, path, dialect, include_sidebar);
+    let (body, toc) = render_html_body_with_toc(source, path, dialect, include_sidebar, true);
     let title = path
         .and_then(|p| p.file_stem())
         .map(|s| s.to_string_lossy().into_owned())
@@ -92,7 +92,7 @@ pub fn html_without_styles(
     path: Option<&Path>,
     dialect: &papyrus_config::DialectOptions,
 ) -> io::Result<String> {
-    let body = render_html_body(source, path, dialect);
+    let (body, _) = render_html_body_with_toc(source, path, dialect, false, false);
     let title = path
         .and_then(|p| p.file_stem())
         .map(|s| s.to_string_lossy().into_owned())
@@ -104,25 +104,18 @@ pub fn html_without_styles(
     ))
 }
 
-fn render_html_body(
-    source: &str,
-    path: Option<&Path>,
-    dialect: &papyrus_config::DialectOptions,
-) -> String {
-    render_html_body_with_toc(source, path, dialect, false).0
-}
-
 fn render_html_body_with_toc(
     source: &str,
     path: Option<&Path>,
     dialect: &papyrus_config::DialectOptions,
     include_toc: bool,
+    styled: bool,
 ) -> (String, Option<String>) {
     let options = papyrus_markdown::options_from_dialect(dialect);
     let mut budget = EmbedBudget::default();
     let norm = papyrus_markdown::math_input::input(source, options, dialect);
     let parser = crate::rich::export_events(source, &norm, options, dialect);
-    let mut events = sanitize(parser, path, &mut budget, dialect);
+    let mut events = sanitize(parser, path, &mut budget, dialect, styled);
     let toc = if include_toc {
         let mut entries: Vec<(u8, String, String)> = Vec::new();
         let mut cur: Option<(u8, String, String)> = None;
@@ -147,6 +140,14 @@ fn render_html_body_with_toc(
                 Event::Text(t) | Event::Code(t) => {
                     if let Some((_, _, ref mut title)) = cur {
                         title.push_str(t);
+                    }
+                }
+                Event::InlineHtml(raw) => {
+                    if let Some((_, _, ref mut title)) = cur
+                        && let Some(alt) = extract_img_alt_attr(raw)
+                        && !alt.is_empty()
+                    {
+                        title.push_str(&alt);
                     }
                 }
                 _ => {}
@@ -175,6 +176,18 @@ fn render_html_body_with_toc(
     let mut body = String::new();
     html::push_html(&mut body, events.into_iter());
     (body, toc)
+}
+
+fn extract_img_alt_attr(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("<img ") {
+        return None;
+    }
+    let rest = trimmed.split_once("alt=\"")?.1;
+    let end = rest.find('"')?;
+    Some(papyrus_markdown::html_block::decode_basic_entities(
+        &rest[..end],
+    ))
 }
 
 /// Export `source` through the external `pandoc` program to `target`.
@@ -523,7 +536,7 @@ fn static_html_block(mut raw: &str) -> Option<String> {
             raw = tail;
             continue;
         }
-        let (token, tail) = rest.split_once('>')?;
+        let (token, tail) = split_tag_end_quote_aware(rest)?;
         raw = tail;
         let trimmed = token.trim();
         let lower_trim = trimmed.to_ascii_lowercase();
@@ -690,10 +703,56 @@ fn sanitize_static_html_attrs(tag: &str, attr_slice: &str) -> Option<String> {
     Some(out)
 }
 
+/// Find the closing `>` of an HTML tag while skipping `>` characters inside quoted attributes.
+fn split_tag_end_quote_aware(rest: &str) -> Option<(&str, &str)> {
+    let bytes = rest.as_bytes();
+    let mut quote: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some((&rest[..i], &rest[i + 1..])),
+            None => {}
+        }
+    }
+    None
+}
+
+/// Detect a standalone opening `<details>` / `<details open>` HTML block (with optional
+/// `<summary>...</summary>` on the same block) split across blank lines by CommonMark.
+fn standalone_details_open_block(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('<') || trimmed.to_ascii_lowercase().contains("</details") {
+        return None;
+    }
+    let after_lt = trimmed.strip_prefix('<')?;
+    let (token, rest) = split_tag_end_quote_aware(after_lt)?;
+    let inner = token.trim();
+    let name_end = inner
+        .find(|c: char| c.is_ascii_whitespace())
+        .unwrap_or(inner.len());
+    if !inner[..name_end].eq_ignore_ascii_case("details") {
+        return None;
+    }
+    let safe_attrs = sanitize_static_html_attrs("details", inner[name_end..].trim())?;
+    let tail_safe = if rest.trim().is_empty() {
+        String::new()
+    } else {
+        static_html_block(rest)?
+    };
+    Some(format!("<details{safe_attrs}>{tail_safe}\n"))
+}
+
+fn is_standalone_details_close_block(raw: &str) -> bool {
+    raw.trim().eq_ignore_ascii_case("</details>")
+}
+
 fn embedded_rich(
     kind: crate::rich::Kind,
     source: &str,
     budget: &mut EmbedBudget,
+    styled: bool,
 ) -> Option<Event<'static>> {
     if budget.count >= MAX_EMBED_COUNT || budget.total >= MAX_EMBED_TOTAL {
         return None;
@@ -708,14 +767,6 @@ fn embedded_rich(
     budget.total += bytes;
     let factor = kind.export_scale();
     let width = (pixels.width() as f32 * factor).ceil() as u32;
-    let style = if matches!(
-        kind,
-        crate::rich::Kind::Inline | crate::rich::Kind::InlineSvg
-    ) {
-        "vertical-align:middle"
-    } else {
-        "display:block;margin:auto"
-    };
     let alt = if matches!(kind, crate::rich::Kind::Svg | crate::rich::Kind::InlineSvg) {
         "SVG"
     } else {
@@ -726,10 +777,125 @@ fn embedded_rich(
         .replace('"', "&quot;")
         .replace('<', "&lt;")
         .replace('>', "&gt;");
-    Some(Event::InlineHtml(CowStr::from(format!(
-        r#"<img alt="{alt}" width="{width}" style="max-width:100%;{style}" src="data:image/png;base64,{}">"#,
-        base64_encode(&png)
-    ))))
+    let tag = if styled {
+        let style = if matches!(
+            kind,
+            crate::rich::Kind::Inline | crate::rich::Kind::InlineSvg
+        ) {
+            "vertical-align:middle"
+        } else {
+            "display:block;margin:auto"
+        };
+        format!(
+            r#"<img alt="{alt}" width="{width}" style="max-width:100%;{style}" src="data:image/png;base64,{}">"#,
+            base64_encode(&png)
+        )
+    } else {
+        format!(
+            r#"<img alt="{alt}" width="{width}" src="data:image/png;base64,{}">"#,
+            base64_encode(&png)
+        )
+    };
+    Some(Event::InlineHtml(CowStr::from(tag)))
+}
+
+fn highlight_code_block_html(info: &str, source: &str) -> Option<String> {
+    use papyrus_typeset::highlight::{Language, LineState, highlight_line};
+    let lang = Language::from_info(info);
+    if lang == Language::Plain {
+        return None;
+    }
+    let class_token = info
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '{' | '}' | ';'))
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('.');
+    let mut out = String::with_capacity(source.len() * 2 + 64);
+    if class_token.is_empty() {
+        out.push_str("<pre><code>");
+    } else {
+        out.push_str("<pre><code class=\"language-");
+        out.push_str(&escape_html(class_token));
+        out.push_str("\">");
+    }
+    let mut state = LineState::Normal;
+    let lines: Vec<&str> = source.split('\n').collect();
+    let trailing_newline = source.ends_with('\n');
+    let count = if trailing_newline {
+        lines.len().saturating_sub(1)
+    } else {
+        lines.len()
+    };
+    for (idx, raw_line) in lines.iter().take(count).enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let spans = highlight_line(lang, line, &mut state);
+        let mut cursor = 0usize;
+        for span in spans {
+            let start = span.range.start.min(line.len());
+            let end = span.range.end.min(line.len());
+            if start < cursor
+                || start >= end
+                || !line.is_char_boundary(start)
+                || !line.is_char_boundary(end)
+            {
+                continue;
+            }
+            if start > cursor {
+                out.push_str(&escape_html(&line[cursor..start]));
+            }
+            if let Some(cls) = syntax_css_class(span.kind) {
+                out.push_str("<span class=\"");
+                out.push_str(cls);
+                out.push_str("\">");
+                out.push_str(&escape_html(&line[start..end]));
+                out.push_str("</span>");
+            } else {
+                out.push_str(&escape_html(&line[start..end]));
+            }
+            cursor = end;
+        }
+        if cursor < line.len() {
+            out.push_str(&escape_html(&line[cursor..]));
+        }
+    }
+    if trailing_newline {
+        out.push('\n');
+    }
+    out.push_str("</code></pre>\n");
+    Some(out)
+}
+
+fn syntax_css_class(kind: papyrus_typeset::highlight::TokenKind) -> Option<&'static str> {
+    use papyrus_typeset::highlight::TokenKind;
+    match kind {
+        TokenKind::Plain => None,
+        TokenKind::Keyword => Some("hl-kw"),
+        TokenKind::Type => Some("hl-ty"),
+        TokenKind::String => Some("hl-str"),
+        TokenKind::Number => Some("hl-num"),
+        TokenKind::Comment => Some("hl-cmt"),
+        TokenKind::Function => Some("hl-fn"),
+        TokenKind::Attribute => Some("hl-attr"),
+        TokenKind::Operator => Some("hl-op"),
+        TokenKind::Punctuation => Some("hl-punc"),
+        TokenKind::Constant => Some("hl-const"),
+        TokenKind::Tag => Some("hl-tag"),
+        TokenKind::Variable => Some("hl-var"),
+    }
+}
+
+fn alert_title(kind: pulldown_cmark::BlockQuoteKind) -> &'static str {
+    use pulldown_cmark::BlockQuoteKind;
+    match kind {
+        BlockQuoteKind::Note => "Note",
+        BlockQuoteKind::Tip => "Tip",
+        BlockQuoteKind::Important => "Important",
+        BlockQuoteKind::Warning => "Warning",
+        BlockQuoteKind::Caution => "Caution",
+    }
 }
 
 /// Rewrite the event stream so untrusted content cannot become active HTML,
@@ -740,19 +906,21 @@ fn sanitize<'a>(
     document: Option<&Path>,
     budget: &mut EmbedBudget,
     dialect: &papyrus_config::DialectOptions,
+    styled: bool,
 ) -> Vec<Event<'static>> {
     let mut parser = parser.peekable();
     let mut out = Vec::new();
     let mut code_depth = 0usize;
     let mut inside_link = false;
     let mut metadata = false;
+    let mut open_details_indices: Vec<(usize, String)> = Vec::new();
     while let Some(event) = parser.next() {
         match event {
             Event::InlineMath(src) => {
                 out.push(
                     dialect
                         .enable_inline_math
-                        .then(|| embedded_rich(crate::rich::Kind::Inline, &src, budget))
+                        .then(|| embedded_rich(crate::rich::Kind::Inline, &src, budget, styled))
                         .flatten()
                         .unwrap_or_else(|| Event::Text(format!("${src}$").into())),
                 );
@@ -762,7 +930,7 @@ fn sanitize<'a>(
                     continue;
                 }
                 out.push(
-                    embedded_rich(crate::rich::Kind::Display, &src, budget)
+                    embedded_rich(crate::rich::Kind::Display, &src, budget, styled)
                         .unwrap_or_else(|| Event::Text(format!("$${src}$$").into())),
                 );
             }
@@ -778,8 +946,27 @@ fn sanitize<'a>(
                         _ => {}
                     }
                 }
-                if let Some(image) = embedded_rich(kind, &source, budget) {
+                if let Some(image) = embedded_rich(kind, &source, budget, styled) {
                     out.push(image)
+                } else {
+                    out.push(Event::Start(Tag::CodeBlock(
+                        pulldown_cmark::CodeBlockKind::Fenced(info.into_static()),
+                    )));
+                    out.push(Event::Text(source.into()));
+                    out.push(Event::End(TagEnd::CodeBlock));
+                }
+            }
+            Event::Start(Tag::CodeBlock(pulldown_cmark::CodeBlockKind::Fenced(info))) if styled => {
+                let mut source = String::new();
+                for part in parser.by_ref() {
+                    match part {
+                        Event::Text(text) => source.push_str(&text),
+                        Event::End(TagEnd::CodeBlock) => break,
+                        _ => {}
+                    }
+                }
+                if let Some(highlighted) = highlight_code_block_html(&info, &source) {
+                    out.push(Event::Html(highlighted.into()));
                 } else {
                     out.push(Event::Start(Tag::CodeBlock(
                         pulldown_cmark::CodeBlockKind::Fenced(info.into_static()),
@@ -798,9 +985,20 @@ fn sanitize<'a>(
                     }
                 }
                 if crate::rich::is_standalone_svg(&raw)
-                    && let Some(image) = embedded_rich(crate::rich::Kind::Svg, &raw, budget)
+                    && let Some(image) = embedded_rich(crate::rich::Kind::Svg, &raw, budget, styled)
                 {
                     out.push(image);
+                    continue;
+                }
+                if let Some(open_html) = standalone_details_open_block(&raw) {
+                    let idx = out.len();
+                    open_details_indices.push((idx, raw));
+                    out.push(Event::Html(open_html.into()));
+                    continue;
+                }
+                if is_standalone_details_close_block(&raw) && !open_details_indices.is_empty() {
+                    open_details_indices.pop();
+                    out.push(Event::Html("</details>\n".into()));
                     continue;
                 }
                 let safe = static_html_block(&raw)
@@ -818,7 +1016,7 @@ fn sanitize<'a>(
                     if closed
                         && crate::rich::is_standalone_svg(&svg_buf)
                         && let Some(image) =
-                            embedded_rich(crate::rich::Kind::InlineSvg, &svg_buf, budget)
+                            embedded_rich(crate::rich::Kind::InlineSvg, &svg_buf, budget, styled)
                     {
                         out.push(image);
                     } else {
@@ -829,6 +1027,16 @@ fn sanitize<'a>(
                 } else {
                     out.push(Event::Text(raw.into_static()));
                 }
+            }
+            Event::Start(Tag::BlockQuote(Some(kind))) => {
+                out.push(Event::Start(Tag::BlockQuote(Some(kind))));
+                out.push(Event::Html(
+                    format!(
+                        "<p class=\"markdown-alert-title\">{}</p>\n",
+                        alert_title(kind)
+                    )
+                    .into(),
+                ));
             }
             Event::Start(Tag::CodeBlock(kind)) => {
                 code_depth += 1;
@@ -857,7 +1065,13 @@ fn sanitize<'a>(
                 }));
             }
             Event::Text(text) if code_depth == 0 && !metadata => {
-                expand_inline_text_ext(text.into_static(), dialect, inside_link, &mut out);
+                let mut combined = text.into_string();
+                while let Some(Event::Text(_)) = parser.peek() {
+                    if let Some(Event::Text(more)) = parser.next() {
+                        combined.push_str(&more);
+                    }
+                }
+                expand_inline_text_ext(combined.into(), dialect, inside_link, &mut out);
             }
             Event::End(TagEnd::Link) => {
                 inside_link = false;
@@ -905,6 +1119,10 @@ fn sanitize<'a>(
             }
             other => out.push(other.into_static()),
         }
+    }
+    // Any unclosed split `<details>` block falls back atomically to escaped text.
+    for (idx, raw) in open_details_indices {
+        out[idx] = Event::Html(format!("<pre>{}</pre>", escape_html(&raw)).into());
     }
     out
 }
@@ -999,11 +1217,38 @@ fn sanitize_link_dest(dest: &str) -> String {
     }
 }
 
-/// Decide how an image reference is exported. Only local, bounded raster
-/// images are embedded; everything else keeps a resolvable path or becomes a
-/// placeholder. Nothing here fetches remote resources.
+/// Returns `true` when `cleaned` is an absolute local path or `file:` URL
+/// (never safe to leak verbatim into exported HTML or read outside `doc_dir`).
+fn is_absolute_or_parent_escape(cleaned: &str) -> bool {
+    let lower = cleaned.to_ascii_lowercase();
+    if lower.starts_with("file:") || cleaned.starts_with('/') || cleaned.starts_with('\\') {
+        return true;
+    }
+    let bytes = cleaned.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    Path::new(cleaned).components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::Prefix(_)
+                | std::path::Component::RootDir
+                | std::path::Component::ParentDir
+        )
+    })
+}
+
+/// Decide how an image reference is exported. Only local, bounded raster/SVG
+/// images strictly contained within the document's directory are embedded;
+/// absolute paths and parent-directory escapes become placeholders so neither
+/// arbitrary host files nor local machine paths/usernames can ever leak.
 fn resolve_image(dest: &str, document: Option<&Path>, budget: &mut EmbedBudget) -> ImageAction {
     if !matches!(classify(dest), UrlKind::Local) {
+        return ImageAction::Placeholder;
+    }
+    let cleaned = clean_url(dest);
+    let decoded = percent_decode(&cleaned);
+    if is_absolute_or_parent_escape(&cleaned) || is_absolute_or_parent_escape(&decoded) {
         return ImageAction::Placeholder;
     }
     let Some(document) = document else {
@@ -1016,14 +1261,21 @@ fn resolve_image(dest: &str, document: Option<&Path>, budget: &mut EmbedBudget) 
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let cleaned = clean_url(dest);
-    let decoded = percent_decode(&cleaned);
+    let canonical_base = fs::canonicalize(base).ok();
     for candidate in [cleaned.as_str(), decoded.as_str()] {
         if candidate.is_empty() {
             continue;
         }
         let full = base.join(candidate);
-        let Ok(metadata) = fs::metadata(&full) else {
+        let Ok(canonical_full) = fs::canonicalize(&full) else {
+            continue;
+        };
+        if let Some(ref cbase) = canonical_base
+            && !canonical_full.starts_with(cbase)
+        {
+            return ImageAction::Placeholder;
+        }
+        let Ok(metadata) = fs::metadata(&canonical_full) else {
             continue;
         };
         if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_EMBED_BYTES {
@@ -1032,7 +1284,7 @@ fn resolve_image(dest: &str, document: Option<&Path>, budget: &mut EmbedBudget) 
         if budget.total + metadata.len() > MAX_EMBED_TOTAL {
             return ImageAction::Keep;
         }
-        let Ok(file) = fs::File::open(&full) else {
+        let Ok(file) = fs::File::open(&canonical_full) else {
             return ImageAction::Keep;
         };
         let mut bytes = Vec::with_capacity(metadata.len() as usize);
@@ -1342,6 +1594,23 @@ blockquote.markdown-alert-tip { border-left-color: #1a7f37; }
 blockquote.markdown-alert-important { border-left-color: #8250df; }
 blockquote.markdown-alert-warning { border-left-color: #9a6700; }
 blockquote.markdown-alert-caution { border-left-color: #cf222e; }
+.markdown-alert-title { font-weight: 600; margin: 0.2em 0 0.3em; font-size: 0.92em; letter-spacing: 0.02em; }
+blockquote.markdown-alert-note .markdown-alert-title { color: #0969da; }
+blockquote.markdown-alert-tip .markdown-alert-title { color: #1a7f37; }
+blockquote.markdown-alert-important .markdown-alert-title { color: #8250df; }
+blockquote.markdown-alert-warning .markdown-alert-title { color: #9a6700; }
+blockquote.markdown-alert-caution .markdown-alert-title { color: #cf222e; }
+kbd {
+  display: inline-block; padding: 0.1em 0.45em; font-size: 0.85em;
+  font-family: Consolas, \"Courier New\", monospace; line-height: 1.25;
+  color: #1f2328; background: #f6f8fa; border: 1px solid #d0d7de;
+  border-bottom-color: #afb8c1; border-radius: 4px; box-shadow: inset 0 -1px 0 #afb8c1;
+}
+details {
+  margin: 0.9em 0; padding: 0.6em 1em; border: 1px solid #d0d7de;
+  border-radius: 6px; background: #fafbfc;
+}
+details > summary { cursor: pointer; font-weight: 600; color: #1f2328; }
 code {
   font-family: Consolas, \"Courier New\", monospace;
   font-size: 0.9em; background: #f6f8fa;
@@ -1352,10 +1621,22 @@ pre {
   border-radius: 6px; overflow-x: auto; line-height: 1.6;
 }
 pre code { background: none; padding: 0; font-size: 0.85em; }
+.hl-kw { color: #cf222e; }
+.hl-ty { color: #953800; }
+.hl-str { color: #0a3069; }
+.hl-num { color: #0550ae; }
+.hl-cmt { color: #6e7781; font-style: italic; }
+.hl-fn { color: #8250df; }
+.hl-attr { color: #116329; }
+.hl-op { color: #cf222e; }
+.hl-punc { color: #57606a; }
+.hl-const { color: #0550ae; }
+.hl-tag { color: #116329; }
+.hl-var { color: #953800; }
 table { border-collapse: collapse; margin: 1em 0; max-width: 100%; display: block; overflow-x: auto; }
 th, td { border: 1px solid #d0d7de; padding: 6px 12px; }
 th { background: #f6f8fa; font-weight: 600; }
-tr:nth-child(2n) td { background: #fafbfc; }
+table:not(:has([rowspan])) tbody tr:nth-child(2n) td { background: #fafbfc; }
 hr { border: none; border-top: 1px solid #d0d7de; margin: 2em 0; }
 del { color: #57606a; }
 .footnote-definition { font-size: 0.9em; color: #57606a; }
@@ -1429,6 +1710,7 @@ fn expand_inline_text_ext(
     inside_link: bool,
     out: &mut Vec<Event<'static>>,
 ) {
+    let text = strip_wiki_links_for_html(text);
     use papyrus_markdown::dialect_scan::{InlineExtKind as Kind, scan_text_extensions};
     let matches = scan_text_extensions(&text, dialect, inside_link);
     if matches.is_empty() {
@@ -1470,6 +1752,47 @@ fn expand_inline_text_ext(
     if cursor < text.len() {
         out.push(Event::Text(text[cursor..].to_owned().into()));
     }
+}
+
+/// Convert `[[target#heading|alias]]` wiki-links in plain text to readable text.
+fn strip_wiki_links_for_html(text: CowStr<'static>) -> CowStr<'static> {
+    if !text.contains("[[") {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_ref();
+    let mut changed = false;
+    while let Some(open) = rest.find("[[") {
+        if open > 0 && rest.as_bytes()[open - 1] == b'!' {
+            out.push_str(&rest[..open + 2]);
+            rest = &rest[open + 2..];
+            continue;
+        }
+        let after_open = &rest[open + 2..];
+        let Some(close) = after_open.find("]]") else {
+            break;
+        };
+        let inner = &after_open[..close];
+        if inner.is_empty() || inner.contains('\n') || inner.contains('[') {
+            out.push_str(&rest[..open + 2]);
+            rest = after_open;
+            continue;
+        }
+        out.push_str(&rest[..open]);
+        let display = match inner.split_once('|') {
+            Some((_, alias)) if !alias.trim().is_empty() => alias.trim(),
+            Some((target, _)) => target.trim(),
+            None => inner.trim(),
+        };
+        out.push_str(display);
+        rest = &after_open[close + 2..];
+        changed = true;
+    }
+    if !changed {
+        return text;
+    }
+    out.push_str(rest);
+    out.into()
 }
 
 #[cfg(test)]
@@ -2053,5 +2376,55 @@ $$E=mc^2\label{energy}$$";
         let bytes = fs::read(&target).unwrap();
         let raw = String::from_utf8_lossy(&bytes);
         assert!(raw.contains("/MediaBox [0 0 612.00 792.00]"));
+    }
+
+    #[test]
+    fn html_blocks_parent_traversal_and_absolute_local_image_leaks() {
+        let temp = TempDir::new("traversal");
+        let docs = temp.path().join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let secret = temp.path().join("secret.png");
+        fs::write(&secret, encode_png(2, 2, [255, 0, 0, 255])).unwrap();
+        let document = docs.join("note.md");
+        let abs = secret.to_string_lossy().replace('\\', "/");
+        let src = format!(
+            "![父目录](../secret.png)\n\n![绝对路径]({abs})\n\n![文件协议](file:///{abs})\n"
+        );
+        let out = html(&src, Some(&document)).unwrap();
+        assert!(!out.contains("data:image/png;base64,"));
+        assert!(!out.contains("secret.png"));
+        assert!(!out.contains(&abs));
+        assert!(out.contains("[图片: 父目录]"));
+        assert!(out.contains("[图片: 绝对路径]"));
+        assert!(out.contains("[图片: 文件协议]"));
+    }
+
+    #[test]
+    fn styled_html_highlights_code_while_plain_html_stays_uncolored() {
+        let src =
+            "```ts\n// comment\nconst count: number = 42;\n```\n\n```unknown\n<raw> & text\n```\n";
+        let opts = papyrus_config::DialectOptions::default();
+        let styled = html_with_options(src, None, &opts).unwrap();
+        assert!(styled.contains("<span class=\"hl-cmt\">// comment</span>"));
+        assert!(styled.contains("<span class=\"hl-kw\">const</span>"));
+        assert!(styled.contains("<span class=\"hl-num\">42</span>"));
+        assert!(styled.contains("&lt;raw&gt; &amp; text"));
+        assert!(!styled.contains("<raw>"));
+
+        let plain = html_without_styles(src, None, &opts).unwrap();
+        assert!(!plain.contains("hl-kw"));
+        assert!(!plain.contains("style=\""));
+        assert!(plain.contains("const count: number = 42;"));
+        assert!(plain.contains("&lt;raw&gt; &amp; text"));
+    }
+
+    #[test]
+    fn html_supports_multiline_details_alert_titles_and_wikilinks() {
+        let src = "> [!WARNING]\n> 注意事项\n\n<details>\n<summary>折叠标题</summary>\n\n内部段落与 [[guide/intro|指南链接]]。\n\n</details>\n";
+        let out = html(src, None).unwrap();
+        assert!(out.contains("<p class=\"markdown-alert-title\">Warning</p>"));
+        assert!(out.contains("<details>") && out.contains("<summary>折叠标题</summary>"));
+        assert!(out.contains("</details>"));
+        assert!(out.contains("指南链接") && !out.contains("[[guide/intro"));
     }
 }

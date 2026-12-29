@@ -93,6 +93,20 @@ fn complex_multipage_table_preserves_alignment_math_highlight_and_repeated_heade
     );
 }
 
+fn strip_tags(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut in_tag = false;
+    for ch in xml.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
 #[test]
 fn long_nested_lists_task_lists_and_footnotes_preserve_all_content_across_pages() {
     let dialect = full_dialect();
@@ -139,6 +153,8 @@ fn long_nested_lists_task_lists_and_footnotes_preserve_all_content_across_pages(
     }
 
     let html = export::html_with_options(&md, None, &dialect).unwrap();
+    let plain_html = export::html_without_styles(&md, None, &dialect).unwrap();
+    let html_text = strip_tags(&html);
     for needle in [
         "start=\"5\"",
         "type=\"checkbox\"",
@@ -149,10 +165,21 @@ fn long_nested_lists_task_lists_and_footnotes_preserve_all_content_across_pages(
         "第二段说明文字",
         "脚注内列表项",
         "表格与有序列表共同引用的脚注正文",
-        "fn ok()",
     ] {
         assert!(html.contains(needle), "HTML missing: {needle}");
     }
+    assert!(
+        html.contains("<span class=\"hl-kw\">fn</span>"),
+        "styled HTML should syntax-highlight Rust code"
+    );
+    assert!(
+        html_text.contains("fn ok()"),
+        "styled HTML stripped text missing fn ok()"
+    );
+    assert!(
+        plain_html.contains("fn ok()") && !plain_html.contains("hl-kw"),
+        "plain HTML must keep uncolored verbatim code"
+    );
 
     let pages = pdf::layout_page_svgs(&md, None, &dialect).unwrap();
     assert!(
@@ -161,6 +188,7 @@ fn long_nested_lists_task_lists_and_footnotes_preserve_all_content_across_pages(
         pages.len()
     );
     let joined = pages.join("\n");
+    let joined_text = strip_tags(&joined);
     for needle in [
         "5.",
         "[x]",
@@ -173,10 +201,17 @@ fn long_nested_lists_task_lists_and_footnotes_preserve_all_content_across_pages(
         "第二段说明文字",
         "脚注内列表项",
         "表格与有序列表共同引用的脚注正文",
-        "fn ok()",
     ] {
         assert!(joined.contains(needle), "PDF missing: {needle}");
     }
+    assert!(
+        joined.contains("fill=\"#CF222E\">fn</tspan>"),
+        "PDF should syntax-highlight Rust code"
+    );
+    assert!(
+        joined_text.contains("fn ok()"),
+        "PDF stripped text missing fn ok()"
+    );
 }
 
 #[test]
