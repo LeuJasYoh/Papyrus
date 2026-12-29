@@ -1,17 +1,42 @@
 # Papyrus
 
-Windows 优先、以中文写作为重点的原生 Markdown 编辑器——纯 Rust + GPUI、零 WebView、原文唯一真值、离线纯净（MIT 许可）。
+Papyrus 是一款用于中文写作的 Windows Markdown 编辑器。你可以直接在排版后的页面上写作，把光标移入公式或链接就能编辑源码。也可以切换到源码模式，查看整篇文档的 Markdown。
 
-## 核心特性
+- **排版**　支持中文断行、表格、数学公式、Mermaid 图表、图片、SVG 和部分静态 HTML。
+- **管理**　用文件树、大纲和全文搜索查找内容，用双向链接和标签整理笔记。
+- **保存**　支持自动保存和草稿恢复。磁盘文件被其他程序修改后，保存前会提示冲突。
+- **导出**　内置 HTML 和 PDF 导出。导出 DOCX 需要 [Pandoc](https://pandoc.org/)，可在偏好设置中指定 `pandoc.exe` 路径。
 
-- **即时预览与源码双模式**：同一份原文即时切换，光标进入语法区就地展开编辑，离开后恢复排版。
-- **原生富媒体排版**：纯 Rust 中文断行、表格与三线表、LaTeX 数学公式（GPUI 原生绘制 + RaTeX 安全防护）、23 类 Mermaid 图表（原生 22 类引擎 + 含公式图双轨支持）、SVG 与本地/远程图片缓存。
-- **数据与文件安全**：Rope / 磁盘 Piece Table 双态内核、编码与行尾（LF/CRLF）无损往返、同目录原子替换保存、草稿恢复、自动保存与外部变更冲突检测。
-- **原生桌面与多格式导出**：多标签、独立多窗口、文件树与大纲、查找替换、快速打开、双链/全文索引内核、5 套内置主题，以及内置 HTML / PDF 与 Pandoc 导出。
+[下载 Windows x64 版](https://github.com/LeuJasYoh/Papyrus/releases/latest) · [综合示例](fixtures/showcase/中文排版综合示范.md) · [MIT 许可](LICENSE)
+
+## 开发架构
+
+Papyrus 使用 Rust 和 GPUI 绘制原生界面，不依赖 WebView。编辑、排版和内置导出可离线使用，应用不收集遥测数据。
+
+Markdown 原文是编辑和保存的依据。解析器记录每个元素在原文中的位置，编辑器据此显示排版结果，并将修改写回对应的源码范围。
+
+| 模块 | 职责 |
+| --- | --- |
+| `papyrus-core`、`papyrus-markdown` | 文本缓冲、撤销与重做、Markdown 解析和源码位置映射 |
+| `papyrus-typeset`、`papyrus-diagram`、`papyrus-media` | 中文排版、RaTeX 公式、Mermaid、图片和导出 |
+| `papyrus-vfs`、`papyrus-platform`、`papyrus-workspace` | 文件读写、Windows 集成、目录监听和索引 |
+| `papyrus-editor`、`papyrus-app` | 编辑交互、窗口、菜单和偏好设置 |
+
+完整的模块依赖图和数据目录见[架构设计](docs/architecture.md)。字体、图标等资源的来源与许可见[资产台账](docs/asset_ledger.md)。
 
 ## 构建与验证
 
-环境要求：Windows 10/11 x86_64、Rust 2024 edition 工具链、MSVC Build Tools、PowerShell 7+。
+在 Windows 10/11 x64 上安装 MSVC Build Tools、支持 Rust 2024 Edition 的工具链和 PowerShell 7 或更高版本。
+
+在仓库根目录启动开发版。
+
+```powershell
+cargo run --locked -p papyrus-app
+```
+
+打开[综合示例](fixtures/showcase/中文排版综合示范.md)检查排版和导出。要验证跨文件跳转、反链和重命名，可运行 `cargo run --locked -p papyrus-media --example workspace`，打开命令输出的临时工作区。
+
+提交前在同一目录运行以下检查。
 
 ```powershell
 cargo fmt --all -- --check
@@ -21,62 +46,20 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 pwsh -NoProfile -File scripts/check_assets.ps1
 pwsh -NoProfile -File scripts/check_docs.ps1
 pwsh -NoProfile -File scripts/test_quality_gates.ps1
-cargo run --locked -p papyrus-app
 ```
 
-性能与原生窗口采样使用 [scripts/measure_m7.ps1](scripts/measure_m7.ps1)，默认采用 `perf`（优化等级 2、关闭 LTO、16 个代码生成单元、增量编译），调试时可选 `-Profile debug`。手动运行性能构建用 `cargo run --locked --profile perf -p papyrus-app`。仅正式发行时通过 `scripts/package_release.ps1` 启用完整 Release 优化和静态 CRT。
-
-人工验收统一打开 [中文排版综合示范](fixtures/showcase/中文排版综合示范.md)，同目录保留配套 SVG。用 `cargo run --locked -p papyrus-media --example workspace` 在临时目录生成带有双向链接的工作区，打开输出路径所在的文件夹即可检查跨文件跳转、反链和重命名。
+性能采样使用 [measure_m7.ps1](scripts/measure_m7.ps1)，默认采用 `perf` 配置。正式发行使用 [package_release.ps1](scripts/package_release.ps1)，版本号取自根目录 `Cargo.toml` 的 `[workspace.package].version`。
 
 ## TODO
 
-- [x] 工作区索引、文件监听、快速打开与全文搜索。
-- [x] 双向链接、反向链接、标签、断链检测与引用管理。
+- [ ] 补齐 KaTeX 的 `\mapsfrom`、`\mathreflectbox` 和 `\reflectbox`，验证编辑器与导出结果。
+- [ ] 让 Pandoc 导出的 DOCX 显示 Mermaid 图表。目前文档中保留的是图表源码。
+- [ ] 在 PDF 中保留 HTML 表格的跨行、跨列边框。目前合并区域会展开为普通单元格。
+- [ ] 排查关闭窗口后异步焦点回调偶发的 `window not found`。
 
-以下按处理优先级排列。**待验证**项先复现或测量，再决定是否改动。未注明目录的源码路径均相对 `crates/papyrus-app/src/`。
+### 后续验收与低优先级改进
 
-### 语法与原生渲染
-
-- [x] 独立公式与 Mermaid 内嵌公式均按实际括号嵌套深度检查，源码上限 64 KiB，支持文档级 `\newcommand`/`\def`/`\gdef` 宏展开、含内部环境（矩阵/`cases`/`aligned` 等）的自动编号与 `\eqref`，以及高上限 SVG/PDF 公式导出。
-- [x] Mermaid 双引擎统一为 Papyrus 档案纸墨视觉语言（浅色暖纸白卡、深色暖炭卡、蓝/青绿/暖橙品牌强调色），保留作者指定主题与样式；补齐无方向 `flowchart`/`graph`、时序图双向箭头 `<<->>`/`<<-->>`、`accTitle`/`accDescr` 及 YAML frontmatter / `%%{init}%%` 安全配置兼容。
-- [x] 支持独立 SVG、`svg` 围栏与行内 `<svg>` 图文混排的实时预览及 HTML / PDF 导出（含复杂渐变、`clipPath` 与内部 `<use>`，失败及超限时保留完整原文回退）；扩展静态 HTML 表格 `colspan`/`rowspan`、`<ruby>`、`<details open>`、`<ol start/reversed>` 并严格拦截脚本与不安全属性。
-
-### 文件 I/O 与异常恢复
-
-- [x] **草稿恢复。** 常规模式按文档体积自适应频率后台流式原子备份新建和已修改文档（O(1) 有界内存与流式 BLAKE3 校验，大文件恢复复用磁盘 Piece Table 副本）。启动或从偏好设置逐份预览、恢复副本、丢弃或稍后处理。损坏项保留并跳过，恢复不会写回原件。异常退出可能丢失最后一次备份后的输入。
-- [x] **自动保存与切换文件时保存。** 常规模式按设置写回已命名文档。启用自动保存会同时启用切换保存。写入前复核磁盘基线，瞬时占用解除后自动重试，外部冲突或失败保留未保存状态。快速切换、瞬时占用重试和保存中继续输入由 GPUI 回归测试覆盖。
-- [x] **保护导出目标。** 两种 HTML、PDF 和 Pandoc 均只发布到新路径，目标已存在或在生成期间被占用时拒绝替换。
-- [x] **跨文件引用更新与回滚保护。** 正向替换前对照原始字节，回滚前对照本次写入的字节。外部改写或旧路径被占用时保留外部内容，报告受影响路径。部分回滚失败会触发重新扫描，改名后规范化路径确保已打开标签正确重指。
-- [ ] **保存中断后续验收。** Windows 隔离目录已验证模拟写满、只读、占用和替换前退出时原件字节不变；已加入残留 `.papyrus-*` 临时文件扫描与“打开副本检查 / 移入回收站 / 稍后处理”安全提示（不自动删除），待补真窗口中断复测及未保存标签、改链回滚与索引一致性核对。
-
-### 性能与长期稳定性
-
-- [x] **缩短工作区全文搜索持锁时间。** 搜索按路径顺序获取共享的只读文档快照，释放索引读锁后再扫描。覆盖并发修改、删除、结果上限和取消。
-- [ ] **搜索与编辑原生窗口验收。** 在大型工作区同时输入、快速切换查询和触发真实文件监听，记录输入延迟、结果刷新、滚动帧耗时与内存峰值。索引层对照测试未显示结果集复制是主要瓶颈。
-- [x] **知识侧栏按索引修订号缓存。** `FolderIndex` 维护单调修订号，`workspace_ui/knowledge_ui.rs` 按 `(generation, revision, active_rel, sub_tab, selected_tag)` 缓存反链、标签树、断链与孤立文档查询，避免滚动重绘重复扫描并在编辑、改名、切换标签时即时刷新。
-- [ ] **待验证：长文档与长时运行。** 用含大图、表格、公式和 Mermaid 的文档连续滚动、编辑、切换标签，检查图片解码和重复排版耗时。在现有 20 轮多标签内存门禁外补数小时运行，比较关闭标签前后的内存、句柄数和响应延迟。
-
-### 显示与交互
-
-- [x] **新建文档与历史设置。** 新建文档采用配置的扩展名和行尾。清除历史同步更新同进程窗口与会话文件，安全模式不写回常规偏好及历史。
-- [x] **偏好设置接线。** 已完整接通启动行为与指定目录、大纲折叠开关、文件树隐藏文件与扩展名/自定义过滤规则、窗口拖入文件/目录/图片（含相对路径与自定义目录复制/移动防覆盖）、括号/Markdown 自动配对与 Emoji 补全、行级复制剪切、标题与列表符号样式及对齐缩进、Windows 原生拼写检查与右键建议替换、自定义快捷键、中英界面语言即时切换、状态栏与深浅色主题持久化、导出纸张/侧栏目录/Pandoc 路径/打开位置及 83+ 项顶栏/右键菜单命令端到端验证。
-
-- [x] **编辑与资源操作。** 已核查并完善源码与即时预览切换后的光标、选区与视口锚点保持，补齐双击选词/三击选行、`Ctrl` 词级导航与删词、边缘拖选自动滚动、空配对退格、表格增删行列/对齐/删除/TSV 粘贴与右键操作、含中文/空格百分号编码及 `<...>` 图片路径解析，撤销重做均保持 Markdown 原文一致。
-- [ ] **中文输入与快捷键。** 已基于当前最新代码 `perf` 构建在真实 Windows 原生窗口下重新完成英文连续输入、微软拼音中文输入、标点数字混排、快速删改、选中替换、源码/预览双模式、预编辑期间保存/取消/切换标签（IMM32 主动取消防泄漏）、中文自动配对及 `Ctrl+Shift+F` / `Ctrl+Alt+F` 的逐字节验收；仍待双物理 DPI 显示器拖动窗口的实体人工验收。
-- [x] **主题与视觉验收。** 已在真实 Windows 原生窗口下对照 `fixtures/showcase/中文排版综合示范.md` 逐一截屏验收全部 5 套内置主题及侧栏、偏好设置、顶栏菜单、边缘右键菜单、缩放与窄窗布局；修复深色主题 Alert 对比度、Windows 11 原生标题栏明暗同步、弹窗 `Esc` 关闭与点击穿透、单行输入框占位符光标对齐、菜单/右键菜单视口边界约束与滚动、窄窗偏好设置响应布局及文末 `PageDown` 过滚空白，并完成修复前后截屏对照验收。
-- [x] **关窗保护。** GPUI 统一处理关闭，逐个定位和询问未保存的标签。原生窗口复测关闭不再出现无效句柄错误。
-- [ ] **窗口退出与位置恢复。** 关闭记录之后可能出现同一窗口的 GPUI 异步焦点回调 `window not found`。复核长时多窗口反复开关、位置保存与下次启动。
-
-### 导出
-
-- [x] **导出取消与进度。** 两种 HTML、PDF 与 Pandoc 共用后台冻结快照转换、路径选择、非阻塞继续编辑、状态栏页数进度与“取消导出”按钮（支持 Pandoc 子进程终止与超时保护），取消后自动清理临时产物并保留原文件。
-- [ ] **导出中断验收。** 已统一为同目录临时文件生成完毕后再发布，并修复 Windows 下 Pandoc 逐字路径前缀与取消/超时子进程树终止（Job Object），隔离桩脚本已验证缺失、成功、失败、超时、取消、防覆盖与零临时文件残留；仍待本机安装正式 `pandoc.exe` 及进程强制终止场景复测。
-- [x] **评估大文件导出。** 已在 `perf` 配置下实测 8 / 16 / 32 MiB HTML（520.5 ms、私有内存 111.3 MiB）与 2 MiB PDF 边界：当前 32 MiB 内存文档导出上限与 2 MiB PDF 上限在耗时与内存峰值上均处于安全区间，维持现有限制以避免无流式导出时的内存放大风险。
-- [x] **预览与导出一致性。** 已对照 `fixtures/showcase/中文排版综合示范.md` 核验带目录侧栏 HTML、无样式 HTML 与 PDF（A4/Letter）导出内容完整性（中文断行、相对路径 SVG 嵌入、数学宏展开不泄漏 `\newcommand` 定义、Mermaid 与表格），并补齐 PDF 标题后接表格、代码块与连续标题的孤行标题防拆保护。
-
-发行验收时按 [工程协作约定](AGENTS.md) 执行质量门禁，并在 Windows 正式构建上复核保存、异常恢复及导出路径。
-
-## 文档
-
-- [架构设计](docs/architecture.md)（模块分层与依赖图，由 `scripts/check_docs.ps1` 自动校验）
-- [非 Cargo 资产台账](docs/asset_ledger.md)
+- [ ] 记住上次关闭时的窗口位置与大小。
+- [ ] 在原生窗口中断保存，核对磁盘原件、未保存标签、临时副本和跨文件改名回滚后的索引。
+- [ ] 在 Pandoc 导出期间强制终止进程，核对目标文件和临时文件清理情况。
+- [ ] 复测大型工作区搜索与编辑、长文档持续运行，以及跨不同 DPI 显示器的中文输入。
