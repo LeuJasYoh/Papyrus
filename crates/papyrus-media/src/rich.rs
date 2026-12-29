@@ -220,7 +220,8 @@ fn math_svg(source: &str, display: bool, rgb: [u8; 3]) -> Option<String> {
     // Count active groups, environments and prefixes before entering RaTeX.
     // A wide matrix can contain thousands of independent shallow groups.
     crate::math::check_source(source).ok()?;
-    let nodes = ratex_parser::parse(source).ok()?;
+    let prepared = crate::math::katex_ext::preprocess(source).ok()?;
+    let nodes = ratex_parser::parse(&prepared.source).ok()?;
     let [r, g, b] = rgb.map(|v| f32::from(v) / 255.);
     let options = ratex_layout::LayoutOptions {
         style: if display {
@@ -231,13 +232,15 @@ fn math_svg(source: &str, display: bool, rgb: [u8; 3]) -> Option<String> {
         color: Color { r, g, b, a: 1. },
         ..Default::default()
     };
-    let root = if let Some(fallback) = fallback_metrics_for(source) {
-        ratex_layout::layout_with_fallback_metrics(&nodes, &options, fallback)
+    let fallback = fallback_metrics_for(source);
+    let root = if let Some(ref fb) = fallback {
+        ratex_layout::layout_with_fallback_metrics(&nodes, &options, Arc::clone(fb))
     } else {
         ratex_layout::layout(&nodes, &options)
     };
     ratex_layout::validate_layout(&root).ok()?;
-    let list = ratex_layout::to_display_list(&root);
+    let mut list = ratex_layout::to_display_list(&root);
+    let anchors = crate::math::katex_ext::extract_anchors(&mut list, prepared.reflect_boxes.len());
     if !list.width.is_finite()
         || !list.height.is_finite()
         || !list.depth.is_finite()
@@ -247,7 +250,7 @@ fn math_svg(source: &str, display: bool, rgb: [u8; 3]) -> Option<String> {
     {
         return None;
     }
-    if list.items.is_empty() || list.items.len() > crate::math::MAX_ITEMS {
+    if (list.items.is_empty() && anchors.is_empty()) || list.items.len() > crate::math::MAX_ITEMS {
         return None;
     }
     let opts = SvgOptions {
@@ -256,11 +259,16 @@ fn math_svg(source: &str, display: bool, rgb: [u8; 3]) -> Option<String> {
         padding: 3.,
         ..Default::default()
     };
-    Some(render_to_svg_with_color_syntax(
-        &list,
-        &opts,
-        SvgColorSyntax::Rgb,
-    ))
+    let outer_svg = render_to_svg_with_color_syntax(&list, &opts, SvgColorSyntax::Rgb);
+    crate::math::katex_ext::splice_reflected_svgs(
+        outer_svg,
+        &prepared.reflect_boxes,
+        &anchors,
+        &options,
+        fallback.as_ref(),
+        48.0,
+        3.0,
+    )
 }
 
 /// Preview follows the paper colour unless the author selected a theme.

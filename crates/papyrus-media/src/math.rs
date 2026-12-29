@@ -16,6 +16,7 @@ use std::{
 };
 
 mod katex_cmap;
+pub(crate) mod katex_ext;
 
 /// 正文公式的统一 em 倍数，供宿主和表格列宽共同使用。
 pub const TYPOGRAPHY_SCALE: f64 = 1.21;
@@ -139,7 +140,16 @@ pub fn diagnose_syntax(source: &str) -> Option<MathSyntaxDiagnostic> {
             message: err.to_string(),
         });
     }
-    match ratex_parser::parse(source) {
+    let prepared = match katex_ext::preprocess(source) {
+        Ok(p) => p,
+        Err(err) => {
+            return Some(MathSyntaxDiagnostic {
+                range: None,
+                message: err.to_string(),
+            });
+        }
+    };
+    match ratex_parser::parse(&prepared.source) {
         Ok(_) => None,
         Err(err) => Some(MathSyntaxDiagnostic {
             range: err.loc.map(|loc| loc.start..loc.end),
@@ -383,7 +393,8 @@ fn layout_with_fallback(
     fallback: Arc<HashMap<char, FallbackGlyphMetrics>>,
 ) -> Result<Scene, Error> {
     check_source(source)?;
-    let ast = ratex_parser::parse(source).map_err(|e| {
+    let prepared = katex_ext::preprocess(source)?;
+    let ast = ratex_parser::parse(&prepared.source).map_err(|e| {
         if e.message == "Recursion limit exceeded"
             || e.message.starts_with("Too many expansions")
             || is_resource_limit(&e.message)
@@ -399,7 +410,8 @@ fn layout_with_fallback(
     });
     let tree = layout_with_fallback_metrics(&ast, &options, Arc::clone(&fallback));
     validate_layout(&tree).map_err(layout_error)?;
-    let display = to_display_list(&tree);
+    let mut display = to_display_list(&tree);
+    let reflect_anchors = katex_ext::extract_anchors(&mut display, prepared.reflect_boxes.len());
     finite(&[display.width, display.height, display.depth])?;
     if display.width < 0.0 || display.height < 0.0 || display.depth < 0.0 {
         return Err(Error::InvalidLayout("Negative formula dimensions".into()));
@@ -413,10 +425,11 @@ fn layout_with_fallback(
     let alternate = layout_with_fallback_metrics(
         &ast,
         &options.with_color(RaColor::rgb(0.25, 0.5, 0.75)),
-        fallback,
+        Arc::clone(&fallback),
     );
     validate_layout(&alternate).map_err(layout_error)?;
-    let alternate = to_display_list(&alternate);
+    let mut alternate = to_display_list(&alternate);
+    let _ = katex_ext::extract_anchors(&mut alternate, prepared.reflect_boxes.len());
     if display.items.len() != alternate.items.len() {
         return Err(Error::InvalidLayout(
             "Color changed formula geometry".into(),
@@ -554,6 +567,15 @@ fn layout_with_fallback(
                 }
             }
         });
+    }
+    if !reflect_anchors.is_empty() {
+        let reflected = katex_ext::build_reflected_scene_items(
+            &prepared.reflect_boxes,
+            &reflect_anchors,
+            &options,
+            &fallback,
+        )?;
+        items.extend(reflected);
     }
     Ok(Scene {
         width: display.width,

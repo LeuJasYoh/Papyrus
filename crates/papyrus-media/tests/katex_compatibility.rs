@@ -85,8 +85,48 @@ fn katex_greek_operators_relations_and_logic() {
             r"A \subset B \subseteq C \supset D \supseteq E \quad x \in S \notin T \quad \emptyset \cup \varnothing \setminus \{0\}",
             r"\forall x \exists y\, (\neg P(x) \land Q(y) \lor R(x,y)) \implies (A \iff B)",
             r"x \mapsto f(x) \quad A \to B \leftarrow C \leftrightarrow D \Rightarrow E \Leftarrow F \Leftrightarrow G",
+            r"f(x) \mapsfrom x \quad \reflectbox{R} + \mathreflectbox{F} + \frac{\mathreflectbox{a}}{b}",
         ],
     );
+}
+
+#[test]
+fn katex_mapsfrom_and_reflectbox_render_distinct_mirrored_geometry() {
+    let mut engine = Engine::default();
+    for expr in [
+        r"y \mapsfrom x",
+        r"\reflectbox{Papyrus}",
+        r"\mathreflectbox{R_1}",
+        r"a + \mathreflectbox{\mapsto} + b",
+    ] {
+        assert!(
+            papyrus_media::math::diagnose_syntax(expr).is_none(),
+            "diagnose_syntax must accept {expr}"
+        );
+        let scene = engine
+            .render(expr, Style::Display)
+            .unwrap_or_else(|e| panic!("Engine failed on {expr}: {e}"));
+        assert!(scene.width > 0.0 && !scene.items.is_empty(), "{expr}");
+        let img = render(Kind::Display, expr, [20, 20, 20])
+            .unwrap_or_else(|| panic!("rich::render failed on {expr}"));
+        assert!(img.pixels().any(|p| p[3] > 128), "blank image for {expr}");
+    }
+    // Horizontally reflected glyphs must produce visibly distinct pixels from unreflected ones.
+    let plain_text = render(Kind::Display, r"\text{R}", [20, 20, 20]).unwrap();
+    let reflected_text = render(Kind::Display, r"\reflectbox{R}", [20, 20, 20]).unwrap();
+    assert_ne!(
+        plain_text, reflected_text,
+        "\\reflectbox{{R}} must horizontally mirror the rendered pixels"
+    );
+    let plain_math = render(Kind::Display, r"F", [20, 20, 20]).unwrap();
+    let reflected_math = render(Kind::Display, r"\mathreflectbox{F}", [20, 20, 20]).unwrap();
+    assert_ne!(
+        plain_math, reflected_math,
+        "\\mathreflectbox{{F}} must horizontally mirror the rendered pixels"
+    );
+    let mapsto = render(Kind::Display, r"a \mapsto b", [20, 20, 20]).unwrap();
+    let mapsfrom = render(Kind::Display, r"a \mapsfrom b", [20, 20, 20]).unwrap();
+    assert_ne!(mapsto, mapsfrom, "\\mapsfrom must differ from \\mapsto");
 }
 
 #[test]
