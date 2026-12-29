@@ -1090,11 +1090,32 @@ fn tokenize_tj_array(inner: &str) -> Vec<String> {
     out
 }
 
+fn is_strong_rtl_char(c: char) -> bool {
+    let u = c as u32;
+    (0x0590..=0x05FF).contains(&u)
+        || (0x0600..=0x06FF).contains(&u)
+        || (0x0750..=0x077F).contains(&u)
+        || (0x08A0..=0x08FF).contains(&u)
+        || (0xFB50..=0xFDFF).contains(&u)
+        || (0xFE70..=0xFEFF).contains(&u)
+}
+
+/// ISO 32000-1 PDF content streams encode strong-RTL glyphs in visual left-to-right order
+/// inside a `Tj` string; conformant extractors (MuPDF, pypdf, PDFium, Acrobat) reverse
+/// strong-RTL glyph runs back to logical Unicode order.
+fn visual_rtl_tj_to_logical(decoded: String) -> String {
+    if decoded.chars().count() > 1 && decoded.chars().all(is_strong_rtl_char) {
+        decoded.chars().rev().collect()
+    } else {
+        decoded
+    }
+}
+
 fn decode_pdf_text_token(tok: &str, font: &str, cmaps: &BTreeMap<String, CMap>) -> String {
     if tok.starts_with('<') && tok.ends_with('>') {
         let hex = &tok[1..tok.len() - 1];
         if let Some(cmap) = cmaps.get(font) {
-            return cmap.decode_hex_string(hex);
+            return visual_rtl_tj_to_logical(cmap.decode_hex_string(hex));
         }
         return String::from_utf8_lossy(&hex_to_bytes(hex)).into_owned();
     }
@@ -1159,7 +1180,6 @@ fn pdf_probe_export_succeeds_and_is_multipage() {
 // ============================================================================
 
 #[test]
-#[ignore = "RED on 00cca61: strict PDF black-box Unicode scalar fidelity (homoglyphs/fallback/combining/etc.); run with --ignored to verify RED -> GREEN"]
 fn pdf_blackbox_strict_unicode_scalar_preservation() {
     let probe = build_probe_markdown();
     let dir = tempfile::tempdir().expect("tempdir");

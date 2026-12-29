@@ -297,10 +297,7 @@ fn parse_blocks(
                             }
                             pulldown_cmark::CodeBlockKind::Indented => None,
                         };
-                        blocks.push(Block::Code {
-                            lang,
-                            text: text.replace('\t', "    "),
-                        });
+                        blocks.push(Block::Code { lang, text });
                     }
                     Tag::List(start) => {
                         let mut items = Vec::new();

@@ -920,13 +920,12 @@ pub(super) fn layout_blocks(
     Ok(())
 }
 
-/// Expand tabs to four spaces and strip control chars that are invalid in XML.
+/// Strip control chars that are invalid in XML while preserving literal `\t` tabs
+/// so native PDF copy semantics retain tab characters verbatim.
 fn expand_code_line(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     for c in line.chars() {
-        if c == '\t' {
-            out.push_str("    ");
-        } else if !c.is_control() {
+        if c == '\t' || !c.is_control() {
             out.push(c);
         }
     }

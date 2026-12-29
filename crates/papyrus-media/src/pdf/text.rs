@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use papyrus_typeset::{is_cjk_wide, is_no_end, is_no_start};
 use resvg::usvg;
+use unicode_segmentation::UnicodeSegmentation;
 
 #[cfg(test)]
 use super::BODY_SIZE;
@@ -143,17 +144,29 @@ impl Measurer {
         if text.is_empty() {
             return Ok(0.0);
         }
+        let space_adv = if spec.mono {
+            spec.size * 0.55
+        } else {
+            spec.size * 0.30
+        };
+        if text.contains('\t') {
+            let mut total = 0.0f32;
+            for (idx, part) in text.split('\t').enumerate() {
+                if idx > 0 {
+                    total += space_adv * 4.0;
+                }
+                if !part.is_empty() {
+                    total += self.width(part, spec)?;
+                }
+            }
+            return Ok(total);
+        }
         let leading_spaces = text.bytes().take_while(|&b| b == b' ').count();
         let trimmed = text.trim_matches(' ');
         let trailing_spaces = if trimmed.is_empty() {
             0
         } else {
             text.bytes().rev().take_while(|&b| b == b' ').count()
-        };
-        let space_adv = if spec.mono {
-            spec.size * 0.55
-        } else {
-            spec.size * 0.30
         };
         let edge_space_w = (leading_spaces + trailing_spaces) as f32 * space_adv;
         if trimmed.is_empty() {
@@ -265,38 +278,76 @@ pub(super) fn tokenize(inlines: &[Inline]) -> Vec<Piece> {
     pieces
 }
 
+fn is_breakable_emoji_grapheme(g: &str) -> bool {
+    let mut chars = g.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let u = first as u32;
+    g.contains('\u{200D}')
+        || g.contains('\u{20E3}')
+        || g.contains('\u{FE0F}')
+        || g.contains('\u{FE0E}')
+        || (0x1F1E6..=0x1F1FF).contains(&u)
+        || (0x1F300..=0x1FAFF).contains(&u)
+        || (0x2600..=0x27BF).contains(&u)
+}
+
 fn tokenize_text(pieces: &mut Vec<Piece>, text: &str, style: Style) {
     let mut word = String::new();
-    for c in text.chars() {
-        if c == '\r' {
+    for g in text.graphemes(true) {
+        if g == "\r" {
             continue;
         }
-        if c == '\n' {
+        if g == "\n" || g == "\r\n" {
             flush_word(pieces, &mut word, style);
             pieces.push(Piece::Break);
-        } else if c.is_whitespace() {
+        } else if g == " " {
             flush_word(pieces, &mut word, style);
             match pieces.last_mut() {
                 Some(Piece::Text {
                     text: last,
                     style: last_style,
-                }) if *last_style == style => last.push(' '),
+                }) if *last_style == style && !last.ends_with('\t') => last.push(' '),
                 _ => pieces.push(Piece::Text {
                     text: " ".to_string(),
                     style,
                 }),
             }
-        } else if is_cjk_wide(c)
-            || (is_no_end(c) && !matches!(c, '"' | '\''))
-            || (is_no_start(c) && !matches!(c, '"' | '\'' | '.' | ':' | '-'))
-        {
+        } else if g == "\t" {
             flush_word(pieces, &mut word, style);
             pieces.push(Piece::Text {
-                text: c.to_string(),
+                text: "\t".to_string(),
+                style,
+            });
+        } else if g.chars().count() == 1 {
+            let c = g.chars().next().unwrap();
+            if is_cjk_wide(c)
+                || is_breakable_emoji_grapheme(g)
+                || (is_no_end(c) && !matches!(c, '"' | '\''))
+                || (is_no_start(c) && !matches!(c, '"' | '\'' | '.' | ':' | '-'))
+            {
+                flush_word(pieces, &mut word, style);
+                pieces.push(Piece::Text {
+                    text: g.to_string(),
+                    style,
+                });
+            } else {
+                // Preserves NBSP (U+00A0), ZWSP (U+200B), and word characters verbatim.
+                word.push_str(g);
+            }
+        } else if is_breakable_emoji_grapheme(g) {
+            // Keep multi-scalar emoji clusters (ZWJ, skin-tone, flag, VS, keycap)
+            // intact as standalone indivisible grapheme tokens so narrow columns wrap
+            // between clusters without ever splitting inside a cluster.
+            flush_word(pieces, &mut word, style);
+            pieces.push(Piece::Text {
+                text: g.to_string(),
                 style,
             });
         } else {
-            word.push(c);
+            // Combining-mark graphemes (e.g. `e\u{301}`, `a\u{308}\u{301}`) stay attached to the word.
+            word.push_str(g);
         }
     }
     flush_word(pieces, &mut word, style);
@@ -424,11 +475,15 @@ impl Line {
         Self::default()
     }
 
-    /// Approximate display character count of non-whitespace content on this line.
+    /// Approximate display grapheme count of non-whitespace content on this line.
     fn content_char_count(&self) -> usize {
         self.pieces
             .iter()
-            .map(|(s, _)| s.chars().filter(|c| !c.is_whitespace()).count())
+            .map(|(s, _)| {
+                s.graphemes(true)
+                    .filter(|g| !g.chars().all(char::is_whitespace))
+                    .count()
+            })
             .sum::<usize>()
             + self.formulas.len() * 3
     }
@@ -694,10 +749,13 @@ fn hard_split(
     current: &mut Line,
 ) -> io::Result<()> {
     let spec = base.with_style(style);
-    for c in text.chars() {
-        let piece = c.to_string();
+    for g in text.graphemes(true) {
+        let piece = g.to_string();
         let width = measurer.width(&piece, spec)?;
-        let forbid_start = !matches!(c, '"' | '\'') && is_no_start(c);
+        let forbid_start = g
+            .chars()
+            .next()
+            .is_some_and(|c| !matches!(c, '"' | '\'') && is_no_start(c));
         if !current.is_empty_content()
             && !forbid_start
             && (current.width + width) * WIDTH_SAFETY > available
@@ -880,6 +938,36 @@ mod tests {
         assert!(lines.len() > 1);
         for line in &lines {
             assert!(line.width <= 100.0);
+        }
+    }
+
+    #[test]
+    fn narrow_column_wrap_never_splits_combining_emoji_or_collapses_nbsp_tab() {
+        let mut measurer = Measurer::new(system_fontdb());
+        let text = "e\u{0301}a\u{0308}\u{0301}👨\u{200D}👩\u{200D}👧\u{200D}👦👍🏽🇨🇳✈\u{FE0E}✈\u{FE0F}1\u{FE0F}\u{20E3}X\u{00A0}Y\tZ";
+        let expected_clusters: Vec<&str> = text.graphemes(true).collect();
+        let inlines = [Inline::Text {
+            text: text.to_string(),
+            style: Style::default(),
+        }];
+        for avail in [8.0, 14.0, 24.0, 48.0] {
+            let lines = wrap_pieces(&tokenize(&inlines), FontSpec::body(), avail, &mut measurer)
+                .expect("narrow wrap");
+            assert!(lines.len() >= 2, "must wrap at avail={avail}");
+            let mut got_clusters: Vec<String> = Vec::new();
+            for line in &lines {
+                let s: String = line.pieces.iter().map(|(t, _)| t.as_str()).collect();
+                // Verify each wrapped line starts and ends on whole grapheme cluster boundaries
+                // (never slicing inside combining marks, ZWJ, skin-tone, flags, VS, or keycaps).
+                for g in s.graphemes(true) {
+                    got_clusters.push(g.to_owned());
+                }
+            }
+            let got_refs: Vec<&str> = got_clusters.iter().map(String::as_str).collect();
+            assert_eq!(
+                got_refs, expected_clusters,
+                "narrow wrap at avail={avail} altered or split grapheme clusters"
+            );
         }
     }
 }

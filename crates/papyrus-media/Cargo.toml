@@ -14,6 +14,10 @@ flate2 = "1.1.11"
 crc32fast = "1.5.6"
 ttf-parser = "0.25.1"
 subsetter = "0.2.6"
+rustybuzz = "0.20.1"
+unicode-bidi = "0.3.18"
+unicode-script = "0.5.9"
+unicode-segmentation.workspace = true
 papyrus-config = { path = "../papyrus-config" }
 resvg = "=0.46.0"
 pulldown-cmark = { workspace = true, features = ["html"] }

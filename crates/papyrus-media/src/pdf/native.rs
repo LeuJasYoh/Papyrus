@@ -19,6 +19,8 @@ use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use resvg::usvg::fontdb;
 use subsetter::GlyphRemapper;
+use unicode_bidi::BidiInfo;
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::parse::{Script, Style};
 use super::text::FontSpec;
@@ -427,17 +429,36 @@ impl LoadedFont {
         found
     }
 
-    /// Emit `ch` in this font: deduplicate its outline via `GlyphRemapper` and allocate
-    /// a distinct PDF CID for `(subset_gid, ch)` so homoglyphs sharing a GID never alias.
-    fn emit_char(&mut self, ch: char) -> io::Result<Option<(u16, f32)>> {
-        let Some((orig_gid, w_1000, adv_em)) = self.lookup_orig_glyph_cached(ch) else {
-            return Ok(None);
-        };
+    /// Emit a pre-shaped glyph `(orig_gid, shaped_adv_units)` mapped to `unicode_text`.
+    /// Deduplicates glyph outlines via `GlyphRemapper` while allocating a distinct PDF CID
+    /// for `(subset_gid, unicode_text)` so homoglyphs sharing a GID never alias.
+    fn emit_shaped_glyph(
+        &mut self,
+        orig_gid: u16,
+        unicode: &str,
+        adv_units: i32,
+    ) -> io::Result<u16> {
         let subset_gid = self.remapper.remap(orig_gid);
-        let mut buf = [0u8; 4];
-        let text = ch.encode_utf8(&mut buf);
-        let cid = self.cids.allocate(subset_gid, text, w_1000)?;
-        Ok(Some((cid, adv_em)))
+        let w_1000 = ((f64::from(adv_units.max(0)) * 1000.0) / f64::from(self.units_per_em))
+            .round()
+            .clamp(0.0, 65535.0) as u16;
+        self.cids.allocate(subset_gid, unicode, w_1000)
+    }
+
+    /// True when every significant (non-joiner/non-variation-selector) scalar in `cluster`
+    /// has a non-`.notdef` glyph in this font's cmap.
+    fn covers_cluster_readonly(&self, cluster: &str) -> bool {
+        let mut saw_sig = false;
+        for ch in cluster.chars() {
+            if is_cmap_ignorable(ch) {
+                continue;
+            }
+            saw_sig = true;
+            if self.lookup_orig_glyph_readonly(ch).is_none() {
+                return false;
+            }
+        }
+        saw_sig
     }
 
     /// Emit a zero-width invisible glyph (e.g. U+200B ZWSP) preserving its Unicode scalar
@@ -456,11 +477,9 @@ impl LoadedFont {
         Ok((cid, 0.0))
     }
 
-    /// Emit a fallback `.notdef` glyph (subset GID 0) while preserving `ch` in `/ToUnicode`
+    /// Emit a fallback `.notdef` glyph (subset GID 0) while preserving `text` in `/ToUnicode`
     /// and marking this font as referenced so the PDF always declares its `/F{idx}` resource.
-    fn emit_missing_char(&mut self, ch: char) -> io::Result<(u16, f32)> {
-        let mut buf = [0u8; 4];
-        let text = ch.encode_utf8(&mut buf);
+    fn emit_missing_text(&mut self, text: &str) -> io::Result<(u16, f32)> {
         let cid = self.cids.allocate(0, text, self.notdef_w_1000)?;
         let adv_em = f32::from(self.notdef_w_1000) / 1000.0;
         Ok((cid, adv_em))
@@ -471,24 +490,142 @@ impl LoadedFont {
     }
 }
 
-struct FontRegistry {
+/// Format/joiner/variation-selector scalars that do not require an explicit cmap entry
+/// of their own when checking whether a font covers a grapheme cluster.
+fn is_cmap_ignorable(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FE0E}' | '\u{FE0F}' | '\u{FEFF}'
+    )
+}
+
+fn cluster_wants_emoji_font(cluster: &str) -> bool {
+    if cluster.contains('\u{FE0E}') {
+        return false;
+    }
+    if cluster.contains('\u{FE0F}') || cluster.contains('\u{200D}') || cluster.contains('\u{20E3}')
+    {
+        return true;
+    }
+    cluster.chars().any(|c| {
+        let u = c as u32;
+        (0x1F1E6..=0x1F1FF).contains(&u) || (0x1F300..=0x1FAFF).contains(&u)
+    })
+}
+
+fn cluster_has_combining_mark(cluster: &str) -> bool {
+    cluster.chars().skip(1).any(|c| {
+        matches!(
+            c as u32,
+            0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F
+        )
+    })
+}
+
+fn split_text_across_glyphs(text: &str, glyph_count: usize) -> Vec<&str> {
+    if glyph_count == 0 {
+        return Vec::new();
+    }
+    if glyph_count == 1 {
+        return vec![text];
+    }
+    let char_starts: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    let mut out = Vec::with_capacity(glyph_count);
+    if char_starts.len() >= glyph_count {
+        for g in 0..glyph_count {
+            let start = char_starts[g];
+            let end = if g + 1 < glyph_count {
+                char_starts[g + 1]
+            } else {
+                text.len()
+            };
+            out.push(&text[start..end]);
+        }
+    } else {
+        out.push(text);
+        out.extend(std::iter::repeat_n("", glyph_count - 1));
+    }
+    out
+}
+
+fn is_embeddable_face(face: &ttf_parser::Face<'_>) -> bool {
+    if face.tables().glyf.is_none() {
+        return false;
+    }
+    !matches!(
+        face.permissions(),
+        Some(ttf_parser::Permissions::Restricted)
+    )
+}
+
+#[derive(Clone)]
+struct DbCandidate {
+    id: fontdb::ID,
+    weight: fontdb::Weight,
+    style: fontdb::Style,
+    is_emoji: bool,
+    is_symbol: bool,
+}
+
+struct FontRegistry<'a> {
+    db: &'a fontdb::Database,
     /// Deduplicated TrueType faces loaded from `fontdb`.
     fonts: Vec<LoadedFont>,
+    /// Whether `fonts[i]` is an emoji-oriented face (e.g. Segoe UI Emoji).
+    font_is_emoji: Vec<bool>,
     /// `(fontdb::ID) -> index in self.fonts`.
     by_db_id: HashMap<fontdb::ID, usize>,
     /// Resolved `FontSlot -> index in self.fonts`.
     slots: HashMap<FontSlot, usize>,
-    /// Ordered fallback indices for missing glyphs (CJK + Symbol).
+    /// Ordered static fallback indices for missing glyphs (CJK + Symbol).
     fallback_chain: Vec<usize>,
+    /// System faces dynamically discovered from `fontdb` during this export.
+    dynamic_fallbacks: Vec<usize>,
+    /// Pre-filtered list of candidate faces in `fontdb` (excluding decorative dingbats).
+    db_candidates: Vec<DbCandidate>,
+    /// Cache: `(cluster_string, style_key) -> Option<font_idx>`.
+    cluster_cache: HashMap<(String, u8), Option<usize>>,
 }
 
-impl FontRegistry {
-    fn new(db: &fontdb::Database) -> Option<Self> {
+impl<'a> FontRegistry<'a> {
+    fn new(db: &'a fontdb::Database) -> Option<Self> {
+        let mut db_candidates = Vec::new();
+        for face in db.faces() {
+            let fam_lower = face
+                .families
+                .first()
+                .map(|(name, _)| name.to_ascii_lowercase())
+                .unwrap_or_default();
+            let is_dingbat = fam_lower.contains("wingdings")
+                || fam_lower.contains("webdings")
+                || fam_lower.contains("marlett")
+                || fam_lower.contains("mdl2")
+                || fam_lower.contains("fluent icons")
+                || fam_lower.contains("bookshelf symbol");
+            if is_dingbat {
+                continue;
+            }
+            let is_emoji = fam_lower.contains("emoji");
+            let is_symbol = is_emoji || fam_lower.contains("symbol");
+            db_candidates.push(DbCandidate {
+                id: face.id,
+                weight: face.weight,
+                style: face.style,
+                is_emoji,
+                is_symbol,
+            });
+        }
+
         let mut reg = Self {
+            db,
             fonts: Vec::new(),
+            font_is_emoji: Vec::new(),
             by_db_id: HashMap::new(),
             slots: HashMap::new(),
             fallback_chain: Vec::new(),
+            dynamic_fallbacks: Vec::new(),
+            db_candidates,
+            cluster_cache: HashMap::new(),
         };
         for slot in [
             FontSlot::SansRegular,
@@ -500,11 +637,11 @@ impl FontRegistry {
             FontSlot::MonoItalic,
             FontSlot::Symbol,
         ] {
-            if let Some(idx) = reg.resolve_slot(db, slot) {
+            if let Some(idx) = reg.resolve_slot(slot) {
                 reg.slots.insert(slot, idx);
             }
         }
-        // Fallback chain: SansRegular -> SerifRegular -> Symbol -> any loaded face.
+        // Fallback chain: SansRegular -> SerifRegular -> Symbol -> SansBold.
         for slot in [
             FontSlot::SansRegular,
             FontSlot::SerifRegular,
@@ -519,8 +656,9 @@ impl FontRegistry {
         }
         if reg.fonts.is_empty() {
             // Last-resort scan for any embeddable TrueType face in the system DB.
-            for face_info in db.faces() {
-                if let Some(idx) = reg.load_face_id(db, face_info.id) {
+            let ids: Vec<fontdb::ID> = reg.db_candidates.iter().map(|c| c.id).collect();
+            for id in ids {
+                if let Some(idx) = reg.load_face_id(id) {
                     reg.slots.insert(FontSlot::SansRegular, idx);
                     reg.fallback_chain.push(idx);
                     break;
@@ -530,7 +668,7 @@ impl FontRegistry {
         (!reg.fonts.is_empty()).then_some(reg)
     }
 
-    fn resolve_slot(&mut self, db: &fontdb::Database, slot: FontSlot) -> Option<usize> {
+    fn resolve_slot(&mut self, slot: FontSlot) -> Option<usize> {
         let (families, weight, style) = slot.query_candidates();
         for &family in families {
             let query = fontdb::Query {
@@ -539,8 +677,8 @@ impl FontRegistry {
                 stretch: fontdb::Stretch::Normal,
                 style,
             };
-            if let Some(id) = db.query(&query)
-                && let Some(idx) = self.load_face_id(db, id)
+            if let Some(id) = self.db.query(&query)
+                && let Some(idx) = self.load_face_id(id)
             {
                 return Some(idx);
             }
@@ -548,34 +686,200 @@ impl FontRegistry {
         None
     }
 
-    fn load_face_id(&mut self, db: &fontdb::Database, id: fontdb::ID) -> Option<usize> {
+    fn load_face_id(&mut self, id: fontdb::ID) -> Option<usize> {
         if let Some(&idx) = self.by_db_id.get(&id) {
             return Some(idx);
         }
-        let loaded = db
+        let is_emoji = self
+            .db
+            .face(id)
+            .and_then(|f| f.families.first())
+            .is_some_and(|(name, _)| name.to_ascii_lowercase().contains("emoji"));
+        let loaded = self
+            .db
             .with_face_data(id, |bytes, face_index| {
+                let parsed = ttf_parser::Face::parse(bytes, face_index).ok()?;
+                if !is_embeddable_face(&parsed) {
+                    return None;
+                }
                 LoadedFont::from_bytes(bytes.to_vec(), face_index, self.fonts.len())
             })
             .flatten()?;
         let idx = self.fonts.len();
         self.fonts.push(loaded);
+        self.font_is_emoji.push(is_emoji);
         self.by_db_id.insert(id, idx);
         Some(idx)
     }
 
-    /// Pure read-only measurement of `ch` advance in em without allocating CIDs or mutating fonts.
+    fn primary_index(&self, spec: FontSpec) -> usize {
+        let primary_slot = FontSlot::from_spec(spec);
+        self.slots
+            .get(&primary_slot)
+            .copied()
+            .or_else(|| self.fallback_chain.first().copied())
+            .unwrap_or(0)
+    }
+
+    fn style_key(spec: FontSpec) -> u8 {
+        u8::from(spec.bold)
+            | (u8::from(spec.italic) << 1)
+            | (u8::from(spec.mono) << 2)
+            | (u8::from(spec.serif) << 3)
+    }
+
+    /// Resolve the best embeddable TrueType font covering the complete grapheme cluster
+    /// `cluster`, prioritizing requested style/family, then previously loaded dynamic
+    /// fallbacks, then scanning system `fontdb` faces by weight/style/emoji suitability
+    /// and actual TrueType cmap coverage. Returns `None` if no installed embeddable font
+    /// covers the cluster.
+    fn resolve_cluster_font(&mut self, cluster: &str, spec: FontSpec) -> Option<usize> {
+        let sk = Self::style_key(spec);
+        let cache_key = (cluster.to_owned(), sk);
+        if let Some(&cached) = self.cluster_cache.get(&cache_key) {
+            return cached;
+        }
+        let found = self.resolve_cluster_font_uncached(cluster, spec);
+        self.cluster_cache.insert(cache_key, found);
+        found
+    }
+
+    fn resolve_cluster_font_uncached(&mut self, cluster: &str, spec: FontSpec) -> Option<usize> {
+        let wants_emoji = cluster_wants_emoji_font(cluster);
+        let has_combining = cluster_has_combining_mark(cluster);
+        let symbol_idx = self.slots.get(&FontSlot::Symbol).copied();
+        let primary_idx = self.primary_index(spec);
+
+        if !wants_emoji {
+            if self.fonts[primary_idx].covers_cluster_readonly(cluster) {
+                return Some(primary_idx);
+            }
+            if spec.bold
+                && let Some(&sb_idx) = self.slots.get(&FontSlot::SansBold)
+                && sb_idx != primary_idx
+                && self.fonts[sb_idx].covers_cluster_readonly(cluster)
+            {
+                return Some(sb_idx);
+            }
+            for &idx in &self.fallback_chain {
+                // Defer `Symbol` when resolving Latin/prose combining marks so dynamic
+                // prose fonts with full GPOS mark stacking (e.g. Arial/Segoe UI) win first.
+                if has_combining && symbol_idx == Some(idx) {
+                    continue;
+                }
+                if idx != primary_idx && self.fonts[idx].covers_cluster_readonly(cluster) {
+                    return Some(idx);
+                }
+            }
+        }
+
+        // Check already-loaded dynamic fallbacks (emoji first when emoji requested).
+        for pass in 0..2 {
+            let match_emoji = (pass == 0) == wants_emoji;
+            for &idx in &self.dynamic_fallbacks {
+                if self.font_is_emoji[idx] == match_emoji
+                    && self.fonts[idx].covers_cluster_readonly(cluster)
+                {
+                    return Some(idx);
+                }
+            }
+        }
+
+        // Dynamic system `fontdb` scan: match weight/style & emoji suitability without
+        // cloning bytes until an embeddable face actually covers the complete cluster.
+        let sig_chars: Vec<char> = cluster.chars().filter(|&c| !is_cmap_ignorable(c)).collect();
+        if sig_chars.is_empty() {
+            return Some(primary_idx);
+        }
+
+        let target_weight = if spec.bold {
+            fontdb::Weight::BOLD
+        } else {
+            fontdb::Weight::NORMAL
+        };
+        let target_style = if spec.italic {
+            fontdb::Style::Italic
+        } else {
+            fontdb::Style::Normal
+        };
+
+        let mut best: Option<(i32, fontdb::ID)> = None;
+        for cand in &self.db_candidates {
+            if self.by_db_id.contains_key(&cand.id) {
+                continue;
+            }
+            let mut score = 0i32;
+            if wants_emoji {
+                if cand.is_emoji {
+                    score += 1000;
+                } else if cand.is_symbol {
+                    score += 300;
+                }
+            } else if cand.is_emoji {
+                score -= 400;
+            } else if cand.is_symbol {
+                score -= 100;
+            }
+            let weight_diff = (i32::from(cand.weight.0) - i32::from(target_weight.0)).abs();
+            score -= weight_diff / 25;
+            if cand.style == target_style {
+                score += 60;
+            } else if cand.style == fontdb::Style::Normal {
+                score += 20;
+            }
+
+            if let Some((best_score, _)) = best
+                && score <= best_score
+            {
+                continue;
+            }
+
+            let covers = self
+                .db
+                .with_face_data(cand.id, |bytes, face_idx| {
+                    let face = ttf_parser::Face::parse(bytes, face_idx).ok()?;
+                    if !is_embeddable_face(&face) {
+                        return Some(false);
+                    }
+                    let all_ok = sig_chars
+                        .iter()
+                        .all(|&ch| face.glyph_index(ch).is_some_and(|g| g.0 != 0));
+                    Some(all_ok)
+                })
+                .flatten()
+                .unwrap_or(false);
+
+            if covers {
+                best = Some((score, cand.id));
+                if (wants_emoji && score >= 1000) || (!wants_emoji && score >= 50) {
+                    break;
+                }
+            }
+        }
+
+        if let Some((_, id)) = best
+            && let Some(idx) = self.load_face_id(id)
+        {
+            if !self.dynamic_fallbacks.contains(&idx) {
+                self.dynamic_fallbacks.push(idx);
+            }
+            return Some(idx);
+        }
+
+        // Last resort: allow Symbol / static fallback fonts if no prose dynamic font covered it.
+        self.fallback_chain
+            .iter()
+            .find(|&&idx| self.fonts[idx].covers_cluster_readonly(cluster))
+            .copied()
+    }
+
+    /// Pure read-only measurement of a single character advance in em without allocating
+    /// CIDs or mutating fonts.
     fn measure_char_advance(&self, ch: char, spec: FontSpec) -> f32 {
         if matches!(ch, '\u{200B}' | '\u{FEFF}') {
             return 0.0;
         }
-        let primary_slot = FontSlot::from_spec(spec);
-        let primary_idx = self
-            .slots
-            .get(&primary_slot)
-            .copied()
-            .or_else(|| self.fallback_chain.first().copied())
-            .unwrap_or(0);
-
+        let primary_idx = self.primary_index(spec);
         if let Some((_, _, adv)) = self.fonts[primary_idx].lookup_orig_glyph_readonly(ch) {
             return adv;
         }
@@ -586,7 +890,11 @@ impl FontRegistry {
         {
             return adv;
         }
-        for &idx in &self.fallback_chain {
+        for &idx in self
+            .fallback_chain
+            .iter()
+            .chain(self.dynamic_fallbacks.iter())
+        {
             if idx == primary_idx {
                 continue;
             }
@@ -595,59 +903,6 @@ impl FontRegistry {
             }
         }
         f32::from(self.fonts[primary_idx].notdef_w_1000) / 1000.0
-    }
-
-    /// Resolve and emit a single character for `spec` into `(font_idx, pdf_cid, advance_em, faux_bold, faux_italic)`.
-    fn emit_char(&mut self, ch: char, spec: FontSpec) -> io::Result<(usize, u16, f32, bool, bool)> {
-        let primary_slot = FontSlot::from_spec(spec);
-        let primary_idx = self
-            .slots
-            .get(&primary_slot)
-            .copied()
-            .or_else(|| self.fallback_chain.first().copied())
-            .unwrap_or(0);
-
-        // Preserve explicit zero-width characters (e.g. ZWSP) with zero advance and exact ToUnicode.
-        if ch == '\u{200B}' {
-            let (cid, adv) = self.fonts[primary_idx].emit_zero_width_char(ch)?;
-            return Ok((primary_idx, cid, adv, false, false));
-        }
-
-        // Try primary font first.
-        if let Some((cid, adv)) = self.fonts[primary_idx].emit_char(ch)? {
-            let fb = spec.bold && !self.fonts[primary_idx].is_bold;
-            let fi = spec.italic && !self.fonts[primary_idx].is_italic;
-            return Ok((primary_idx, cid, adv, fb, fi));
-        }
-
-        // For bold non-mono runs where primary lacked the char, try SansBold before regular fallbacks.
-        if spec.bold
-            && let Some(&sb_idx) = self.slots.get(&FontSlot::SansBold)
-            && sb_idx != primary_idx
-            && let Some((cid, adv)) = self.fonts[sb_idx].emit_char(ch)?
-        {
-            let fb = !self.fonts[sb_idx].is_bold;
-            let fi = spec.italic && !self.fonts[sb_idx].is_italic;
-            return Ok((sb_idx, cid, adv, fb, fi));
-        }
-
-        // Walk fallback chain (handles CJK inside Consolas, symbols, etc.).
-        for i in 0..self.fallback_chain.len() {
-            let idx = self.fallback_chain[i];
-            if idx == primary_idx {
-                continue;
-            }
-            if let Some((cid, adv)) = self.fonts[idx].emit_char(ch)? {
-                let fb = spec.bold && !self.fonts[idx].is_bold;
-                let fi = spec.italic && !self.fonts[idx].is_italic;
-                return Ok((idx, cid, adv, fb, fi));
-            }
-        }
-
-        // Fallback `.notdef` in primary font: still allocates a distinct CID with exact ToUnicode
-        // and marks the font referenced so `/Resources` always declares `/F{primary_idx}`.
-        let (cid, adv) = self.fonts[primary_idx].emit_missing_char(ch)?;
-        Ok((primary_idx, cid, adv, false, false))
     }
 }
 
@@ -774,8 +1029,9 @@ where
                     segments,
                 } => {
                     let mut cursor_x = *x;
-                    for seg in segments {
-                        match seg {
+                    let mut idx = 0usize;
+                    while idx < segments.len() {
+                        match &segments[idx] {
                             LineSegment::Formula {
                                 offset_x,
                                 top_y,
@@ -795,49 +1051,27 @@ where
                                     "q {width:.2} 0 0 {height:.2} {left:.2} {py:.2} cm /{im_name} Do Q\n"
                                 ));
                                 cursor_x = left + width;
+                                idx += 1;
                             }
-                            LineSegment::Text { text, style } => {
-                                let spec = base.with_style(*style);
-                                let run_rgb = if let Some(hex) = style.color {
-                                    parse_hex_rgb(hex)
-                                } else if style.highlight {
-                                    parse_hex_rgb("#854D0E")
-                                } else {
-                                    *rgb
-                                };
-                                let eff_baseline = match style.script {
-                                    Some(Script::Super) => baseline - base.size * 0.34,
-                                    Some(Script::Sub) => baseline + base.size * 0.22,
-                                    None => *baseline,
-                                };
-                                let run_start_x = cursor_x;
-                                let advance = emit_text_run(
+                            LineSegment::Text { .. } => {
+                                let start_idx = idx;
+                                while idx < segments.len()
+                                    && matches!(segments[idx], LineSegment::Text { .. })
+                                {
+                                    idx += 1;
+                                }
+                                let advance = emit_styled_text_span(
                                     &mut stream,
                                     &mut fonts,
                                     &mut page_fonts,
-                                    text,
-                                    run_start_x,
-                                    page_h - eff_baseline,
-                                    spec,
-                                    run_rgb,
+                                    &segments[start_idx..idx],
+                                    cursor_x,
+                                    *baseline,
+                                    page_h,
+                                    *base,
+                                    *rgb,
                                 )?;
                                 cursor_x += advance;
-                                if style.underline && advance > 0.2 {
-                                    let uy = page_h - (eff_baseline + spec.size * 0.14);
-                                    let lw = (spec.size * 0.065).max(0.45);
-                                    let (r, g, b) = rgb_f32(run_rgb);
-                                    stream.push_str(&format!(
-                                        "{lw:.2} w {r:.4} {g:.4} {b:.4} RG {run_start_x:.2} {uy:.2} m {cursor_x:.2} {uy:.2} l S\n"
-                                    ));
-                                }
-                                if style.strike && advance > 0.2 {
-                                    let sy = page_h - (eff_baseline - spec.size * 0.28);
-                                    let lw = (spec.size * 0.065).max(0.45);
-                                    let (r, g, b) = rgb_f32(run_rgb);
-                                    stream.push_str(&format!(
-                                        "{lw:.2} w {r:.4} {g:.4} {b:.4} RG {run_start_x:.2} {sy:.2} m {cursor_x:.2} {sy:.2} l S\n"
-                                    ));
-                                }
                             }
                         }
                     }
@@ -973,7 +1207,7 @@ fn rgb_f32(rgb: [u8; 3]) -> (f32, f32, f32) {
     )
 }
 
-fn measure_text_run_width(fonts: &FontRegistry, text: &str, spec: FontSpec) -> f32 {
+fn measure_text_run_width(fonts: &FontRegistry<'_>, text: &str, spec: FontSpec) -> f32 {
     let mut total = 0.0f32;
     for ch in text.chars() {
         if ch == '\u{FEFF}' || (ch.is_control() && ch != '\t') {
@@ -989,12 +1223,150 @@ fn measure_text_run_width(fonts: &FontRegistry, text: &str, spec: FontSpec) -> f
     total
 }
 
-/// Emit one or more contiguous same-font PDF text runs (`BT ... <HHHH> Tj ET`),
-/// returning the total horizontal advance in PDF points.
+fn encode_utf16be_hex_with_bom(text: &str) -> String {
+    let mut out = String::with_capacity(4 + text.len() * 4);
+    out.push_str("FEFF");
+    for unit in text.encode_utf16() {
+        out.push_str(&format!("{unit:04X}"));
+    }
+    out
+}
+
+/// Emit a contiguous sequence of `LineSegment::Text` with full UAX #9 Bidi reordering
+/// across segment boundaries, complete-grapheme-cluster font fallback, and `rustybuzz`
+/// OpenType shaping (`GSUB`/`GPOS`).
+#[allow(clippy::too_many_arguments)]
+fn emit_styled_text_span(
+    stream: &mut String,
+    fonts: &mut FontRegistry<'_>,
+    page_fonts: &mut Vec<usize>,
+    segments: &[LineSegment],
+    start_x: f32,
+    baseline: f32,
+    page_h: f32,
+    base: FontSpec,
+    default_rgb: [u8; 3],
+) -> io::Result<f32> {
+    struct StyleSpan {
+        byte_range: std::ops::Range<usize>,
+        style: Style,
+    }
+
+    let mut full_text = String::new();
+    let mut spans: Vec<StyleSpan> = Vec::with_capacity(segments.len());
+    for seg in segments {
+        if let LineSegment::Text { text, style } = seg {
+            if text.is_empty() {
+                continue;
+            }
+            let start = full_text.len();
+            full_text.push_str(text);
+            let end = full_text.len();
+            if let Some(last) = spans.last_mut()
+                && last.style == *style
+            {
+                last.byte_range.end = end;
+            } else {
+                spans.push(StyleSpan {
+                    byte_range: start..end,
+                    style: *style,
+                });
+            }
+        }
+    }
+    if full_text.is_empty() {
+        return Ok(0.0);
+    }
+
+    let bidi = BidiInfo::new(&full_text, None);
+    let mut cursor_x = start_x;
+    for para in &bidi.paragraphs {
+        let (levels, visual_runs) = bidi.visual_runs(para, para.range.clone());
+        let any_rtl = visual_runs.iter().any(|r| levels[r.start].is_rtl());
+
+        // Render every visual piece at its exact UAX #9 visual X coordinate; when a line
+        // contains RTL runs, emit the positioned pieces in logical byte order so PDF text
+        // extractors preserve logical reading order while glyphs stay at true visual X.
+        let mut rendered_pieces: Vec<(usize, String)> = Vec::new();
+        for run_range in visual_runs {
+            let is_rtl = levels[run_range.start].is_rtl();
+            let mut styled_pieces: Vec<(std::ops::Range<usize>, Style)> = Vec::new();
+            for sp in &spans {
+                let s = run_range.start.max(sp.byte_range.start);
+                let e = run_range.end.min(sp.byte_range.end);
+                if s < e {
+                    styled_pieces.push((s..e, sp.style));
+                }
+            }
+            if is_rtl {
+                styled_pieces.reverse();
+            }
+
+            for (piece_range, style) in styled_pieces {
+                let spec = base.with_style(style);
+                let run_rgb = if let Some(hex) = style.color {
+                    parse_hex_rgb(hex)
+                } else if style.highlight {
+                    parse_hex_rgb("#854D0E")
+                } else {
+                    default_rgb
+                };
+                let eff_baseline = match style.script {
+                    Some(Script::Super) => baseline - base.size * 0.34,
+                    Some(Script::Sub) => baseline + base.size * 0.22,
+                    None => baseline,
+                };
+                let piece_start_x = cursor_x;
+                let logical_start = piece_range.start;
+                let mut piece_buf = String::new();
+                let adv = emit_shaped_run(
+                    &mut piece_buf,
+                    fonts,
+                    page_fonts,
+                    &full_text[piece_range],
+                    piece_start_x,
+                    page_h - eff_baseline,
+                    spec,
+                    run_rgb,
+                    is_rtl,
+                    true,
+                )?;
+                cursor_x += adv;
+                if style.underline && adv > 0.2 {
+                    let uy = page_h - (eff_baseline + spec.size * 0.14);
+                    let lw = (spec.size * 0.065).max(0.45);
+                    let (r, g, b) = rgb_f32(run_rgb);
+                    piece_buf.push_str(&format!(
+                        "{lw:.2} w {r:.4} {g:.4} {b:.4} RG {piece_start_x:.2} {uy:.2} m {cursor_x:.2} {uy:.2} l S\n"
+                    ));
+                }
+                if style.strike && adv > 0.2 {
+                    let sy = page_h - (eff_baseline - spec.size * 0.28);
+                    let lw = (spec.size * 0.065).max(0.45);
+                    let (r, g, b) = rgb_f32(run_rgb);
+                    piece_buf.push_str(&format!(
+                        "{lw:.2} w {r:.4} {g:.4} {b:.4} RG {piece_start_x:.2} {sy:.2} m {cursor_x:.2} {sy:.2} l S\n"
+                    ));
+                }
+                rendered_pieces.push((logical_start, piece_buf));
+            }
+        }
+        if any_rtl {
+            rendered_pieces.sort_by_key(|(start, _)| *start);
+        }
+        for (_, buf) in rendered_pieces {
+            stream.push_str(&buf);
+        }
+    }
+    Ok(cursor_x - start_x)
+}
+
+/// Emit a single-style text string (used by `AnchoredText` such as equation numbers/footers)
+/// using full Bidi + cluster font fallback + `rustybuzz` shaping.
 #[allow(clippy::too_many_arguments)]
 fn emit_text_run(
     stream: &mut String,
-    fonts: &mut FontRegistry,
+    fonts: &mut FontRegistry<'_>,
     page_fonts: &mut Vec<usize>,
     text: &str,
     start_x: f32,
@@ -1002,92 +1374,490 @@ fn emit_text_run(
     spec: FontSpec,
     rgb: [u8; 3],
 ) -> io::Result<f32> {
-    struct CidBatch {
-        font_idx: usize,
-        faux_bold: bool,
-        faux_italic: bool,
-        x: f32,
-        cids: Vec<u16>,
+    if text.is_empty() {
+        return Ok(0.0);
     }
-
-    let mut batches: Vec<CidBatch> = Vec::new();
+    let bidi = BidiInfo::new(text, None);
     let mut cursor_x = start_x;
-    for ch in text.chars() {
-        if ch == '\u{FEFF}' || (ch.is_control() && ch != '\t') {
+    for para in &bidi.paragraphs {
+        let (levels, visual_runs) = bidi.visual_runs(para, para.range.clone());
+        let any_rtl = visual_runs.iter().any(|r| levels[r.start].is_rtl());
+        let mut rendered_pieces: Vec<(usize, String)> = Vec::new();
+        for run_range in visual_runs {
+            let is_rtl = levels[run_range.start].is_rtl();
+            let logical_start = run_range.start;
+            let mut piece_buf = String::new();
+            cursor_x += emit_shaped_run(
+                &mut piece_buf,
+                fonts,
+                page_fonts,
+                &text[run_range],
+                cursor_x,
+                pdf_baseline_y,
+                spec,
+                rgb,
+                is_rtl,
+                true,
+            )?;
+            rendered_pieces.push((logical_start, piece_buf));
+        }
+        if any_rtl {
+            rendered_pieces.sort_by_key(|(start, _)| *start);
+        }
+        for (_, buf) in rendered_pieces {
+            stream.push_str(&buf);
+        }
+    }
+    Ok(cursor_x - start_x)
+}
+
+enum ResolvedCluster {
+    Tab,
+    ZeroWidth(char),
+    Shaped { font_idx: usize, text: String },
+    Missing { font_idx: usize, text: String },
+}
+
+/// Partition `text` by complete grapheme clusters, group consecutive clusters sharing a
+/// resolved font, shape each homogeneous run with `rustybuzz`, and emit PDF text operators
+/// with exact glyph offsets and scoped `/ActualText` for complex clusters / RTL runs.
+#[allow(clippy::too_many_arguments)]
+fn emit_shaped_run(
+    stream: &mut String,
+    fonts: &mut FontRegistry<'_>,
+    page_fonts: &mut Vec<usize>,
+    text: &str,
+    start_x: f32,
+    pdf_baseline_y: f32,
+    spec: FontSpec,
+    rgb: [u8; 3],
+    is_rtl: bool,
+    allow_actual_text: bool,
+) -> io::Result<f32> {
+    let primary_idx = fonts.primary_index(spec);
+    let mut chunks: Vec<ResolvedCluster> = Vec::new();
+    for g in text.graphemes(true) {
+        if g == "\u{FEFF}" {
             continue;
         }
-        let (font_idx, cid, adv_em, faux_bold, faux_italic) = if ch == '\t' {
-            let primary_slot = FontSlot::from_spec(spec);
-            let primary_idx = fonts
-                .slots
-                .get(&primary_slot)
-                .copied()
-                .or_else(|| fonts.fallback_chain.first().copied())
-                .unwrap_or(0);
-            let space_info = fonts.fonts[primary_idx].lookup_orig_glyph_cached(' ');
-            let (subset_gid, w_1000, adv_em) = if let Some((orig, w, adv)) = space_info {
-                (
-                    fonts.fonts[primary_idx].remapper.remap(orig),
-                    w.saturating_mul(4),
-                    adv * 4.0,
-                )
-            } else {
-                (0, 1000, 1.0)
-            };
-            let cid = fonts.fonts[primary_idx]
-                .cids
-                .allocate(subset_gid, "\t", w_1000)?;
-            (primary_idx, cid, adv_em, false, false)
-        } else {
-            fonts.emit_char(ch, spec)?
-        };
-        if !page_fonts.contains(&font_idx) {
-            page_fonts.push(font_idx);
+        if g == "\t" {
+            chunks.push(ResolvedCluster::Tab);
+            continue;
         }
-        let can_append = batches.last().is_some_and(|b| {
-            b.font_idx == font_idx && b.faux_bold == faux_bold && b.faux_italic == faux_italic
-        });
-        if can_append {
-            batches.last_mut().expect("non-empty").cids.push(cid);
+        if g == "\u{200B}" {
+            chunks.push(ResolvedCluster::ZeroWidth('\u{200B}'));
+            continue;
+        }
+        if g.chars().all(|c| c.is_control() && c != '\t') {
+            continue;
+        }
+        if let Some(font_idx) = fonts.resolve_cluster_font(g, spec) {
+            if let Some(ResolvedCluster::Shaped {
+                font_idx: prev_idx,
+                text: prev_text,
+            }) = chunks.last_mut()
+                && *prev_idx == font_idx
+            {
+                prev_text.push_str(g);
+            } else {
+                chunks.push(ResolvedCluster::Shaped {
+                    font_idx,
+                    text: g.to_owned(),
+                });
+            }
         } else {
-            batches.push(CidBatch {
-                font_idx,
-                faux_bold,
-                faux_italic,
-                x: cursor_x,
-                cids: vec![cid],
+            chunks.push(ResolvedCluster::Missing {
+                font_idx: primary_idx,
+                text: g.to_owned(),
             });
         }
-        cursor_x += adv_em * spec.size;
     }
 
-    if batches.is_empty() {
+    if chunks.is_empty() {
         return Ok(0.0);
     }
 
-    let (r, g, b) = rgb_f32(rgb);
-    for batch in batches {
-        let slant = if batch.faux_italic { "0.21" } else { "0" };
+    // Inside an RTL run, distinct font chunks lay out visually right-to-left while we
+    // record each chunk's logical order index so emission preserves logical reading order.
+    let mut indexed_chunks: Vec<(usize, ResolvedCluster)> =
+        chunks.into_iter().enumerate().collect();
+    if is_rtl {
+        indexed_chunks.reverse();
+    }
+
+    let (r, g_col, b) = rgb_f32(rgb);
+    let mut cursor_x = start_x;
+    let mut rendered_chunks: Vec<(usize, String)> = Vec::with_capacity(indexed_chunks.len());
+    for (logical_idx, chunk) in indexed_chunks {
+        let mut chunk_buf = String::new();
+        match chunk {
+            ResolvedCluster::Tab => {
+                if !page_fonts.contains(&primary_idx) {
+                    page_fonts.push(primary_idx);
+                }
+                let space_info = fonts.fonts[primary_idx].lookup_orig_glyph_cached(' ');
+                let (subset_gid, w_1000, adv_em) = if let Some((orig, w, adv)) = space_info {
+                    (
+                        fonts.fonts[primary_idx].remapper.remap(orig),
+                        w.saturating_mul(4),
+                        adv * 4.0,
+                    )
+                } else {
+                    (0, 1000, 1.0)
+                };
+                let cid = fonts.fonts[primary_idx]
+                    .cids
+                    .allocate(subset_gid, "\t", w_1000)?;
+                write_cid_run_bt(
+                    &mut chunk_buf,
+                    primary_idx,
+                    spec.size,
+                    (r, g_col, b),
+                    false,
+                    false,
+                    cursor_x,
+                    pdf_baseline_y,
+                    &[cid],
+                );
+                cursor_x += adv_em * spec.size;
+            }
+            ResolvedCluster::ZeroWidth(ch) => {
+                if !page_fonts.contains(&primary_idx) {
+                    page_fonts.push(primary_idx);
+                }
+                let (cid, adv_em) = fonts.fonts[primary_idx].emit_zero_width_char(ch)?;
+                write_cid_run_bt(
+                    &mut chunk_buf,
+                    primary_idx,
+                    spec.size,
+                    (r, g_col, b),
+                    false,
+                    false,
+                    cursor_x,
+                    pdf_baseline_y,
+                    &[cid],
+                );
+                cursor_x += adv_em * spec.size;
+            }
+            ResolvedCluster::Missing {
+                font_idx,
+                text: missing,
+            } => {
+                if !page_fonts.contains(&font_idx) {
+                    page_fonts.push(font_idx);
+                }
+                let (cid, adv_em) = fonts.fonts[font_idx].emit_missing_text(&missing)?;
+                write_cid_run_bt(
+                    &mut chunk_buf,
+                    font_idx,
+                    spec.size,
+                    (r, g_col, b),
+                    false,
+                    false,
+                    cursor_x,
+                    pdf_baseline_y,
+                    &[cid],
+                );
+                cursor_x += adv_em * spec.size;
+            }
+            ResolvedCluster::Shaped {
+                font_idx,
+                text: run_text,
+            } => {
+                if !page_fonts.contains(&font_idx) {
+                    page_fonts.push(font_idx);
+                }
+                let adv = shape_and_emit_font_run(
+                    &mut chunk_buf,
+                    &mut fonts.fonts[font_idx],
+                    font_idx,
+                    &run_text,
+                    cursor_x,
+                    pdf_baseline_y,
+                    spec,
+                    (r, g_col, b),
+                    is_rtl,
+                    allow_actual_text,
+                )?;
+                cursor_x += adv;
+            }
+        }
+        rendered_chunks.push((logical_idx, chunk_buf));
+    }
+
+    if is_rtl {
+        rendered_chunks.sort_by_key(|(idx, _)| *idx);
+    }
+    for (_, buf) in rendered_chunks {
+        stream.push_str(&buf);
+    }
+
+    Ok(cursor_x - start_x)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_cid_run_bt(
+    stream: &mut String,
+    font_idx: usize,
+    size: f32,
+    rgb: (f32, f32, f32),
+    faux_bold: bool,
+    faux_italic: bool,
+    x: f32,
+    y: f32,
+    cids: &[u16],
+) {
+    let (r, g, b) = rgb;
+    let slant = if faux_italic { "0.21" } else { "0" };
+    stream.push_str("BT ");
+    stream.push_str(&format!("/F{font_idx} {size:.2} Tf "));
+    stream.push_str(&format!("{r:.4} {g:.4} {b:.4} rg "));
+    if faux_bold {
+        let sw = (size * 0.026).max(0.2);
+        stream.push_str(&format!("2 Tr {sw:.3} w {r:.4} {g:.4} {b:.4} RG "));
+    }
+    stream.push_str(&format!("1 0 {slant} 1 {x:.2} {y:.2} Tm <"));
+    for &cid in cids {
+        stream.push_str(&format!("{cid:04X}"));
+    }
+    stream.push_str("> Tj ");
+    if faux_bold {
+        stream.push_str("0 Tr ");
+    }
+    stream.push_str("ET\n");
+}
+
+/// Shape `run_text` with `rustybuzz` using `font`, emitting exact glyph positions and
+/// cluster-scoped `/ActualText` whenever a cluster expands to multiple glyphs or is RTL.
+#[allow(clippy::too_many_arguments)]
+fn shape_and_emit_font_run(
+    stream: &mut String,
+    font: &mut LoadedFont,
+    font_idx: usize,
+    run_text: &str,
+    start_x: f32,
+    pdf_baseline_y: f32,
+    spec: FontSpec,
+    rgb: (f32, f32, f32),
+    is_rtl: bool,
+    allow_actual_text: bool,
+) -> io::Result<f32> {
+    let Some(rb_face) = rustybuzz::Face::from_slice(&font.raw_data, font.face_index) else {
+        let (cid, adv_em) = font.emit_missing_text(run_text)?;
+        write_cid_run_bt(
+            stream,
+            font_idx,
+            spec.size,
+            rgb,
+            false,
+            false,
+            start_x,
+            pdf_baseline_y,
+            &[cid],
+        );
+        return Ok(adv_em * spec.size);
+    };
+
+    // Let `rustybuzz` perform native UAX #9 Rule L4 mirroring for RTL runs (never double-mirror).
+    let mut buffer = rustybuzz::UnicodeBuffer::new();
+    buffer.push_str(run_text);
+    buffer.set_direction(if is_rtl {
+        rustybuzz::Direction::RightToLeft
+    } else {
+        rustybuzz::Direction::LeftToRight
+    });
+    buffer.guess_segment_properties();
+    let glyph_buffer = rustybuzz::shape(&rb_face, &[], buffer);
+    let infos = glyph_buffer.glyph_infos();
+    let positions = glyph_buffer.glyph_positions();
+    if infos.is_empty() {
+        return Ok(0.0);
+    }
+
+    let faux_bold = spec.bold && !font.is_bold;
+    let faux_italic = spec.italic && !font.is_italic;
+    let scale = spec.size / f32::from(font.units_per_em);
+
+    // Group shaped glyphs by HarfBuzz cluster index.
+    struct ShapedGroup<'t> {
+        text: &'t str,
+        start_glyph: usize,
+        end_glyph: usize,
+    }
+    let mut groups: Vec<ShapedGroup<'_>> = Vec::new();
+    let mut i = 0usize;
+    let mut prev_rtl_bound = run_text.len();
+    while i < infos.len() {
+        let c = infos[i].cluster as usize;
+        let mut j = i + 1;
+        while j < infos.len() && infos[j].cluster as usize == c {
+            j += 1;
+        }
+        let slice = if is_rtl {
+            let end = prev_rtl_bound.min(run_text.len());
+            let start = c.min(end);
+            prev_rtl_bound = start;
+            run_text.get(start..end).unwrap_or("")
+        } else {
+            let start = c.min(run_text.len());
+            let end = if j < infos.len() {
+                (infos[j].cluster as usize).clamp(start, run_text.len())
+            } else {
+                run_text.len()
+            };
+            run_text.get(start..end).unwrap_or("")
+        };
+        groups.push(ShapedGroup {
+            text: slice,
+            start_glyph: i,
+            end_glyph: j,
+        });
+        i = j;
+    }
+
+    // Neutral-only RTL runs (e.g. `" ("` between digits and parenthesized Latin in an RTL
+    // paragraph) are NOT reversed back to logical order by PDF extractors (unlike strong
+    // Arabic/Hebrew letters). Emit their positioned clusters in logical order while keeping
+    // each cluster at its exact UAX #9 visual X coordinate.
+    let is_neutral_rtl = is_rtl
+        && groups.len() > 1
+        && !run_text.chars().any(|c| {
+            matches!(
+                unicode_bidi::bidi_class(c),
+                unicode_bidi::BidiClass::R | unicode_bidi::BidiClass::AL
+            )
+        });
+    if is_neutral_rtl {
+        let mut positioned: Vec<(f32, ShapedGroup<'_>)> = Vec::with_capacity(groups.len());
+        let mut vx = start_x;
+        for group in groups {
+            let gx = vx;
+            for pos in &positions[group.start_glyph..group.end_glyph] {
+                vx += (pos.x_advance as f32) * scale;
+            }
+            positioned.push((gx, group));
+        }
+        // Visual order in RTL is reverse of logical order -> reverse back to emit logically.
+        positioned.reverse();
+        for (gx, group) in positioned {
+            let mut cids = Vec::with_capacity(group.end_glyph - group.start_glyph);
+            let glyph_texts =
+                split_text_across_glyphs(group.text, group.end_glyph - group.start_glyph);
+            for (local_idx, k) in (group.start_glyph..group.end_glyph).enumerate() {
+                let gid = infos[k].glyph_id as u16;
+                let u = glyph_texts.get(local_idx).copied().unwrap_or("");
+                cids.push(font.emit_shaped_glyph(gid, u, positions[k].x_advance)?);
+            }
+            write_cid_run_bt(
+                stream,
+                font_idx,
+                spec.size,
+                rgb,
+                faux_bold,
+                faux_italic,
+                gx,
+                pdf_baseline_y,
+                &cids,
+            );
+        }
+        return Ok(vx - start_x);
+    }
+
+    // Do NOT wrap RTL visual runs in `/ActualText`: PDF readers (MuPDF, pypdf) already
+    // apply UAX #9 reversal to RTL `/ToUnicode` glyphs, so adding logical `/ActualText`
+    // would double-reverse RTL text. Multi-glyph LTR clusters (combining marks, Indic
+    // matras, decomposed emoji) DO use cluster-scoped `/ActualText` INSIDE `BT ... ET`
+    // right after `Tm` so baseline Y is established before `BDC`.
+    let mut cursor_x = start_x;
+    let mut simple_batch_x = start_x;
+    let mut simple_batch: Vec<u16> = Vec::new();
+
+    let flush_simple = |stream: &mut String, batch: &mut Vec<u16>, batch_x: f32| {
+        if !batch.is_empty() {
+            write_cid_run_bt(
+                stream,
+                font_idx,
+                spec.size,
+                rgb,
+                faux_bold,
+                faux_italic,
+                batch_x,
+                pdf_baseline_y,
+                batch,
+            );
+            batch.clear();
+        }
+    };
+
+    let (r, g_col, b) = rgb;
+    let slant = if faux_italic { "0.21" } else { "0" };
+
+    for group in groups {
+        let glyph_count = group.end_glyph - group.start_glyph;
+        let has_offset = (group.start_glyph..group.end_glyph)
+            .any(|k| positions[k].x_offset != 0 || positions[k].y_offset != 0);
+
+        if glyph_count == 1 && !has_offset {
+            let k = group.start_glyph;
+            let gid = infos[k].glyph_id as u16;
+            let adv_units = positions[k].x_advance;
+            let cid = font.emit_shaped_glyph(gid, group.text, adv_units)?;
+            if simple_batch.is_empty() {
+                simple_batch_x = cursor_x;
+            }
+            simple_batch.push(cid);
+            cursor_x += (adv_units as f32) * scale;
+            continue;
+        }
+
+        // Multi-glyph cluster (combining marks, Indic matra reordering, decomposed emoji)
+        // or glyph with non-zero GPOS (x_offset, y_offset).
+        flush_simple(stream, &mut simple_batch, simple_batch_x);
+        let wrap_cluster_actual = !is_rtl && allow_actual_text && glyph_count > 1;
+        let glyph_texts = split_text_across_glyphs(group.text, glyph_count);
+
         stream.push_str("BT ");
-        stream.push_str(&format!("/F{} {:.2} Tf ", batch.font_idx, spec.size));
-        stream.push_str(&format!("{r:.4} {g:.4} {b:.4} rg "));
-        if batch.faux_bold {
+        stream.push_str(&format!("/F{font_idx} {:.2} Tf ", spec.size));
+        stream.push_str(&format!("{r:.4} {g_col:.4} {b:.4} rg "));
+        if faux_bold {
             let sw = (spec.size * 0.026).max(0.2);
-            stream.push_str(&format!("2 Tr {sw:.3} w {r:.4} {g:.4} {b:.4} RG "));
+            stream.push_str(&format!("2 Tr {sw:.3} w {r:.4} {g_col:.4} {b:.4} RG "));
         }
-        stream.push_str(&format!(
-            "1 0 {slant} 1 {:.2} {:.2} Tm <",
-            batch.x, pdf_baseline_y
-        ));
-        for cid in batch.cids {
-            stream.push_str(&format!("{cid:04X}"));
+        // Establish line baseline `Tm` before opening `BDC /ActualText` so every PDF
+        // extractor associates the cluster with the current line's Y coordinate.
+        let first_pos = positions[group.start_glyph];
+        let gx0 = cursor_x + (first_pos.x_offset as f32) * scale;
+        let gy0 = pdf_baseline_y + (first_pos.y_offset as f32) * scale;
+        stream.push_str(&format!("1 0 {slant} 1 {gx0:.2} {gy0:.2} Tm "));
+        if wrap_cluster_actual {
+            let hex = encode_utf16be_hex_with_bom(group.text);
+            stream.push_str(&format!("/Span << /ActualText <{hex}> >> BDC "));
         }
-        stream.push_str("> Tj ");
-        if batch.faux_bold {
+
+        for (local_idx, k) in (group.start_glyph..group.end_glyph).enumerate() {
+            let gid = infos[k].glyph_id as u16;
+            let pos = positions[k];
+            let unicode_for_glyph = glyph_texts.get(local_idx).copied().unwrap_or("");
+            let cid = font.emit_shaped_glyph(gid, unicode_for_glyph, pos.x_advance)?;
+            if local_idx > 0 {
+                let gx = cursor_x + (pos.x_offset as f32) * scale;
+                let gy = pdf_baseline_y + (pos.y_offset as f32) * scale;
+                stream.push_str(&format!("1 0 {slant} 1 {gx:.2} {gy:.2} Tm "));
+            }
+            stream.push_str(&format!("<{cid:04X}> Tj "));
+            cursor_x += (pos.x_advance as f32) * scale;
+        }
+
+        if wrap_cluster_actual {
+            stream.push_str("EMC ");
+        }
+        if faux_bold {
             stream.push_str("0 Tr ");
         }
         stream.push_str("ET\n");
     }
+
+    flush_simple(stream, &mut simple_batch, simple_batch_x);
     Ok(cursor_x - start_x)
 }
 
@@ -1441,5 +2211,52 @@ mod tests {
         );
         assert!(text.contains("/Subtype /Type0"));
         assert!(text.contains("/ToUnicode "));
+    }
+
+    #[test]
+    fn dynamic_fallback_finds_installed_fonts_and_preserves_truly_missing_clusters() {
+        let db = system_fontdb();
+        let Some(mut fonts) = FontRegistry::new(&db) else {
+            return;
+        };
+        let spec = FontSpec {
+            size: 10.5,
+            bold: false,
+            italic: false,
+            mono: false,
+            serif: false,
+        };
+        // Truly unmapped Unicode non-character must return None (never bogusly mapped).
+        assert_eq!(fonts.resolve_cluster_font("\u{10FFFD}", spec), None);
+
+        // If any embeddable TrueType face in the host fontdb covers a probe cluster
+        // (e.g. CJK Ext-B `𠮷`, Arabic `ع`, Devanagari `क`, Thai `ภ`, Emoji `🥰`),
+        // dynamic fallback MUST resolve to a font that genuinely covers it.
+        for cluster in ["\u{20BB7}", "\u{0639}", "\u{0915}", "\u{0E20}", "\u{1F970}"] {
+            let any_host_covers = fonts.db_candidates.iter().any(|cand| {
+                db.with_face_data(cand.id, |bytes, face_idx| {
+                    let face = ttf_parser::Face::parse(bytes, face_idx).ok()?;
+                    if !is_embeddable_face(&face) {
+                        return Some(false);
+                    }
+                    let ch = cluster.chars().next()?;
+                    Some(face.glyph_index(ch).is_some_and(|g| g.0 != 0))
+                })
+                .flatten()
+                .unwrap_or(false)
+            });
+            if any_host_covers {
+                let resolved = fonts.resolve_cluster_font(cluster, spec);
+                assert!(
+                    resolved.is_some(),
+                    "host fontdb covers {cluster:?}, so dynamic fallback must find an embeddable font"
+                );
+                let idx = resolved.unwrap();
+                assert!(
+                    fonts.fonts[idx].covers_cluster_readonly(cluster),
+                    "resolved font for {cluster:?} must actually cover the cluster"
+                );
+            }
+        }
     }
 }

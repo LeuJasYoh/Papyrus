@@ -4428,10 +4428,14 @@ dependencies = [
  "ratex-svg",
  "ratex-types",
  "resvg",
+ "rustybuzz",
  "serde",
  "subsetter",
  "tempfile",
  "ttf-parser",
+ "unicode-bidi",
+ "unicode-script",
+ "unicode-segmentation",
 ]
 
 [[package]]
