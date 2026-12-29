@@ -10,6 +10,8 @@ papyrus-diagram = { path = "../papyrus-diagram" }
 papyrus-markdown = { path = "../papyrus-markdown" }
 papyrus-typeset = { path = "../papyrus-typeset" }
 image.workspace = true
+flate2 = "1.1.11"
+crc32fast = "1.5.6"
 papyrus-config = { path = "../papyrus-config" }
 resvg = "=0.46.0"
 pulldown-cmark = { workspace = true, features = ["html"] }

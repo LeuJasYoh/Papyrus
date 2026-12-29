@@ -4412,6 +4412,8 @@ dependencies = [
 name = "papyrus-media"
 version = "0.7.0"
 dependencies = [
+ "crc32fast",
+ "flate2",
  "image",
  "merman",
  "papyrus-config",

@@ -287,13 +287,59 @@ pub fn pandoc_with_options_cancellable(
     // external tools (including Pandoc and shell wrappers) accept the paths.
     let parent = crate::pandoc::strip_windows_verbatim(&fs::canonicalize(parent)?);
 
-    let prepared = crate::pandoc::prepare_markdown(source, format, dir, dialect, &parent)?;
+    let latex_assets_rel = if format == "latex" {
+        let stem = target
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("papyrus");
+        let safe_stem: String = stem
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || matches!(c, '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        Some(format!("{safe_stem}_assets"))
+    } else {
+        None
+    };
+
+    let prepared = crate::pandoc::prepare_markdown(
+        source,
+        format,
+        dir,
+        dialect,
+        &parent,
+        latex_assets_rel.as_deref(),
+    )?;
     if cancel.load(Ordering::Acquire) {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
             "export canceled",
         ));
     }
+
+    // For LaTeX companion asset directories, verify anti-overwrite before invoking Pandoc.
+    let latex_final_assets_dir =
+        if let (Some(rel), Some(_)) = (latex_assets_rel.as_deref(), prepared.asset_dir.as_ref()) {
+            let dest = parent.join(rel);
+            match fs::symlink_metadata(&dest) {
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "export companion asset directory already exists",
+                    ));
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Some(dest),
+                Err(err) => return Err(err),
+            }
+        } else {
+            None
+        };
 
     let input_tmp = tempfile::Builder::new()
         .prefix(".papyrus-pandoc-in-")
@@ -432,11 +478,26 @@ pub fn pandoc_with_options_cancellable(
         ));
     }
 
+    if format == "docx" {
+        crate::docx_polish::polish_docx_in_place(&output_tmp)?;
+    }
     fs::OpenOptions::new()
         .write(true)
         .open(&output_tmp)?
         .sync_all()?;
-    output_tmp.persist_noclobber(target).map_err(|e| e.error)
+    output_tmp.persist_noclobber(target).map_err(|e| e.error)?;
+
+    // Atomically publish LaTeX companion assets directory (`<stem>_assets/`) after `.tex` commits;
+    // roll back `.tex` if publishing the companion folder fails (e.g. concurrent creation race).
+    if let (Some(dest_dir), Some(temp_dir)) = (latex_final_assets_dir, prepared.asset_dir) {
+        let src_dir = temp_dir.keep();
+        if let Err(err) = fs::rename(&src_dir, &dest_dir) {
+            let _ = fs::remove_dir_all(&src_dir);
+            let _ = fs::remove_file(target);
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -946,6 +1007,14 @@ fn sanitize<'a>(
     let mut inside_link = false;
     let mut metadata = false;
     let mut open_details_indices: Vec<(usize, String)> = Vec::new();
+    let mut fn_numbers: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut fn_ref_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut next_fn = 0usize;
+    let mut active_fn_def: Option<String> = None;
+    let mut first_h1_title: Option<String> = None;
+    // Collect events up front if needed? We check first H1 lazily via metadata index.
+    let mut pending_meta_idx: Option<(usize, String)> = None;
     while let Some(event) = parser.next() {
         match event {
             Event::InlineMath(src) => {
@@ -1078,17 +1147,84 @@ fn sanitize<'a>(
                 code_depth = code_depth.saturating_sub(1);
                 out.push(Event::End(TagEnd::CodeBlock));
             }
-            // The default HTML writer hides metadata.
+            // Styled HTML presents frontmatter as a restrained metadata bar (dropping duplicate title
+            // when it matches the leading H1); Plain HTML preserves escaped `<pre>` text.
             Event::Start(Tag::MetadataBlock(_)) => {
                 metadata = true;
-                out.push(Event::Html("<pre>".into()));
+                if styled {
+                    let mut raw_meta = String::new();
+                    for part in parser.by_ref() {
+                        match part {
+                            Event::Text(t) => raw_meta.push_str(&t),
+                            Event::End(TagEnd::MetadataBlock(_)) => break,
+                            _ => {}
+                        }
+                    }
+                    metadata = false;
+                    let idx = out.len();
+                    pending_meta_idx = Some((idx, raw_meta.clone()));
+                    out.push(Event::Html(
+                        format_styled_frontmatter(&raw_meta, None).into(),
+                    ));
+                } else {
+                    out.push(Event::Html("<pre>".into()));
+                }
             }
             Event::End(TagEnd::MetadataBlock(_)) => {
                 metadata = false;
                 out.push(Event::Html("</pre>\n".into()));
             }
+            Event::FootnoteReference(label) => {
+                let key = label.into_string();
+                let num = *fn_numbers.entry(key.clone()).or_insert_with(|| {
+                    next_fn += 1;
+                    next_fn
+                });
+                let occ = {
+                    let c = fn_ref_counts.entry(key.clone()).or_insert(0);
+                    *c += 1;
+                    *c
+                };
+                let slug = fn_anchor_slug(&key);
+                out.push(Event::InlineHtml(
+                    format!(
+                        "<sup class=\"footnote-reference\" id=\"fnref-{slug}-{occ}\"><a href=\"#fn-{slug}\">{num}</a></sup>"
+                    )
+                    .into(),
+                ));
+            }
+            Event::Start(Tag::FootnoteDefinition(label)) => {
+                let key = label.into_string();
+                let num = *fn_numbers.entry(key.clone()).or_insert_with(|| {
+                    next_fn += 1;
+                    next_fn
+                });
+                let slug = fn_anchor_slug(&key);
+                active_fn_def = Some(slug.clone());
+                out.push(Event::Html(
+                    format!(
+                        "<div class=\"footnote-definition\" id=\"fn-{slug}\"><sup class=\"footnote-definition-label\">{num}</sup>"
+                    )
+                    .into(),
+                ));
+            }
+            Event::End(TagEnd::FootnoteDefinition) => {
+                if let Some(slug) = active_fn_def.take() {
+                    out.push(Event::Html(
+                        format!(
+                            " <a class=\"footnote-backref\" href=\"#fnref-{slug}-1\" aria-label=\"返回正文\">↩</a></div>\n"
+                        )
+                        .into(),
+                    ));
+                } else {
+                    out.push(Event::Html("</div>\n".into()));
+                }
+            }
             // Do not forward arbitrary heading attributes.
             Event::Start(Tag::Heading { level, id, .. }) => {
+                if level == pulldown_cmark::HeadingLevel::H1 && first_h1_title.is_none() {
+                    first_h1_title = Some(String::new());
+                }
                 out.push(Event::Start(Tag::Heading {
                     level,
                     id: id.map(CowStr::into_static),
@@ -1096,12 +1232,31 @@ fn sanitize<'a>(
                     attrs: Vec::new(),
                 }));
             }
+            Event::End(TagEnd::Heading(pulldown_cmark::HeadingLevel::H1)) => {
+                if let (Some(h1), Some((meta_idx, raw_meta))) =
+                    (first_h1_title.as_deref(), pending_meta_idx.take())
+                {
+                    let trimmed = h1.trim();
+                    if !trimmed.is_empty() {
+                        out[meta_idx] =
+                            Event::Html(format_styled_frontmatter(&raw_meta, Some(trimmed)).into());
+                    }
+                }
+                out.push(Event::End(TagEnd::Heading(
+                    pulldown_cmark::HeadingLevel::H1,
+                )));
+            }
             Event::Text(text) if code_depth == 0 && !metadata => {
                 let mut combined = text.into_string();
                 while let Some(Event::Text(_)) = parser.peek() {
                     if let Some(Event::Text(more)) = parser.next() {
                         combined.push_str(&more);
                     }
+                }
+                if pending_meta_idx.is_some()
+                    && let Some(ref mut h1) = first_h1_title
+                {
+                    h1.push_str(&combined);
                 }
                 expand_inline_text_ext(combined.into(), dialect, inside_link, &mut out);
             }
@@ -1157,6 +1312,55 @@ fn sanitize<'a>(
         out[idx] = Event::Html(format!("<pre>{}</pre>", escape_html(&raw)).into());
     }
     out
+}
+
+fn fn_anchor_slug(label: &str) -> String {
+    let mut s = String::with_capacity(label.len());
+    for ch in label.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+            s.push(ch.to_ascii_lowercase());
+        } else {
+            s.push_str(&format!("u{:x}", ch as u32));
+        }
+    }
+    if s.is_empty() { "note".to_owned() } else { s }
+}
+
+/// Render YAML frontmatter cleanly as a restrained metadata bar in Styled HTML,
+/// suppressing `title:` when it duplicates the document's leading H1.
+fn format_styled_frontmatter(raw: &str, h1_title: Option<&str>) -> String {
+    let mut items = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((key, val)) = trimmed.split_once(':') {
+            let k = key.trim();
+            let v = val.trim().trim_matches('"').trim_matches('\'').trim();
+            if k.eq_ignore_ascii_case("title")
+                && let Some(h1) = h1_title
+                && v.eq_ignore_ascii_case(h1.trim())
+            {
+                continue;
+            }
+            if !v.is_empty() {
+                items.push(format!(
+                    "<span class=\"papyrus-meta-item\">{}: {}</span>",
+                    escape_html(k),
+                    escape_html(v)
+                ));
+            }
+        }
+    }
+    if items.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<aside class=\"papyrus-frontmatter\" aria-label=\"文档元信息\">{}</aside>\n",
+            items.join("")
+        )
+    }
 }
 
 /// Flatten the inline content of an image into its alt text, consuming events
@@ -1671,8 +1875,21 @@ th { background: #f6f8fa; font-weight: 600; }
 table:not(:has([rowspan])) tbody tr:nth-child(2n) td { background: #fafbfc; }
 hr { border: none; border-top: 1px solid #d0d7de; margin: 2em 0; }
 del { color: #57606a; }
-.footnote-definition { font-size: 0.9em; color: #57606a; }
-sup.footnote-reference a { text-decoration: none; }
+.footnote-definition {
+  font-size: 0.9em; color: #57606a; margin: 0.5em 0;
+  padding-top: 0.4em; border-top: 1px solid #eaeef2;
+}
+.footnote-definition p { display: inline; margin: 0; }
+.footnote-definition-label { font-weight: 600; color: #0969da; margin-right: 0.4em; }
+.footnote-backref { margin-left: 0.35em; font-size: 0.85em; text-decoration: none; color: #0969da; }
+sup.footnote-reference a { text-decoration: none; padding: 0 0.12em; }
+aside.papyrus-frontmatter {
+  display: flex; flex-wrap: wrap; gap: 6px 16px;
+  font-size: 0.86em; color: #57606a;
+  padding: 8px 12px; margin: 0 0 1.4em;
+  background: #f8f9fb; border-left: 3px solid #cbd5e1; border-radius: 4px;
+}
+.papyrus-meta-item strong { color: #334155; font-weight: 600; }
 .papyrus-layout { display: flex; align-items: flex-start; max-width: 1180px; margin: 0 auto; }
 aside.papyrus-toc {
   width: 240px; flex: 0 0 240px; position: sticky; top: 0; max-height: 100vh; overflow-y: auto;
@@ -1684,6 +1901,12 @@ aside.papyrus-toc li { margin: 4px 0; }
 @media (max-width: 900px) {
   .papyrus-layout { display: block; }
   aside.papyrus-toc { width: auto; position: static; max-height: none; border-right: none; border-bottom: 1px solid #e5e7eb; }
+}
+@media (max-width: 640px) {
+  body { font-size: 15px; line-height: 1.75; }
+  main.markdown-body { padding: 20px 14px 48px; }
+  pre { padding: 10px 12px; }
+  th, td { padding: 5px 8px; }
 }
 @media print {
   aside.papyrus-toc { display: none; }

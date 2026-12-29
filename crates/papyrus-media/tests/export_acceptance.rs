@@ -10,7 +10,10 @@ use papyrus_media::export::{
     html_with_sidebar, html_without_styles, pandoc_cancellable_with_program,
     pandoc_with_options_cancellable,
 };
-use papyrus_media::pdf::{PageSize, export_with_paper_cancellable};
+use papyrus_media::pdf::{
+    PageSize, PdfOptions, PdfThemeId, export_with_paper_cancellable,
+    export_with_pdf_options_cancellable,
+};
 
 fn showcase_doc_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/showcase/中文排版综合示范.md")
@@ -546,6 +549,7 @@ fn real_pandoc_showcase_exports_docx_epub_odt_latex_and_html() {
                 "showcase-styled.html",
                 "showcase-plain.html",
                 "showcase-a4.pdf",
+                "showcase-classic-a4.pdf",
                 "showcase-letter.pdf",
                 "showcase.docx",
                 "showcase.epub",
@@ -554,6 +558,7 @@ fn real_pandoc_showcase_exports_docx_epub_odt_latex_and_html() {
             ] {
                 let _ = fs::remove_file(p.join(name));
             }
+            let _ = fs::remove_dir_all(p.join("showcase_assets"));
             p
         }
         _ => {
@@ -569,7 +574,7 @@ fn real_pandoc_showcase_exports_docx_epub_odt_latex_and_html() {
     let plain_html = html_without_styles(&source, Some(&doc_path), &dialect).expect("plain HTML");
     fs::write(out_dir.join("showcase-plain.html"), &plain_html).expect("write plain HTML");
 
-    // 2. Built-in PDF (A4 & Letter)
+    // 2. Built-in PDF (A4 Technical, A4 Classic serif, & Letter Technical)
     let a4_pdf = out_dir.join("showcase-a4.pdf");
     export_with_paper_cancellable(
         &source,
@@ -581,6 +586,21 @@ fn real_pandoc_showcase_exports_docx_epub_odt_latex_and_html() {
         |_, _| {},
     )
     .expect("A4 PDF");
+    let classic_pdf = out_dir.join("showcase-classic-a4.pdf");
+    export_with_pdf_options_cancellable(
+        &source,
+        Some(&doc_path),
+        &classic_pdf,
+        &dialect,
+        PdfOptions {
+            page_size: PageSize::A4,
+            theme: PdfThemeId::Classic,
+            show_page_numbers: true,
+        },
+        &never,
+        |_, _| {},
+    )
+    .expect("Classic A4 PDF");
     let letter_pdf = out_dir.join("showcase-letter.pdf");
     export_with_paper_cancellable(
         &source,
@@ -624,6 +644,26 @@ fn real_pandoc_showcase_exports_docx_epub_odt_latex_and_html() {
             assert!(tex.contains("\\documentclass"));
             assert!(tex.contains("\\begin{document}"));
             assert!(tex.contains("\\end{document}"));
+            let assets_dir = out_dir.join("showcase_assets");
+            assert!(
+                assets_dir.is_dir(),
+                "LaTeX export must deliver companion showcase_assets/ directory"
+            );
+            // Every referenced `showcase_assets/...` PNG inside showcase.tex must exist on disk!
+            let mut ref_count = 0usize;
+            for part in tex.split("showcase_assets/").skip(1) {
+                let end = part.find('}').expect("closing brace after asset ref");
+                let fname = part[..end].trim();
+                assert!(
+                    assets_dir.join(fname).is_file(),
+                    "LaTeX references missing companion asset: showcase_assets/{fname}"
+                );
+                ref_count += 1;
+            }
+            assert!(
+                ref_count >= 28,
+                "expected >= 28 companion assets referenced in showcase.tex, got {ref_count}"
+            );
         }
     }
 

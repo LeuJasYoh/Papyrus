@@ -26,14 +26,16 @@ pub(crate) struct PreparedPandoc {
 
 struct AssetSink<'a> {
     scratch_parent: &'a Path,
+    ref_prefix: Option<&'a str>,
     dir: Option<tempfile::TempDir>,
     counter: usize,
 }
 
 impl<'a> AssetSink<'a> {
-    fn new(scratch_parent: &'a Path) -> Self {
+    fn new(scratch_parent: &'a Path, ref_prefix: Option<&'a str>) -> Self {
         Self {
             scratch_parent,
+            ref_prefix,
             dir: None,
             counter: 0,
         }
@@ -49,6 +51,13 @@ impl<'a> AssetSink<'a> {
         Ok(self.dir.as_ref().expect("tempdir initialized").path())
     }
 
+    fn format_ref(&self, name: &str) -> String {
+        match self.ref_prefix {
+            Some(pfx) if !pfx.is_empty() => format!("{pfx}/{name}"),
+            _ => name.to_owned(),
+        }
+    }
+
     fn write_png(&mut self, prefix: &str, rgba: &image::RgbaImage) -> io::Result<String> {
         self.counter += 1;
         let name = format!("papyrus-{prefix}-{}.png", self.counter);
@@ -58,7 +67,15 @@ impl<'a> AssetSink<'a> {
             .write_to(&mut buf, ImageFormat::Png)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         fs::write(dir.join(&name), buf.into_inner())?;
-        Ok(name)
+        Ok(self.format_ref(&name))
+    }
+
+    fn write_raw_asset(&mut self, prefix: &str, ext: &str, bytes: &[u8]) -> io::Result<String> {
+        self.counter += 1;
+        let name = format!("papyrus-{prefix}-{}.{ext}", self.counter);
+        let dir = self.ensure_dir()?;
+        fs::write(dir.join(&name), bytes)?;
+        Ok(self.format_ref(&name))
     }
 
     fn into_dir(self) -> Option<tempfile::TempDir> {
@@ -83,12 +100,15 @@ pub(crate) fn strip_windows_verbatim(path: &Path) -> PathBuf {
 }
 
 /// Preprocess `source` into Pandoc-ready Markdown and an isolated RAII asset directory.
+/// When `asset_ref_prefix` is `Some(dir_name)` (used for LaTeX companion bundles),
+/// generated and local image references are rewritten to `{dir_name}/{file}`.
 pub(crate) fn prepare_markdown(
     source: &str,
     target_format: &str,
     doc_dir: Option<&Path>,
     dialect: &papyrus_config::DialectOptions,
     scratch_parent: &Path,
+    asset_ref_prefix: Option<&str>,
 ) -> io::Result<PreparedPandoc> {
     let options = papyrus_markdown::options_from_dialect(dialect);
     let norm = papyrus_markdown::math_input::input(source, options, dialect);
@@ -96,8 +116,9 @@ pub(crate) fn prepare_markdown(
         papyrus_markdown::math_input::events_with_offsets(source, &norm, options, dialect)
             .collect();
 
+    let first_h1 = find_first_h1_text(&raw_events);
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
-    let mut assets = AssetSink::new(scratch_parent);
+    let mut assets = AssetSink::new(scratch_parent, asset_ref_prefix);
     let canonical_doc_dir = doc_dir.and_then(|d| fs::canonicalize(d).ok());
 
     let mut idx = 0usize;
@@ -110,8 +131,17 @@ pub(crate) fn prepare_markdown(
         let (ref event, ref range) = raw_events[idx];
         match event {
             Event::Start(Tag::MetadataBlock(_)) => {
-                metadata_depth += 1;
-                idx += 1;
+                let meta_range = range.clone();
+                let end_idx = find_matching_end(&raw_events, idx, |e| {
+                    matches!(e, Event::End(TagEnd::MetadataBlock(_)))
+                });
+                if let Some(ref h1) = first_h1
+                    && let Some(raw_meta) = source.get(meta_range.clone())
+                    && let Some(rewritten) = strip_duplicate_yaml_title(raw_meta, h1)
+                {
+                    edits.push((meta_range, rewritten));
+                }
+                idx = end_idx + 1;
             }
             Event::End(TagEnd::MetadataBlock(_)) => {
                 metadata_depth = metadata_depth.saturating_sub(1);
@@ -586,7 +616,7 @@ fn format_math_for_pandoc(
 }
 
 /// Returns `true` for commands that Pandoc's `texmath` reader cannot convert to OMML
-/// (such as mhchem `\ce`/`\pu` or cancel strokes), triggering selective RaTeX PNG fallback.
+/// (such as mhchem `\ce`/`\pu`, cancel strokes, or reflected boxes), triggering selective RaTeX PNG fallback.
 fn needs_math_image_fallback(latex: &str) -> bool {
     const UNSUPPORTED: &[&str] = &[
         r"\ce{",
@@ -597,11 +627,81 @@ fn needs_math_image_fallback(latex: &str) -> bool {
         r"\bcancel{",
         r"\xcancel{",
         r"\sout{",
+        r"\mapsfrom",
+        r"\reflectbox",
+        r"\mathreflectbox",
         r"\xlongequal",
         r"\xrightleftharpoons",
         r"\xleftrightharpoons",
     ];
     UNSUPPORTED.iter().any(|needle| latex.contains(needle))
+}
+
+fn find_first_h1_text(events: &[(Event<'_>, Range<usize>)]) -> Option<String> {
+    let mut i = 0usize;
+    while i < events.len() {
+        if let Event::Start(Tag::Heading {
+            level: pulldown_cmark::HeadingLevel::H1,
+            ..
+        }) = events[i].0
+        {
+            let mut text = String::new();
+            i += 1;
+            while i < events.len() {
+                match &events[i].0 {
+                    Event::End(TagEnd::Heading(_)) => break,
+                    Event::Text(t) | Event::Code(t) => text.push_str(t),
+                    _ => {}
+                }
+                i += 1;
+            }
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Remove a YAML frontmatter `title:` line when it matches the document's leading H1,
+/// preventing Pandoc DOCX/ODT/EPUB/LaTeX from printing two identical document titles.
+fn strip_duplicate_yaml_title(raw_meta: &str, h1_text: &str) -> Option<String> {
+    let mut kept = Vec::new();
+    let mut removed = false;
+    let mut has_other_fields = false;
+    for line in raw_meta.lines() {
+        let trimmed = line.trim();
+        if trimmed == "---" || trimmed == "..." {
+            kept.push(line);
+            continue;
+        }
+        if let Some((key, val)) = trimmed.split_once(':')
+            && key.trim().eq_ignore_ascii_case("title")
+        {
+            let cleaned = val.trim().trim_matches('"').trim_matches('\'').trim();
+            if cleaned.eq_ignore_ascii_case(h1_text.trim()) {
+                removed = true;
+                continue;
+            }
+        }
+        if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            has_other_fields = true;
+        }
+        kept.push(line);
+    }
+    if !removed {
+        return None;
+    }
+    if !has_other_fields {
+        return Some(String::new());
+    }
+    let mut out = kept.join("\n");
+    if raw_meta.ends_with('\n') {
+        out.push('\n');
+    }
+    Some(out)
 }
 
 /// Rewrite `\def\name#1#2{body}` / `\gdef\name{body}` prefixes into Pandoc-compatible
@@ -796,6 +896,24 @@ fn rewrite_image_for_pandoc(
                 alt.trim()
             };
             return Some(format!("[图片: {label}]"));
+        }
+        // For companion bundle targets (e.g. LaTeX `<stem>_assets/`), copy local raster
+        // images into the companion folder so the exported `.tex` stays self-contained.
+        if assets.ref_prefix.is_some()
+            && let Ok(fmt) = image::guess_format(&bytes)
+        {
+            let ext = match fmt {
+                ImageFormat::Png => Some("png"),
+                ImageFormat::Jpeg => Some("jpg"),
+                ImageFormat::Bmp => Some("bmp"),
+                _ => None,
+            };
+            if let Some(ext) = ext
+                && let Ok(rel_ref) = assets.write_raw_asset("img", ext, &bytes)
+            {
+                let safe_alt = alt.replace(['[', ']'], "");
+                return Some(format!("![{safe_alt}]({rel_ref})"));
+            }
         }
         break;
     }
@@ -1515,7 +1633,7 @@ flowchart LR
             enable_inline_math: true,
             ..Default::default()
         };
-        let prep = prepare_markdown(md, "docx", None, &dialect, temp.path()).unwrap();
+        let prep = prepare_markdown(md, "docx", None, &dialect, temp.path(), None).unwrap();
         assert!(prep.markdown.contains("```rust"));
         assert!(
             prep.markdown

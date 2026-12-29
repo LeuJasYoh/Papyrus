@@ -13,6 +13,7 @@
 //!   failure, and returns the full relative Markdown image syntax.
 
 pub mod diagram;
+mod docx_polish;
 pub mod export;
 pub mod math;
 mod pandoc;
