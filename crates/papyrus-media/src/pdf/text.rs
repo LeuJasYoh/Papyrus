@@ -161,12 +161,24 @@ impl Measurer {
             }
             return Ok(total);
         }
-        let leading_spaces = text.bytes().take_while(|&b| b == b' ').count();
-        let trimmed = text.trim_matches(' ');
+        if text
+            .chars()
+            .all(|c| matches!(c, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}'))
+        {
+            return Ok(0.0);
+        }
+        let leading_spaces = text
+            .chars()
+            .take_while(|&c| c == ' ' || c == '\u{00A0}')
+            .count();
+        let trimmed = text.trim_matches([' ', '\u{00A0}']);
         let trailing_spaces = if trimmed.is_empty() {
             0
         } else {
-            text.bytes().rev().take_while(|&b| b == b' ').count()
+            text.chars()
+                .rev()
+                .take_while(|&c| c == ' ' || c == '\u{00A0}')
+                .count()
         };
         let edge_space_w = (leading_spaces + trailing_spaces) as f32 * space_adv;
         if trimmed.is_empty() {

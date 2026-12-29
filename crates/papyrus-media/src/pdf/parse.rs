@@ -1242,9 +1242,11 @@ fn push_text(
     Ok(())
 }
 
-/// Drop control characters that are invalid in XML/SVG text.
+/// Drop control characters that are invalid in XML/SVG text while preserving literal `\t`.
 fn sanitize_inline(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control()).collect()
+    text.chars()
+        .filter(|&c| c == '\t' || !c.is_control())
+        .collect()
 }
 
 fn apply_style(inlines: &mut [Inline], mutate: impl Fn(&mut Style)) {

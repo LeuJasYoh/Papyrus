@@ -20,6 +20,7 @@ use flate2::write::ZlibEncoder;
 use resvg::usvg::fontdb;
 use subsetter::GlyphRemapper;
 use unicode_bidi::BidiInfo;
+use unicode_script::{Script as UniScript, UnicodeScript as _};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::parse::{Script, Style};
@@ -429,20 +430,26 @@ impl LoadedFont {
         found
     }
 
-    /// Emit a pre-shaped glyph `(orig_gid, shaped_adv_units)` mapped to `unicode_text`.
-    /// Deduplicates glyph outlines via `GlyphRemapper` while allocating a distinct PDF CID
-    /// for `(subset_gid, unicode_text)` so homoglyphs sharing a GID never alias.
-    fn emit_shaped_glyph(
-        &mut self,
-        orig_gid: u16,
-        unicode: &str,
-        adv_units: i32,
-    ) -> io::Result<u16> {
+    /// Look up the canonical `hmtx` advance (in font design units) for `orig_gid`.
+    fn nominal_glyph_advance_units(&self, orig_gid: u16) -> i32 {
+        ttf_parser::Face::parse(&self.raw_data, self.face_index)
+            .ok()
+            .and_then(|face| face.glyph_hor_advance(ttf_parser::GlyphId(orig_gid)))
+            .map(i32::from)
+            .unwrap_or_else(|| i32::from(self.units_per_em))
+    }
+
+    /// Emit a pre-shaped glyph `(orig_gid)` mapped to `unicode_text` using its canonical
+    /// `hmtx` advance for `/W` (so kerned pair occurrences never freeze a narrowed `/W`
+    /// width onto unkerned occurrences of the same CID). Returns `(cid, canonical_adv_units)`.
+    fn emit_shaped_glyph(&mut self, orig_gid: u16, unicode: &str) -> io::Result<(u16, i32)> {
         let subset_gid = self.remapper.remap(orig_gid);
-        let w_1000 = ((f64::from(adv_units.max(0)) * 1000.0) / f64::from(self.units_per_em))
+        let nominal_units = self.nominal_glyph_advance_units(orig_gid);
+        let w_1000 = ((f64::from(nominal_units.max(0)) * 1000.0) / f64::from(self.units_per_em))
             .round()
             .clamp(0.0, 65535.0) as u16;
-        self.cids.allocate(subset_gid, unicode, w_1000)
+        let cid = self.cids.allocate(subset_gid, unicode, w_1000)?;
+        Ok((cid, nominal_units))
     }
 
     /// True when every significant (non-joiner/non-variation-selector) scalar in `cluster`
@@ -552,10 +559,26 @@ fn is_embeddable_face(face: &ttf_parser::Face<'_>) -> bool {
     if face.tables().glyf.is_none() {
         return false;
     }
+    if !face.is_subsetting_allowed() || !face.is_outline_embedding_allowed() {
+        return false;
+    }
     !matches!(
         face.permissions(),
         Some(ttf_parser::Permissions::Restricted)
     )
+}
+
+fn cluster_primary_script(cluster: &str) -> Option<UniScript> {
+    for ch in cluster.chars() {
+        let sc = ch.script();
+        if !matches!(
+            sc,
+            UniScript::Common | UniScript::Inherited | UniScript::Unknown
+        ) {
+            return Some(sc);
+        }
+    }
+    None
 }
 
 #[derive(Clone)]
@@ -1414,13 +1437,20 @@ fn emit_text_run(
 enum ResolvedCluster {
     Tab,
     ZeroWidth(char),
-    Shaped { font_idx: usize, text: String },
-    Missing { font_idx: usize, text: String },
+    Shaped {
+        font_idx: usize,
+        script: Option<UniScript>,
+        text: String,
+    },
+    Missing {
+        font_idx: usize,
+        text: String,
+    },
 }
 
 /// Partition `text` by complete grapheme clusters, group consecutive clusters sharing a
-/// resolved font, shape each homogeneous run with `rustybuzz`, and emit PDF text operators
-/// with exact glyph offsets and scoped `/ActualText` for complex clusters / RTL runs.
+/// resolved font and compatible Unicode script, shape each homogeneous run with `rustybuzz`,
+/// and emit PDF text operators with exact glyph offsets and scoped `/ActualText`.
 #[allow(clippy::too_many_arguments)]
 fn emit_shaped_run(
     stream: &mut String,
@@ -1452,16 +1482,31 @@ fn emit_shaped_run(
             continue;
         }
         if let Some(font_idx) = fonts.resolve_cluster_font(g, spec) {
-            if let Some(ResolvedCluster::Shaped {
-                font_idx: prev_idx,
-                text: prev_text,
-            }) = chunks.last_mut()
-                && *prev_idx == font_idx
+            let g_script = cluster_primary_script(g);
+            let can_merge = matches!(
+                chunks.last(),
+                Some(ResolvedCluster::Shaped {
+                    font_idx: prev_idx,
+                    script: prev_script,
+                    ..
+                }) if *prev_idx == font_idx
+                    && (g_script.is_none() || prev_script.is_none() || *prev_script == g_script)
+            );
+            if can_merge
+                && let Some(ResolvedCluster::Shaped {
+                    script: prev_script,
+                    text: prev_text,
+                    ..
+                }) = chunks.last_mut()
             {
+                if prev_script.is_none() {
+                    *prev_script = g_script;
+                }
                 prev_text.push_str(g);
             } else {
                 chunks.push(ResolvedCluster::Shaped {
                     font_idx,
+                    script: g_script,
                     text: g.to_owned(),
                 });
             }
@@ -1563,6 +1608,7 @@ fn emit_shaped_run(
             ResolvedCluster::Shaped {
                 font_idx,
                 text: run_text,
+                ..
             } => {
                 if !page_fonts.contains(&font_idx) {
                     page_fonts.push(font_idx);
@@ -1715,39 +1761,38 @@ fn shape_and_emit_font_run(
         i = j;
     }
 
-    // Neutral-only RTL runs (e.g. `" ("` between digits and parenthesized Latin in an RTL
-    // paragraph) are NOT reversed back to logical order by PDF extractors (unlike strong
-    // Arabic/Hebrew letters). Emit their positioned clusters in logical order while keeping
-    // each cluster at its exact UAX #9 visual X coordinate.
-    let is_neutral_rtl = is_rtl
+    // Simple neutral-only RTL runs (single-glyph zero-offset clusters such as `" ("`
+    // between digits and parenthesized Latin in an RTL paragraph) are NOT reversed back
+    // to logical order by PDF extractors (unlike strong Arabic/Hebrew letters). Emit
+    // their positioned clusters in logical order while keeping each cluster at its exact
+    // UAX #9 visual X coordinate.
+    let is_simple_neutral_rtl = is_rtl
         && groups.len() > 1
+        && groups.iter().all(|g| {
+            g.end_glyph - g.start_glyph == 1
+                && positions[g.start_glyph].x_offset == 0
+                && positions[g.start_glyph].y_offset == 0
+        })
         && !run_text.chars().any(|c| {
             matches!(
                 unicode_bidi::bidi_class(c),
                 unicode_bidi::BidiClass::R | unicode_bidi::BidiClass::AL
             )
         });
-    if is_neutral_rtl {
+    if is_simple_neutral_rtl {
         let mut positioned: Vec<(f32, ShapedGroup<'_>)> = Vec::with_capacity(groups.len());
         let mut vx = start_x;
         for group in groups {
             let gx = vx;
-            for pos in &positions[group.start_glyph..group.end_glyph] {
-                vx += (pos.x_advance as f32) * scale;
-            }
+            vx += (positions[group.start_glyph].x_advance as f32) * scale;
             positioned.push((gx, group));
         }
         // Visual order in RTL is reverse of logical order -> reverse back to emit logically.
         positioned.reverse();
         for (gx, group) in positioned {
-            let mut cids = Vec::with_capacity(group.end_glyph - group.start_glyph);
-            let glyph_texts =
-                split_text_across_glyphs(group.text, group.end_glyph - group.start_glyph);
-            for (local_idx, k) in (group.start_glyph..group.end_glyph).enumerate() {
-                let gid = infos[k].glyph_id as u16;
-                let u = glyph_texts.get(local_idx).copied().unwrap_or("");
-                cids.push(font.emit_shaped_glyph(gid, u, positions[k].x_advance)?);
-            }
+            let k = group.start_glyph;
+            let gid = infos[k].glyph_id as u16;
+            let (cid, _) = font.emit_shaped_glyph(gid, group.text)?;
             write_cid_run_bt(
                 stream,
                 font_idx,
@@ -1757,7 +1802,7 @@ fn shape_and_emit_font_run(
                 faux_italic,
                 gx,
                 pdf_baseline_y,
-                &cids,
+                &[cid],
             );
         }
         return Ok(vx - start_x);
@@ -1801,12 +1846,27 @@ fn shape_and_emit_font_run(
             let k = group.start_glyph;
             let gid = infos[k].glyph_id as u16;
             let adv_units = positions[k].x_advance;
-            let cid = font.emit_shaped_glyph(gid, group.text, adv_units)?;
+            // In RTL runs, a single ligature glyph (e.g. mandatory Arabic Lam-Alef `لا`)
+            // is reversed by PDF readers along with its surrounding RTL glyphs, so store
+            // its `/ToUnicode` scalars in visual order (reversed) to roundtrip cleanly.
+            let rev_storage: String;
+            let to_unicode_str = if is_rtl && group.text.chars().count() > 1 {
+                rev_storage = group.text.chars().rev().collect();
+                rev_storage.as_str()
+            } else {
+                group.text
+            };
+            let (cid, nominal_units) = font.emit_shaped_glyph(gid, to_unicode_str)?;
             if simple_batch.is_empty() {
                 simple_batch_x = cursor_x;
             }
             simple_batch.push(cid);
             cursor_x += (adv_units as f32) * scale;
+            // If GPOS kerning adjusted `x_advance` away from the canonical `hmtx` `/W`
+            // width, flush the batch so the next glyph starts at the exact kerned X.
+            if adv_units != nominal_units {
+                flush_simple(stream, &mut simple_batch, simple_batch_x);
+            }
             continue;
         }
 
@@ -1815,6 +1875,22 @@ fn shape_and_emit_font_run(
         flush_simple(stream, &mut simple_batch, simple_batch_x);
         let wrap_cluster_actual = !is_rtl && allow_actual_text && glyph_count > 1;
         let glyph_texts = split_text_across_glyphs(group.text, glyph_count);
+
+        // Precompute exact visual `(gx, gy, gid)` for every glyph in the cluster.
+        let mut cluster_glyphs: Vec<(f32, f32, u16)> = Vec::with_capacity(glyph_count);
+        for k in group.start_glyph..group.end_glyph {
+            let pos = positions[k];
+            let gx = cursor_x + (pos.x_offset as f32) * scale;
+            let gy = pdf_baseline_y + (pos.y_offset as f32) * scale;
+            cluster_glyphs.push((gx, gy, infos[k].glyph_id as u16));
+            cursor_x += (pos.x_advance as f32) * scale;
+        }
+        // Inside an RTL multi-glyph cluster (e.g. Arabic/Hebrew `بَ` = `[mark, base]` in
+        // `rustybuzz` visual order), emit glyphs in logical `[base, mark]` order at their
+        // exact visual `(gx, gy)` positions so every reader extracts `base + mark`.
+        if is_rtl && cluster_glyphs.len() > 1 {
+            cluster_glyphs.reverse();
+        }
 
         stream.push_str("BT ");
         stream.push_str(&format!("/F{font_idx} {:.2} Tf ", spec.size));
@@ -1825,27 +1901,27 @@ fn shape_and_emit_font_run(
         }
         // Establish line baseline `Tm` before opening `BDC /ActualText` so every PDF
         // extractor associates the cluster with the current line's Y coordinate.
-        let first_pos = positions[group.start_glyph];
-        let gx0 = cursor_x + (first_pos.x_offset as f32) * scale;
-        let gy0 = pdf_baseline_y + (first_pos.y_offset as f32) * scale;
+        let (gx0, gy0, _) = cluster_glyphs[0];
         stream.push_str(&format!("1 0 {slant} 1 {gx0:.2} {gy0:.2} Tm "));
         if wrap_cluster_actual {
             let hex = encode_utf16be_hex_with_bom(group.text);
             stream.push_str(&format!("/Span << /ActualText <{hex}> >> BDC "));
         }
 
-        for (local_idx, k) in (group.start_glyph..group.end_glyph).enumerate() {
-            let gid = infos[k].glyph_id as u16;
-            let pos = positions[k];
-            let unicode_for_glyph = glyph_texts.get(local_idx).copied().unwrap_or("");
-            let cid = font.emit_shaped_glyph(gid, unicode_for_glyph, pos.x_advance)?;
+        for (local_idx, (gx, gy, gid)) in cluster_glyphs.into_iter().enumerate() {
+            let raw_u = glyph_texts.get(local_idx).copied().unwrap_or("");
+            let rev_u: String;
+            let unicode_for_glyph = if is_rtl && raw_u.chars().count() > 1 {
+                rev_u = raw_u.chars().rev().collect();
+                rev_u.as_str()
+            } else {
+                raw_u
+            };
+            let (cid, _) = font.emit_shaped_glyph(gid, unicode_for_glyph)?;
             if local_idx > 0 {
-                let gx = cursor_x + (pos.x_offset as f32) * scale;
-                let gy = pdf_baseline_y + (pos.y_offset as f32) * scale;
                 stream.push_str(&format!("1 0 {slant} 1 {gx:.2} {gy:.2} Tm "));
             }
             stream.push_str(&format!("<{cid:04X}> Tj "));
-            cursor_x += (pos.x_advance as f32) * scale;
         }
 
         if wrap_cluster_actual {
