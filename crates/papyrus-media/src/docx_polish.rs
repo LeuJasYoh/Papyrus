@@ -142,7 +142,7 @@ fn detect_page_text_width_dxa(xml: &str) -> Option<f32> {
     let left = extract_xml_u32(mar_tag, "w:left").unwrap_or(1440) as f32;
     let right = extract_xml_u32(mar_tag, "w:right").unwrap_or(1440) as f32;
     let usable = w - left - right;
-    (usable >= 4000.0 && usable <= 16000.0).then_some(usable)
+    (4000.0..=16000.0).contains(&usable).then_some(usable)
 }
 
 /// Find the byte end of the outermost `<w:tbl>...</w:tbl>` starting at index 0.

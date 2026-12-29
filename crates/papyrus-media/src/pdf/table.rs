@@ -1223,7 +1223,7 @@ mod tests {
                  <rect x=\"0\" y=\"0\" width=\"{page_w:.2}\" height=\"{page_h:.2}\" fill=\"white\"/>{}</svg>",
                 pages[0]
             );
-            let tree = usvg::Tree::from_str(&full_svg, &opts).expect("parse svg");
+            let tree = usvg::Tree::from_str(&full_svg, opts).expect("parse svg");
             let w = (page_w * RENDER_SCALE).ceil() as u32;
             let h = (page_h * RENDER_SCALE).ceil() as u32;
             let mut pixmap = tiny_skia::Pixmap::new(w, h).unwrap();

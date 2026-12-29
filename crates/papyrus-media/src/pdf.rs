@@ -297,7 +297,7 @@ where
         target,
         &fontdb,
         cancel,
-        |done, total| on_progress(done, total),
+        &mut on_progress,
     )? {
         return Ok(());
     }

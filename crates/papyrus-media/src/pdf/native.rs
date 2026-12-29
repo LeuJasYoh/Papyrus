@@ -529,10 +529,15 @@ where
     let mut pdf = RawPdfWriter::new(file);
     pdf.write_bytes(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n")?;
 
+    struct NativePageEntry {
+        content_id: usize,
+        images: Vec<(String, usize)>,
+        fonts: Vec<usize>,
+    }
+
     // Deduplicated embedded PNG images: `(crc32, byte_len) -> (im_name, obj_id)`.
     let mut image_cache: HashMap<(u32, usize), (String, usize)> = HashMap::new();
-    let mut page_entries: Vec<(usize, Vec<(String, usize)>, Vec<usize>)> =
-        Vec::with_capacity(pages.len());
+    let mut page_entries: Vec<NativePageEntry> = Vec::with_capacity(pages.len());
 
     let total_pages = pages.len();
     for (page_idx, ops) in pages.iter().enumerate() {
@@ -716,7 +721,11 @@ where
         if pdf.written as usize > MAX_PDF_BYTES {
             return Err(invalid_input("PDF output exceeds the size limit"));
         }
-        page_entries.push((content_id, page_images, page_fonts));
+        page_entries.push(NativePageEntry {
+            content_id,
+            images: page_images,
+            fonts: page_fonts,
+        });
         on_progress(page_idx + 1, total_pages);
     }
 
@@ -744,7 +753,12 @@ where
     let mut page_ids = Vec::with_capacity(page_entries.len());
     let page_w = page_size.width;
     let page_h = page_size.height;
-    for (content_id, page_images, page_fonts) in page_entries {
+    for NativePageEntry {
+        content_id,
+        images: page_images,
+        fonts: page_fonts,
+    } in page_entries
+    {
         let mut resources = String::from("<< /ProcSet [/PDF /Text /ImageC]");
         if !page_fonts.is_empty() {
             resources.push_str(" /Font <<");
