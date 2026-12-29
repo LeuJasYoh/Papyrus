@@ -1070,4 +1070,91 @@ plain <raw> & text
         assert!(svg.contains("fill=\"#0A3069\">&quot;hello&quot;</tspan>"));
         assert!(svg.contains("plain &lt;raw&gt; &amp; text"));
     }
+
+    #[test]
+    fn pdf_semantics_classic_theme_three_line_table_and_page_numbers() {
+        let source = "\
+---
+title: 中文长文排版测试
+author: Papyrus
+date: 2026-12-30
+---
+
+# 中文长文排版测试
+
+正文包含脚注引用[^note1]与行内说明。
+
+> [!NOTE]
+> 提示块不应暴露原始标记。
+
+| 列一 | 列二 |
+| --- | --- |
+| 甲 | 乙 |
+
+[^note1]: 这是正式编号的脚注正文。
+";
+        let dialect = papyrus_config::DialectOptions::default();
+        let classic_pages = layout_page_svgs_with_options(
+            source,
+            None,
+            &dialect,
+            PdfOptions {
+                page_size: PageSize::A4,
+                theme: PdfThemeId::Classic,
+                show_page_numbers: true,
+            },
+        )
+        .expect("classic layout");
+        assert_eq!(classic_pages.len(), 1);
+        let svg = &classic_pages[0];
+        // Frontmatter parsed into metadata (duplicate title suppressed, never raw YAML code block).
+        assert!(!svg.contains("title: 中文长文排版测试"));
+        assert!(svg.contains("Papyrus"));
+        assert!(svg.contains("2026-12-30"));
+        assert_eq!(svg.matches("中文长文排版测试").count(), 1);
+        // Alert renders cleanly without leaking raw `[!NOTE]` marker.
+        assert!(!svg.contains("[!NOTE]"));
+        assert!(svg.contains("提示块不应暴露原始标记。"));
+        // Footnote renders as superscript `1` and bottom numbered entry.
+        assert!(!svg.contains("[^note1]"));
+        assert!(svg.contains("这是正式编号的脚注正文。"));
+        // Classic theme uses serif font family; single-page docs cleanly omit page footers.
+        assert!(svg.contains("Source Han Serif SC"));
+        assert!(!svg.contains(">1 / 1<"));
+
+        // Multi-page documents show centered `i / N` page numbers when enabled and omit when disabled.
+        let multi = format!(
+            "{source}\n{}",
+            "分页段落用于验证多页页码与关闭选项。\n\n".repeat(45)
+        );
+        let with_nums = layout_page_svgs_with_options(
+            &multi,
+            None,
+            &dialect,
+            PdfOptions {
+                page_size: PageSize::A4,
+                theme: PdfThemeId::Classic,
+                show_page_numbers: true,
+            },
+        )
+        .expect("classic multi-page layout");
+        assert!(with_nums.len() >= 2);
+        let n = with_nums.len();
+        assert!(with_nums[0].contains(&format!(">1 / {n}<")));
+        assert!(with_nums[n - 1].contains(&format!(">{n} / {n}<")));
+
+        let no_footer = layout_page_svgs_with_options(
+            &multi,
+            None,
+            &dialect,
+            PdfOptions {
+                page_size: PageSize::A4,
+                theme: PdfThemeId::Technical,
+                show_page_numbers: false,
+            },
+        )
+        .expect("technical multi-page layout without page numbers");
+        assert!(no_footer.len() >= 2);
+        assert!(!no_footer[0].contains(&format!(">1 / {}<", no_footer.len())));
+    }
 }

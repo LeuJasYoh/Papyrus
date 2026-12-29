@@ -150,14 +150,15 @@ fn preview_html_and_pdf_preserve_full_content_and_embedded_media() {
         !joined.contains("==条目")
             && !joined.contains(r"\eqref{")
             && !joined.contains(r"\label{")
-            && !joined.contains("PMATH"),
+            && !joined.contains("PMATH")
+            && !joined.contains("[^note1]"),
         "PDF leaked raw syntax tokens"
     );
     for needle in [
         "Papyrus 综合渲染验收文档",
         "条目1",
         "条目32",
-        "[^note1]:",
+        "1.",
         "标准重力加速度与文档级宏均已核对",
     ] {
         assert!(joined.contains(needle), "PDF missing: {needle}");

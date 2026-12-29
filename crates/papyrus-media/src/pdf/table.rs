@@ -228,8 +228,26 @@ pub(super) fn layout_table(
     let header_height = table_ctx.group_height(header_range.clone());
     let repeat_header =
         header_rows > 0 && header_height + table_lh + 2.0 * pad_y <= paginator.content_height();
+    let body_groups = partition_rowspan_groups(grid, header_rows..total_rows);
 
+    // Keep the table header attached to at least the first body row (or one slice line
+    // of an oversized body row) so a table header is never orphaned at the bottom of a page.
     if header_rows > 0 {
+        let min_body_h = body_groups
+            .first()
+            .map(|g| {
+                let gh = table_ctx.group_height(g.clone());
+                let min_slice = table_lh + 2.0 * pad_y;
+                if gh + header_height <= paginator.content_height() {
+                    gh
+                } else {
+                    min_slice
+                }
+            })
+            .unwrap_or(0.0);
+        if header_height + min_body_h <= paginator.content_height() {
+            paginator.ensure_space(header_height + min_body_h)?;
+        }
         draw_row_group(
             paginator,
             &table_ctx,
@@ -242,7 +260,6 @@ pub(super) fn layout_table(
         )?;
     }
 
-    let body_groups = partition_rowspan_groups(grid, header_rows..total_rows);
     let group_count = body_groups.len();
     for (g_idx, group) in body_groups.into_iter().enumerate() {
         draw_row_group(
@@ -1075,5 +1092,31 @@ mod tests {
             !svg.contains(">）</text>") && !svg.contains(">)</text>"),
             "closing parenthesis was orphaned onto its own line in table SVG"
         );
+    }
+
+    #[test]
+    fn table_header_is_never_orphaned_at_page_bottom() {
+        // Fill most of page 1, then place a multi-row header HTML table near the page bottom.
+        let mut source = String::from("# 页尾表头防孤立测试\n\n");
+        for i in 0..33 {
+            source.push_str(&format!(
+                "占位正文行 {i}，用于将后续表格推至页尾边界附近。\n\n"
+            ));
+        }
+        source.push_str(
+            "<table><thead><tr><th rowspan=\"2\">表头甲</th><th colspan=\"2\">分组表头</th></tr><tr><th>子栏一</th><th>子栏二</th></tr></thead><tbody><tr><td>首行数据</td><td>值一</td><td>值二</td></tr></tbody></table>\n",
+        );
+        let blocks = parse_document(&source).unwrap();
+        let mut measurer = Measurer::new(system_fontdb());
+        let pages = paginate(&blocks, &mut measurer, None, PageSize::A4).unwrap();
+        // Whichever page contains `表头甲` must also contain `首行数据` (never an orphaned header).
+        for (idx, page) in pages.iter().enumerate() {
+            if page.contains("表头甲") {
+                assert!(
+                    page.contains("首行数据"),
+                    "page {idx} has an orphaned table header without its first body row"
+                );
+            }
+        }
     }
 }

@@ -183,17 +183,51 @@ fn polish_styles_xml(xml: &str) -> String {
         return xml.to_owned();
     };
     let block = &xml[defaults_pos..defaults_pos + end_rel];
-    if block.contains("w:eastAsia=") {
-        return xml.to_owned();
-    }
     let Some(rfonts_rel) = block.find("<w:rFonts ") else {
         return xml.to_owned();
     };
-    let insert_at = defaults_pos + rfonts_rel + "<w:rFonts ".len();
+    let rfonts_start = defaults_pos + rfonts_rel;
+    let Some(rfonts_end_rel) = xml[rfonts_start..defaults_pos + end_rel].find('>') else {
+        return xml.to_owned();
+    };
+    let rfonts_end = rfonts_start + rfonts_end_rel + 1;
+    let tag = &xml[rfonts_start..rfonts_end];
+    if tag.contains("w:eastAsia=") {
+        return xml.to_owned();
+    }
+    // Remove `w:eastAsiaTheme="..."` if present so Word honours the explicit `w:eastAsia` font.
+    let cleaned = strip_xml_attr(tag, "w:eastAsiaTheme");
+    let insert_at = "<w:rFonts ".len();
+    let mut patched = String::with_capacity(cleaned.len() + 32);
+    patched.push_str(&cleaned[..insert_at]);
+    patched.push_str("w:eastAsia=\"Microsoft YaHei\" ");
+    patched.push_str(&cleaned[insert_at..]);
+
     let mut out = String::with_capacity(xml.len() + 32);
-    out.push_str(&xml[..insert_at]);
-    out.push_str("w:eastAsia=\"Microsoft YaHei\" ");
-    out.push_str(&xml[insert_at..]);
+    out.push_str(&xml[..rfonts_start]);
+    out.push_str(&patched);
+    out.push_str(&xml[rfonts_end..]);
+    out
+}
+
+fn strip_xml_attr(tag: &str, attr_name: &str) -> String {
+    let needle = format!("{attr_name}=\"");
+    let Some(pos) = tag.find(&needle) else {
+        return tag.to_owned();
+    };
+    let val_start = pos + needle.len();
+    let Some(val_end_rel) = tag[val_start..].find('"') else {
+        return tag.to_owned();
+    };
+    let attr_end = val_start + val_end_rel + 1;
+    let trim_start = if pos > 0 && tag.as_bytes()[pos - 1] == b' ' {
+        pos - 1
+    } else {
+        pos
+    };
+    let mut out = String::with_capacity(tag.len());
+    out.push_str(&tag[..trim_start]);
+    out.push_str(&tag[attr_end..]);
     out
 }
 
@@ -381,9 +415,16 @@ mod tests {
         // Idempotent on second pass.
         assert_eq!(polish_document_xml(&out), out);
 
-        let styles = "<w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii=\"Calibri\"/></w:rPr></w:rPrDefault></w:docDefaults>";
+        let styles = concat!(
+            "<w:docDefaults><w:rPrDefault><w:rPr>",
+            "<w:rFonts w:asciiTheme=\"minorHAnsi\" w:eastAsiaTheme=\"minorEastAsia\" w:hAnsiTheme=\"minorHAnsi\" />",
+            "<w:lang w:val=\"en-US\" w:eastAsia=\"zh-CN\" />",
+            "</w:rPr></w:rPrDefault></w:docDefaults>",
+        );
         let out_styles = polish_styles_xml(styles);
-        assert!(out_styles.contains("w:eastAsia=\"Microsoft YaHei\""));
+        assert!(out_styles.contains("<w:rFonts w:eastAsia=\"Microsoft YaHei\""));
+        assert!(!out_styles.contains("w:eastAsiaTheme="));
+        assert!(out_styles.contains("<w:lang w:val=\"en-US\" w:eastAsia=\"zh-CN\" />"));
         assert_eq!(polish_styles_xml(&out_styles), out_styles);
     }
 }

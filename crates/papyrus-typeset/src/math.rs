@@ -1253,6 +1253,7 @@ fn symbol_command(name: &str) -> Option<&'static str> {
         "implies" => "⇒",
         "iff" => "⇔",
         "mapsto" => "↦",
+        "mapsfrom" => "↤",
         "longrightarrow" => "⟶",
         "longleftarrow" => "⟵",
         // _misc
@@ -1328,6 +1329,7 @@ fn symbol_command(name: &str) -> Option<&'static str> {
         "circlearrowright" => "↻",
         "leadsto" | "rightsquigarrow" => "⇝",
         "longmapsto" => "⟼",
+        "longmapsfrom" => "⟻",
         "Longrightarrow" => "⟹",
         "Longleftarrow" => "⟸",
         "Longleftrightarrow" => "⟺",

@@ -1808,8 +1808,12 @@ body {
     \"Source Han Sans SC\", \"Segoe UI\", sans-serif;
   font-size: 16px;
   line-height: 1.8;
+  overflow-x: clip;
 }
-main.markdown-body { max-width: 860px; margin: 0 auto; padding: 32px 24px 64px; }
+main.markdown-body {
+  max-width: 840px; width: 100%; min-width: 0; margin: 0 auto;
+  padding: 32px 24px 64px; overflow-wrap: anywhere;
+}
 h1, h2, h3, h4, h5, h6 { line-height: 1.4; margin: 1.6em 0 0.8em; font-weight: 600; }
 h1 { font-size: 1.9em; border-bottom: 1px solid #d0d7de; padding-bottom: 0.3em; }
 h2 { font-size: 1.5em; border-bottom: 1px solid #d0d7de; padding-bottom: 0.3em; }
@@ -1904,8 +1908,9 @@ aside.papyrus-toc li { margin: 4px 0; }
 }
 @media (max-width: 640px) {
   body { font-size: 15px; line-height: 1.75; }
-  main.markdown-body { padding: 20px 14px 48px; }
-  pre { padding: 10px 12px; }
+  main.markdown-body { padding: 20px 14px 48px; max-width: 100%; }
+  img { max-width: 100% !important; height: auto !important; }
+  pre { padding: 10px 12px; max-width: 100%; }
   th, td { padding: 5px 8px; }
 }
 @media print {

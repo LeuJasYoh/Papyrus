@@ -885,3 +885,103 @@ fn real_pandoc_safety_overwrite_and_forced_kill_cleanup() {
         .collect();
     assert!(leftover.is_empty(), "leftover pandoc temps: {leftover:?}");
 }
+
+#[test]
+fn html_frontmatter_footnote_backlinks_and_katex_extensions_render_offline() {
+    let source = "\
+---
+title: 测试标题
+author: Papyrus
+tags: [设计, 排版]
+---
+
+# 测试标题
+
+正文引用脚注[^k1]，并包含扩展命令：$A \\mapsfrom B$ 与 $\\reflectbox{R}$、$\\mathreflectbox{x}$。
+
+[^k1]: 脚注应提供返回链接。
+";
+    let dialect = DialectOptions::default();
+    let styled = html_with_sidebar(source, None, &dialect, true).expect("styled HTML");
+    // Frontmatter bar shown, duplicate title suppressed.
+    assert!(styled.contains("class=\"papyrus-frontmatter\""));
+    assert!(styled.contains("Papyrus"));
+    assert_eq!(
+        styled.matches("测试标题").count(),
+        2,
+        "title should appear once in TOC and once in H1 (not duplicated in frontmatter bar)"
+    );
+    // Clickable footnote reference + return backlink.
+    assert!(styled.contains("id=\"fnref-k1-1\""));
+    assert!(styled.contains("href=\"#fn-k1\""));
+    assert!(styled.contains("id=\"fn-k1\""));
+    assert!(styled.contains("class=\"footnote-backref\""));
+    assert!(styled.contains("href=\"#fnref-k1-1\""));
+    // All 3 KaTeX extension formulas rasterize into embedded PNG `<img>` elements (alt retains source).
+    assert_eq!(
+        styled.matches("data:image/png;base64,").count(),
+        3,
+        "mapsfrom, reflectbox, and mathreflectbox must all render as PNG images in HTML"
+    );
+    assert!(styled.contains("alt=\"A \\mapsfrom B\""));
+    assert!(styled.contains("alt=\"\\reflectbox{R}\""));
+    assert!(styled.contains("alt=\"\\mathreflectbox{x}\""));
+}
+
+#[test]
+fn latex_companion_assets_anti_overwrite_and_failure_cleanup() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let dialect = DialectOptions::default();
+    let never = AtomicBool::new(false);
+
+    // Document with a Mermaid diagram so LaTeX preprocessing generates a companion PNG asset.
+    let source = "# 资产保护测试\n\n```mermaid\nflowchart LR\n  A[起] --> B[止]\n```\n";
+
+    // 1. Pre-existing `<stem>_assets/` directory must block export with AlreadyExists
+    //    and remain completely untouched!
+    let existing_assets = dir.join("keep_assets");
+    fs::create_dir(&existing_assets).unwrap();
+    let sentinel = existing_assets.join("user_file.txt");
+    fs::write(&sentinel, b"DO_NOT_TOUCH").unwrap();
+    let target = dir.join("keep.tex");
+
+    let err = pandoc_with_options_cancellable(
+        source,
+        &target,
+        Some(dir),
+        Some("no-such-pandoc-binary.exe"),
+        &dialect,
+        &never,
+        Duration::from_secs(10),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+    assert!(!target.exists());
+    assert_eq!(fs::read(&sentinel).unwrap(), b"DO_NOT_TOUCH");
+
+    // 2. Failed `.tex` export (missing Pandoc) must leave neither `.tex`, `_assets/`, nor temp dirs.
+    let fail_target = dir.join("failed.tex");
+    let err = pandoc_with_options_cancellable(
+        source,
+        &fail_target,
+        Some(dir),
+        Some("no-such-pandoc-binary.exe"),
+        &dialect,
+        &never,
+        Duration::from_secs(10),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    assert!(!fail_target.exists());
+    assert!(!dir.join("failed_assets").exists());
+    let leftover: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".papyrus-"))
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "failed .tex export leaked temps: {leftover:?}"
+    );
+}
