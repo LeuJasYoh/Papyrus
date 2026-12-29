@@ -2,11 +2,14 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 
+use papyrus_typeset::{is_cjk_wide, is_no_end, is_no_start};
 use resvg::usvg;
 
+#[cfg(test)]
+use super::BODY_SIZE;
 use super::parse::{Inline, Style};
 use super::{
-    BODY_SIZE, MAX_MEASUREMENTS, MONO_FAMILIES, SANS_FAMILIES, WIDTH_SAFETY, invalid_input,
+    MAX_MEASUREMENTS, MONO_FAMILIES, SANS_FAMILIES, SERIF_FAMILIES, WIDTH_SAFETY, invalid_input,
 };
 
 /// Shared system font database, loaded once per process across `vector` and `pdf`.
@@ -21,48 +24,56 @@ pub(super) struct FontSpec {
     pub(super) bold: bool,
     pub(super) italic: bool,
     pub(super) mono: bool,
+    pub(super) serif: bool,
 }
 
 impl FontSpec {
+    #[cfg(test)]
     pub(super) fn body() -> Self {
         Self {
             size: BODY_SIZE,
             bold: false,
             italic: false,
             mono: false,
+            serif: false,
         }
     }
 
     pub(super) fn with_style(self, style: Style) -> Self {
         Self {
             size: if style.script.is_some() {
-                self.size * 0.75
+                self.size * 0.72
             } else {
                 self.size
             },
             bold: self.bold || style.bold,
             italic: self.italic || style.italic,
             mono: self.mono || style.code,
+            serif: self.serif,
         }
     }
 
     pub(super) fn families(self) -> &'static str {
         if self.mono {
             MONO_FAMILIES
+        } else if self.serif {
+            SERIF_FAMILIES
         } else {
             SANS_FAMILIES
         }
     }
 
     fn key_flags(self) -> u8 {
-        u8::from(self.bold) | (u8::from(self.italic) << 1) | (u8::from(self.mono) << 2)
+        u8::from(self.bold)
+            | (u8::from(self.italic) << 1)
+            | (u8::from(self.mono) << 2)
+            | (u8::from(self.serif) << 3)
     }
 }
 
 /// Measures text by letting `usvg` shape it into paths and reading the ink
-/// bounding box — the same shaping used for final rendering. Results are
-/// cached; a conservative per-character estimate is used when no font could
-/// be resolved, so layout always makes progress.
+/// bounding box — the same shaping used for final rendering. Leading/trailing
+/// ASCII spaces are added explicitly because SVG ink bboxes omit edge spaces.
 pub(super) struct Measurer {
     options: usvg::Options<'static>,
     cache: HashMap<(String, u32, u8), f32>,
@@ -91,9 +102,26 @@ impl Measurer {
         if text.is_empty() {
             return Ok(0.0);
         }
-        let key = (text.to_string(), spec.size.to_bits(), spec.key_flags());
+        let leading_spaces = text.bytes().take_while(|&b| b == b' ').count();
+        let trimmed = text.trim_matches(' ');
+        let trailing_spaces = if trimmed.is_empty() {
+            0
+        } else {
+            text.bytes().rev().take_while(|&b| b == b' ').count()
+        };
+        let space_adv = if spec.mono {
+            spec.size * 0.55
+        } else {
+            spec.size * 0.30
+        };
+        let edge_space_w = (leading_spaces + trailing_spaces) as f32 * space_adv;
+        if trimmed.is_empty() {
+            return Ok(edge_space_w);
+        }
+
+        let key = (trimmed.to_string(), spec.size.to_bits(), spec.key_flags());
         if let Some(&width) = self.cache.get(&key) {
-            return Ok(width);
+            return Ok(width + edge_space_w);
         }
         if self.parses >= MAX_MEASUREMENTS {
             return Err(invalid_input("text measurement budget exceeded"));
@@ -107,7 +135,7 @@ impl Measurer {
             spec.size,
             if spec.bold { "bold" } else { "normal" },
             if spec.italic { "italic" } else { "normal" },
-            escape_xml(text),
+            escape_xml(trimmed),
         );
         let measured = match usvg::Tree::from_str(&svg, &self.options) {
             Ok(tree) if !tree.root().children().is_empty() => {
@@ -118,10 +146,10 @@ impl Measurer {
         let width = if measured > 0.0 {
             measured
         } else {
-            estimate_width(text, spec.size, spec.mono)
+            estimate_width(trimmed, spec.size, spec.mono)
         };
         self.cache.insert(key, width);
-        Ok(width)
+        Ok(width + edge_space_w)
     }
 }
 
@@ -129,26 +157,15 @@ impl Measurer {
 fn estimate_width(text: &str, size: f32, mono: bool) -> f32 {
     text.chars()
         .map(|c| {
-            if is_wide(c) {
+            if is_cjk_wide(c) {
                 size
             } else if c == ' ' {
-                if mono { size * 0.55 } else { size * 0.3 }
+                if mono { size * 0.55 } else { size * 0.30 }
             } else {
                 size * 0.55
             }
         })
         .sum()
-}
-
-/// Full-width/CJK characters that occupy one em and may break anywhere.
-fn is_wide(c: char) -> bool {
-    let u = c as u32;
-    (0x2E80..=0x9FFF).contains(&u)
-        || (0xF900..=0xFAFF).contains(&u)
-        || (0xFE30..=0xFE4F).contains(&u)
-        || (0x3000..=0x30FF).contains(&u)
-        || (0xFF00..=0xFFEF).contains(&u)
-        || (0x20000..=0x2FA1F).contains(&u)
 }
 
 pub(super) fn escape_xml(text: &str) -> String {
@@ -167,10 +184,10 @@ pub(super) fn escape_xml(text: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Wrapping
+// Unified CJK Kinsoku Tokenization & Wrapping
 // ---------------------------------------------------------------------------
 
-/// A wrappable piece: styled text or a forced line break.
+/// A wrappable piece: styled text, inline formula image, or forced line break.
 pub(super) struct FormulaImage {
     pub(super) png: String,
     pub(super) width: f32,
@@ -183,8 +200,11 @@ pub(super) enum Piece {
     Break,
 }
 
-/// Split inlines into wrap tokens: one per CJK character, one per Latin word,
-/// with spaces attached to the preceding token.
+/// Split inlines into wrap tokens honoring `papyrus-typeset` CJK kinsoku rules:
+/// - Opening punctuation (`is_no_end`) stays glued to the following token.
+/// - Closing punctuation (`is_no_start`) stays glued to the preceding token.
+/// - CJK ideographs break cleanly between characters; Latin words, numbers,
+///   units, color codes, and hyphenated tokens remain cohesive.
 pub(super) fn tokenize(inlines: &[Inline]) -> Vec<Piece> {
     let mut pieces: Vec<Piece> = Vec::new();
     for inline in inlines {
@@ -215,13 +235,19 @@ fn tokenize_text(pieces: &mut Vec<Piece>, text: &str, style: Style) {
         } else if c.is_whitespace() {
             flush_word(pieces, &mut word, style);
             match pieces.last_mut() {
-                Some(Piece::Text { text, .. }) => text.push(' '),
+                Some(Piece::Text {
+                    text: last,
+                    style: last_style,
+                }) if *last_style == style => last.push(' '),
                 _ => pieces.push(Piece::Text {
                     text: " ".to_string(),
                     style,
                 }),
             }
-        } else if is_wide(c) {
+        } else if is_cjk_wide(c)
+            || (is_no_end(c) && !matches!(c, '"' | '\''))
+            || (is_no_start(c) && !matches!(c, '"' | '\'' | '.' | ':' | '-'))
+        {
             flush_word(pieces, &mut word, style);
             pieces.push(Piece::Text {
                 text: c.to_string(),
@@ -243,8 +269,107 @@ fn flush_word(pieces: &mut Vec<Piece>, word: &mut String, style: Style) {
     }
 }
 
+/// Returns `true` when `piece` cannot start a new line (closing punctuation per
+/// `papyrus_typeset::is_no_start`, or pure whitespace).
+fn piece_forbids_break_before(piece: &Piece) -> bool {
+    match piece {
+        Piece::Text { text, .. } => {
+            let trimmed = text.trim_end_matches(' ');
+            if trimmed.is_empty() {
+                return true;
+            }
+            let first = trimmed.chars().next().unwrap();
+            // Do not treat ASCII straight quotes as unconditional no-start when starting a quoted word.
+            !matches!(first, '"' | '\'') && is_no_start(first)
+        }
+        Piece::Formula(_) | Piece::Break => false,
+    }
+}
+
+/// Returns `true` when `piece` cannot end a line (opening punctuation per
+/// `papyrus_typeset::is_no_end`).
+fn piece_forbids_break_after(piece: &Piece) -> bool {
+    match piece {
+        Piece::Text { text, .. } => {
+            let trimmed = text.trim_end_matches(' ');
+            let Some(last) = trimmed.chars().next_back() else {
+                return false;
+            };
+            !matches!(last, '"' | '\'') && is_no_end(last)
+        }
+        Piece::Formula(_) | Piece::Break => false,
+    }
+}
+
+/// Group pieces into contiguous indivisible clusters that respect CJK kinsoku
+/// (`is_no_start` / `is_no_end`) even across inline style boundaries (e.g.
+/// `**加粗**。` or `` `code`） ``) and keep short parenthetical Latin phrases
+/// (`（Segoe UI）`, `(100%)`) intact whenever reasonable.
+fn group_kinsoku_clusters(pieces: &[Piece]) -> Vec<std::ops::Range<usize>> {
+    let mut clusters: Vec<std::ops::Range<usize>> = Vec::new();
+    let n = pieces.len();
+    let mut i = 0usize;
+    while i < n {
+        if matches!(pieces[i], Piece::Break) {
+            clusters.push(i..i + 1);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut end = i + 1;
+        while end < n && !matches!(pieces[end], Piece::Break) {
+            if piece_forbids_break_after(&pieces[end - 1])
+                || piece_forbids_break_before(&pieces[end])
+            {
+                end += 1;
+                continue;
+            }
+            // Keep short parenthetical ASCII/Latin expressions like `（Segoe UI）` or `(A4)` cohesive
+            // as one cluster if their total character length is modest (<= 16 chars) and no slash/comma inside.
+            if is_open_paren_piece(&pieces[start])
+                && let Some(close_end) = find_short_paren_close(pieces, start)
+                && end < close_end
+            {
+                end = close_end;
+                continue;
+            }
+            break;
+        }
+        clusters.push(start..end);
+        i = end;
+    }
+    clusters
+}
+
+fn is_open_paren_piece(piece: &Piece) -> bool {
+    matches!(piece, Piece::Text { text, .. } if matches!(text.trim(), "（" | "("))
+}
+
+fn find_short_paren_close(pieces: &[Piece], start: usize) -> Option<usize> {
+    let mut chars = 0usize;
+    for (idx, p) in pieces.iter().enumerate().skip(start + 1) {
+        match p {
+            Piece::Break | Piece::Formula(_) => return None,
+            Piece::Text { text, .. } => {
+                if text.contains('/') || text.contains('、') || text.contains('，') {
+                    return None;
+                }
+                chars += text.chars().count();
+                if chars > 18 {
+                    return None;
+                }
+                let trimmed = text.trim_end_matches(' ');
+                if trimmed.ends_with('）') || trimmed.ends_with(')') {
+                    return Some(idx + 1);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// A laid-out line: styled segments and their summed measured width.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Line {
     // (empty piece index, horizontal advance at its start, image)
     pub(super) formulas: Vec<(usize, f32, Arc<FormulaImage>)>,
@@ -256,65 +381,265 @@ impl Line {
     fn new() -> Self {
         Self::default()
     }
+
+    /// Approximate display character count of non-whitespace content on this line.
+    fn content_char_count(&self) -> usize {
+        self.pieces
+            .iter()
+            .map(|(s, _)| s.chars().filter(|c| !c.is_whitespace()).count())
+            .sum::<usize>()
+            + self.formulas.len() * 3
+    }
+
+    fn is_empty_content(&self) -> bool {
+        self.pieces.is_empty() && self.formulas.is_empty()
+    }
 }
 
-/// Greedy wrap with a width safety factor; over-wide tokens are hard-split
-/// by character so no line can overflow the content box.
+/// Greedy wrap with unified CJK kinsoku rules and width safety factor; over-wide
+/// tokens are hard-split by character so no line can overflow the content box.
 pub(super) fn wrap_pieces(
     pieces: &[Piece],
     base: FontSpec,
     available: f32,
     measurer: &mut Measurer,
 ) -> io::Result<Vec<Line>> {
+    wrap_pieces_inner(pieces, base, available, measurer, !base.mono)
+}
+
+/// Wrap code lines while preserving leading indentation spaces verbatim.
+pub(super) fn wrap_code_pieces(
+    pieces: &[Piece],
+    base: FontSpec,
+    available: f32,
+    measurer: &mut Measurer,
+) -> io::Result<Vec<Line>> {
+    wrap_pieces_inner(pieces, base, available, measurer, false)
+}
+
+fn measure_piece(piece: &Piece, base: FontSpec, measurer: &mut Measurer) -> io::Result<f32> {
+    match piece {
+        Piece::Formula(img) => Ok(img.width),
+        Piece::Text { text, style } => measurer.width(text, base.with_style(*style)),
+        Piece::Break => Ok(0.0),
+    }
+}
+
+fn wrap_pieces_inner(
+    pieces: &[Piece],
+    base: FontSpec,
+    available: f32,
+    measurer: &mut Measurer,
+    prose_mode: bool,
+) -> io::Result<Vec<Line>> {
     let available = available.max(8.0);
+    let clusters = if prose_mode {
+        group_kinsoku_clusters(pieces)
+    } else {
+        (0..pieces.len()).map(|i| i..i + 1).collect()
+    };
+
     let mut lines: Vec<Line> = Vec::new();
     let mut current = Line::new();
-    for piece in pieces {
-        match piece {
-            Piece::Formula(img) => {
-                if !current.pieces.is_empty() && current.width + img.width > available {
-                    lines.push(std::mem::take(&mut current));
-                }
-                current
-                    .formulas
-                    .push((current.pieces.len(), current.width, img.clone()));
-                current.pieces.push((String::new(), Style::default()));
-                current.width += img.width;
+
+    for cluster in clusters {
+        if cluster.len() == 1 && matches!(pieces[cluster.start], Piece::Break) {
+            lines.push(std::mem::take(&mut current));
+            continue;
+        }
+        // Measure total width of the indivisible cluster.
+        let mut cluster_w = 0.0f32;
+        for idx in cluster.clone() {
+            cluster_w += measure_piece(&pieces[idx], base, measurer)?;
+        }
+
+        // Measure cluster width excluding trailing spaces (trailing spaces may hang at EOL).
+        let trimmed_cluster_w = if prose_mode {
+            measure_cluster_trimmed(&pieces[cluster.clone()], base, measurer)?
+        } else {
+            cluster_w
+        };
+
+        if trimmed_cluster_w * WIDTH_SAFETY > available {
+            if !current.is_empty_content() {
+                lines.push(std::mem::take(&mut current));
             }
-            Piece::Break => lines.push(std::mem::take(&mut current)),
+            // Cluster itself is wider than a full line -> fall back piece-by-piece with hard_split.
+            for idx in cluster {
+                append_piece_with_hard_split(
+                    &pieces[idx],
+                    base,
+                    available,
+                    measurer,
+                    &mut lines,
+                    &mut current,
+                    prose_mode,
+                )?;
+            }
+        } else if (current.width + trimmed_cluster_w) * WIDTH_SAFETY <= available
+            || current.is_empty_content()
+        {
+            append_cluster_to_line(&pieces[cluster], base, measurer, &mut current, prose_mode)?;
+        } else {
+            trim_line_trailing_space(&mut current, base, measurer)?;
+            lines.push(std::mem::take(&mut current));
+            append_cluster_to_line(&pieces[cluster], base, measurer, &mut current, prose_mode)?;
+        }
+    }
+    if !current.is_empty_content() {
+        if prose_mode {
+            trim_line_trailing_space(&mut current, base, measurer)?;
+        }
+        lines.push(current);
+    }
+
+    if prose_mode {
+        rebalance_widow_tail(&mut lines, base, available, measurer)?;
+    }
+
+    Ok(lines)
+}
+
+fn measure_cluster_trimmed(
+    cluster: &[Piece],
+    base: FontSpec,
+    measurer: &mut Measurer,
+) -> io::Result<f32> {
+    let mut total = 0.0f32;
+    for (idx, p) in cluster.iter().enumerate() {
+        let is_last = idx + 1 == cluster.len();
+        match p {
+            Piece::Formula(img) => total += img.width,
             Piece::Text { text, style } => {
-                let spec = base.with_style(*style);
-                let width = measurer.width(text, spec)?;
-                if width * WIDTH_SAFETY > available {
-                    if !current.pieces.is_empty() {
-                        lines.push(std::mem::take(&mut current));
-                    }
-                    hard_split(
-                        text,
-                        *style,
-                        base,
-                        available,
-                        measurer,
-                        &mut lines,
-                        &mut current,
-                    )?;
-                } else if (current.width + width) * WIDTH_SAFETY <= available
-                    || current.pieces.is_empty()
-                {
-                    current.pieces.push((text.clone(), *style));
-                    current.width += width;
+                let s = if is_last {
+                    text.trim_end_matches(' ')
                 } else {
-                    lines.push(std::mem::take(&mut current));
-                    current.pieces.push((text.clone(), *style));
-                    current.width = width;
+                    text.as_str()
+                };
+                total += measurer.width(s, base.with_style(*style))?;
+            }
+            Piece::Break => {}
+        }
+    }
+    Ok(total)
+}
+
+fn append_cluster_to_line(
+    cluster: &[Piece],
+    base: FontSpec,
+    measurer: &mut Measurer,
+    line: &mut Line,
+    prose_mode: bool,
+) -> io::Result<()> {
+    for p in cluster {
+        match p {
+            Piece::Formula(img) => {
+                line.formulas
+                    .push((line.pieces.len(), line.width, img.clone()));
+                line.pieces.push((String::new(), Style::default()));
+                line.width += img.width;
+            }
+            Piece::Text { text, style } => {
+                let text_slice = if prose_mode && line.is_empty_content() {
+                    text.trim_start_matches(' ')
+                } else {
+                    text.as_str()
+                };
+                if text_slice.is_empty() {
+                    continue;
                 }
+                let w = measurer.width(text_slice, base.with_style(*style))?;
+                line.pieces.push((text_slice.to_string(), *style));
+                line.width += w;
+            }
+            Piece::Break => {}
+        }
+    }
+    Ok(())
+}
+
+fn trim_line_trailing_space(
+    line: &mut Line,
+    base: FontSpec,
+    measurer: &mut Measurer,
+) -> io::Result<()> {
+    while let Some((last_text, style)) = line.pieces.last_mut() {
+        if last_text.is_empty() {
+            // Formula placeholder slot.
+            break;
+        }
+        let trimmed = last_text.trim_end_matches(' ');
+        if trimmed.len() == last_text.len() {
+            break;
+        }
+        let removed_w = measurer.width(last_text, base.with_style(*style))?
+            - measurer.width(trimmed, base.with_style(*style))?;
+        last_text.truncate(trimmed.len());
+        line.width = (line.width - removed_w).max(0.0);
+        if last_text.is_empty() {
+            line.pieces.pop();
+        } else {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn append_piece_with_hard_split(
+    piece: &Piece,
+    base: FontSpec,
+    available: f32,
+    measurer: &mut Measurer,
+    lines: &mut Vec<Line>,
+    current: &mut Line,
+    prose_mode: bool,
+) -> io::Result<()> {
+    match piece {
+        Piece::Formula(img) => {
+            if !current.is_empty_content() && (current.width + img.width) * WIDTH_SAFETY > available
+            {
+                lines.push(std::mem::take(current));
+            }
+            current
+                .formulas
+                .push((current.pieces.len(), current.width, img.clone()));
+            current.pieces.push((String::new(), Style::default()));
+            current.width += img.width;
+            Ok(())
+        }
+        Piece::Break => {
+            lines.push(std::mem::take(current));
+            Ok(())
+        }
+        Piece::Text { text, style } => {
+            let text_slice = if prose_mode && current.is_empty_content() {
+                text.trim_start_matches(' ')
+            } else {
+                text.as_str()
+            };
+            if text_slice.is_empty() {
+                return Ok(());
+            }
+            let spec = base.with_style(*style);
+            let width = measurer.width(text_slice, spec)?;
+            if width * WIDTH_SAFETY <= available {
+                if !current.is_empty_content() && (current.width + width) * WIDTH_SAFETY > available
+                {
+                    if prose_mode {
+                        trim_line_trailing_space(current, base, measurer)?;
+                    }
+                    lines.push(std::mem::take(current));
+                }
+                current.pieces.push((text_slice.to_string(), *style));
+                current.width += width;
+                Ok(())
+            } else {
+                hard_split(
+                    text_slice, *style, base, available, measurer, lines, current,
+                )
             }
         }
     }
-    if !current.pieces.is_empty() {
-        lines.push(current);
-    }
-    Ok(lines)
 }
 
 fn hard_split(
@@ -330,12 +655,74 @@ fn hard_split(
     for c in text.chars() {
         let piece = c.to_string();
         let width = measurer.width(&piece, spec)?;
-        if !current.pieces.is_empty() && (current.width + width) * WIDTH_SAFETY > available {
+        let forbid_start = !matches!(c, '"' | '\'') && is_no_start(c);
+        if !current.is_empty_content()
+            && !forbid_start
+            && (current.width + width) * WIDTH_SAFETY > available
+        {
             lines.push(std::mem::take(current));
         }
         current.pieces.push((piece, style));
         current.width += width;
     }
+    Ok(())
+}
+
+/// Prevent a prose paragraph from ending with a lonely 1–2 character/punctuation
+/// stub on its final line by pulling one clean trailing piece down from the
+/// penultimate line when both lines remain legally broken and within `available`.
+fn rebalance_widow_tail(
+    lines: &mut [Line],
+    base: FontSpec,
+    available: f32,
+    measurer: &mut Measurer,
+) -> io::Result<()> {
+    let len = lines.len();
+    if len < 2 {
+        return Ok(());
+    }
+    let last_chars = lines[len - 1].content_char_count();
+    if last_chars == 0 || last_chars > 2 || !lines[len - 1].formulas.is_empty() {
+        return Ok(());
+    }
+    let prev = &lines[len - 2];
+    if !prev.formulas.is_empty() || prev.pieces.len() < 4 || prev.content_char_count() < 6 {
+        return Ok(());
+    }
+    // Find the last index in `prev.pieces` we can cleanly detach without leaving
+    // an `is_no_end` char at the end of `prev` or starting `last` with `is_no_start`.
+    let mut split_at = prev.pieces.len() - 1;
+    while split_at > 1 {
+        let moving_first = prev.pieces[split_at].0.chars().next();
+        let stayed_last = prev.pieces[split_at - 1]
+            .0
+            .trim_end_matches(' ')
+            .chars()
+            .next_back();
+        let bad_start = moving_first.is_some_and(|c| !matches!(c, '"' | '\'') && is_no_start(c));
+        let bad_end = stayed_last.is_some_and(|c| !matches!(c, '"' | '\'') && is_no_end(c));
+        if !bad_start && !bad_end {
+            break;
+        }
+        split_at -= 1;
+    }
+    if split_at <= 1 || prev.pieces.len() - split_at > 3 {
+        return Ok(());
+    }
+    let mut moved_w = 0.0f32;
+    for (t, st) in &prev.pieces[split_at..] {
+        moved_w += measurer.width(t, base.with_style(*st))?;
+    }
+    if (moved_w + lines[len - 1].width) * WIDTH_SAFETY > available {
+        return Ok(());
+    }
+    let moved: Vec<(String, Style)> = lines[len - 2].pieces.drain(split_at..).collect();
+    lines[len - 2].width = (lines[len - 2].width - moved_w).max(0.0);
+    trim_line_trailing_space(&mut lines[len - 2], base, measurer)?;
+    let mut new_last_pieces = moved;
+    new_last_pieces.append(&mut lines[len - 1].pieces);
+    lines[len - 1].pieces = new_last_pieces;
+    lines[len - 1].width += moved_w;
     Ok(())
 }
 
@@ -368,6 +755,66 @@ mod tests {
                 line.width
             );
             assert!(!line.pieces.is_empty());
+        }
+        // Verify CJK kinsoku: no wrapped line starts with closing punctuation or ends with opening punctuation.
+        for line in &lines[1..] {
+            let line_str: String = line.pieces.iter().map(|(s, _)| s.as_str()).collect();
+            if let Some(first) = line_str.trim_start().chars().next() {
+                assert!(
+                    !is_no_start(first),
+                    "kinsoku violation: line starts with '{first}' in {line_str:?}"
+                );
+            }
+        }
+        for line in &lines[..lines.len() - 1] {
+            let line_str: String = line.pieces.iter().map(|(s, _)| s.as_str()).collect();
+            if let Some(last) = line_str.trim_end().chars().next_back() {
+                assert!(
+                    !is_no_end(last),
+                    "kinsoku violation: line ends with '{last}' in {line_str:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn kinsoku_prevents_orphan_closing_paren_and_colon_in_mixed_text() {
+        let mut measurer = Measurer::new(system_fontdb());
+        let samples = [
+            "现代无衬线（Segoe UI）",
+            "书卷衬线（思源宋体 / Times）",
+            "（即时预览中会收纳为安静的宏提示条，导出时自动隐藏，不干扰正文阅读）：",
+            "以下多语言代码段用于验证编辑器、含样式 HTML、PDF 与 Pandoc 导出的语法高亮与别名映射：",
+            "查找分布在相邻两行的“跨行”和“搜索”。",
+        ];
+        for text in samples {
+            let inlines = [Inline::Text {
+                text: text.to_string(),
+                style: Style::default(),
+            }];
+            for width in [85.0, 100.0, 115.0, 140.0, 220.0, 440.0] {
+                let lines =
+                    wrap_pieces(&tokenize(&inlines), FontSpec::body(), width, &mut measurer)
+                        .expect("wrap");
+                for line in &lines[1..] {
+                    let s: String = line.pieces.iter().map(|(t, _)| t.as_str()).collect();
+                    if let Some(first) = s.trim_start().chars().next() {
+                        assert!(
+                            !is_no_start(first),
+                            "width={width} line started with forbidden '{first}' in {s:?} (input={text:?})"
+                        );
+                    }
+                }
+                for line in &lines[..lines.len().saturating_sub(1)] {
+                    let s: String = line.pieces.iter().map(|(t, _)| t.as_str()).collect();
+                    if let Some(last) = s.trim_end().chars().next_back() {
+                        assert!(
+                            !is_no_end(last),
+                            "width={width} line ended with forbidden '{last}' in {s:?} (input={text:?})"
+                        );
+                    }
+                }
+            }
         }
     }
 

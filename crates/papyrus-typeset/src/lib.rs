@@ -210,8 +210,130 @@ fn trim_trailing_spaces(text: &str, start: usize, end: usize) -> usize {
     e
 }
 
-/// Characters prohibited at line start, including closing punctuation and small kana.
-fn is_no_start(c: char) -> bool {
+/// Full-width CJK ideograph / punctuation check shared across editor and PDF exporters.
+pub fn is_cjk_wide(c: char) -> bool {
+    let u = c as u32;
+    (0x2E80..=0x9FFF).contains(&u)
+        || (0xF900..=0xFAFF).contains(&u)
+        || (0xFE30..=0xFE4F).contains(&u)
+        || (0x3000..=0x30FF).contains(&u)
+        || (0xFF00..=0xFFEF).contains(&u)
+        || (0x20000..=0x2FA1F).contains(&u)
+}
+
+/// Allocate table column widths using natural widths, readable minima, and
+/// content wrapping weights so short columns never waste dead whitespace while
+/// prose columns starve and wrap excessively.
+///
+/// All input slices must have equal length. Non-finite or negative values clamp to zero.
+pub fn optimize_table_columns(
+    natural: &[f32],
+    minimum: &[f32],
+    weights: &[f32],
+    available: f32,
+) -> Vec<f32> {
+    assert_eq!(
+        natural.len(),
+        minimum.len(),
+        "natural 与 minimum 的列数必须一致"
+    );
+    assert_eq!(
+        natural.len(),
+        weights.len(),
+        "natural 与 weights 的列数必须一致"
+    );
+    let n = natural.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let avail = if available.is_finite() {
+        available.max(0.0)
+    } else {
+        0.0
+    };
+    let nat: Vec<f32> = natural
+        .iter()
+        .map(|&v| if v.is_finite() { v.max(0.0) } else { 0.0 })
+        .collect();
+    let mut floor: Vec<f32> = minimum
+        .iter()
+        .zip(&nat)
+        .map(|(&m, &nv)| {
+            let m = if m.is_finite() { m.max(0.0) } else { 0.0 };
+            m.min(nv.max(m.min(24.0)))
+        })
+        .collect();
+    let sum_nat: f32 = nat.iter().sum();
+    if sum_nat <= avail {
+        // Every column fits cleanly on one line. If the table already occupies
+        // most of the printable width, gently expand to align cleanly with margins.
+        if sum_nat > 0.0 && sum_nat >= avail * 0.72 {
+            let extra = avail - sum_nat;
+            return nat.iter().map(|&v| v + extra * (v / sum_nat)).collect();
+        }
+        return nat;
+    }
+
+    let sum_floor: f32 = floor.iter().sum();
+    if sum_floor >= avail && sum_floor > 0.0 {
+        let scale = avail / sum_floor;
+        for w in &mut floor {
+            *w *= scale;
+        }
+        return floor;
+    }
+
+    let mut widths = floor;
+    let mut remaining = avail - sum_floor;
+    let mut headroom: Vec<f32> = nat
+        .iter()
+        .zip(&widths)
+        .map(|(&nv, &fv)| (nv - fv).max(0.0))
+        .collect();
+    let w_norm: Vec<f32> = weights
+        .iter()
+        .zip(&headroom)
+        .map(|(&wt, &hr)| {
+            let base = if wt.is_finite() && wt > 0.0 { wt } else { 1.0 };
+            base * hr.max(1.0).sqrt()
+        })
+        .collect();
+
+    const EPS: f32 = 1e-3;
+    let mut active: Vec<usize> = (0..n).filter(|&i| headroom[i] > EPS).collect();
+    while remaining > EPS && !active.is_empty() {
+        let total_weight: f32 = active.iter().map(|&i| w_norm[i]).sum();
+        if total_weight <= EPS {
+            break;
+        }
+        let mut used = 0.0f32;
+        let mut capped_any = false;
+        for &i in &active {
+            let share = remaining * (w_norm[i] / total_weight);
+            if headroom[i] <= share {
+                widths[i] += headroom[i];
+                used += headroom[i];
+                headroom[i] = 0.0;
+                capped_any = true;
+            }
+        }
+        if capped_any {
+            remaining -= used;
+            active.retain(|&i| headroom[i] > EPS);
+        } else {
+            for &i in &active {
+                let share = remaining * (w_norm[i] / total_weight);
+                widths[i] += share;
+                headroom[i] -= share;
+            }
+            remaining = 0.0;
+        }
+    }
+    widths
+}
+
+/// Characters prohibited at line start, including CJK/Western closing punctuation and small kana.
+pub fn is_no_start(c: char) -> bool {
     matches!(
         c,
         '。' | '，'
@@ -283,13 +405,21 @@ fn is_no_start(c: char) -> bool {
             | '›'
             | '”'
             | '’'
+            | ','
+            | '.'
+            | ':'
+            | ';'
+            | '!'
+            | '?'
+            | '%'
+            | '‰'
             | '"'
             | '\''
     )
 }
 
 /// Opening punctuation prohibited at line end.
-fn is_no_end(c: char) -> bool {
+pub fn is_no_end(c: char) -> bool {
     matches!(
         c,
         '（' | '「'

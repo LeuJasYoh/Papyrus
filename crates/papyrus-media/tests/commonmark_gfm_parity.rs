@@ -195,15 +195,21 @@ fn long_nested_lists_task_lists_and_footnotes_preserve_all_content_across_pages(
         "[ ]",
         "长列表条目 01",
         "长列表条目 65",
-        "[^alpha]:",
-        "[^beta]:",
-        "[^table-note]:",
+        ">1.</text>",
+        ">2.</text>",
+        ">3.</text>",
         "第二段说明文字",
         "脚注内列表项",
         "表格与有序列表共同引用的脚注正文",
     ] {
         assert!(joined.contains(needle), "PDF missing: {needle}");
     }
+    assert!(
+        !joined.contains("[^alpha]")
+            && !joined.contains("[^beta]")
+            && !joined.contains("[^table-note]"),
+        "raw footnote syntax must not leak into PDF"
+    );
     assert!(
         joined.contains("fill=\"#CF222E\">fn</tspan>"),
         "PDF should syntax-highlight Rust code"
@@ -252,13 +258,13 @@ fn gfm_alerts_safe_html_and_xss_sanitization_match_across_outputs() {
     let pages = pdf::layout_page_svgs(md, None, &dialect).unwrap();
     let joined = pages.join("\n");
     for needle in [
-        "[!NOTE]",
+        "Note",
         "注意事项内容",
-        "[!TIP]",
+        "Tip",
         "实用技巧内容",
-        "[!WARNING]",
+        "Warning",
         "警告提示内容",
-        "[!CAUTION]",
+        "Caution",
         "危险操作警示",
         "展开详情",
         "折叠区正文内容",
@@ -267,6 +273,13 @@ fn gfm_alerts_safe_html_and_xss_sanitization_match_across_outputs() {
     ] {
         assert!(joined.contains(needle), "PDF missing: {needle}");
     }
+    assert!(
+        !joined.contains("[!NOTE]")
+            && !joined.contains("[!TIP]")
+            && !joined.contains("[!WARNING]")
+            && !joined.contains("[!CAUTION]"),
+        "raw alert markers must not leak into PDF"
+    );
 }
 
 #[test]

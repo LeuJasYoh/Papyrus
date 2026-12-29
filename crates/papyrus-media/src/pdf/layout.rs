@@ -2,18 +2,21 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use pulldown_cmark::BlockQuoteKind;
+
 use super::images::{
     ResolvedImage, base64_encode, encode_flattened_png, image_size, resolve_image, resolve_rich,
 };
 use super::parse::{Block, Inline, Script, Style};
 use super::table::layout_table;
 use super::text::{
-    FontSpec, FormulaImage, Line, Measurer, Piece, escape_xml, tokenize, wrap_pieces,
+    FontSpec, FormulaImage, Line, Measurer, Piece, escape_xml, tokenize, wrap_code_pieces,
+    wrap_pieces,
 };
+use super::theme::PdfTheme;
 use super::{
-    BASELINE_FACTOR, BODY_LH, BODY_SIZE, CELL_PAD, CODE_BG, CODE_LH, CODE_PAD, CODE_SIZE,
-    CONTENT_TOP, HEADING_SIZES, LIST_INDENT, MAX_IMAGES, MAX_PAGE_ELEMENTS, MAX_PAGES, PageSize,
-    QUOTE_INDENT, TABLE_LH, invalid_input,
+    BASELINE_FACTOR, CELL_PAD, CODE_LH, CODE_PAD, LIST_INDENT, MAX_IMAGES, MAX_PAGE_ELEMENTS,
+    MAX_PAGES, PageSize, QUOTE_INDENT, TABLE_LH, invalid_input,
 };
 
 /// Horizontal flow context for a block container.
@@ -22,8 +25,13 @@ pub(super) struct Flow {
     pub(super) x: f32,
     pub(super) width: f32,
     pub(super) color: &'static str,
-    /// Optional quote bar drawn at this x for every text line.
+    /// Optional vertical accent bar drawn at this x for every line (quotes & alerts).
     pub(super) bar_x: Option<f32>,
+    pub(super) bar_color: &'static str,
+    /// Optional subtle background band drawn behind every line (alerts).
+    pub(super) bg_fill: Option<(f32, f32, &'static str)>,
+    /// Font scale multiplier (e.g. `0.86` for footnote definitions).
+    pub(super) font_scale: f32,
 }
 
 pub(super) struct LayoutCtx<'a> {
@@ -35,6 +43,7 @@ pub(super) struct LayoutCtx<'a> {
 /// Accumulates SVG bodies per page and tracks the vertical cursor.
 pub(super) struct Paginator {
     page_size: PageSize,
+    theme: PdfTheme,
     pages: Vec<String>,
     body: String,
     pub(super) y: f32,
@@ -42,22 +51,31 @@ pub(super) struct Paginator {
 }
 
 impl Paginator {
-    pub(super) fn new(page_size: PageSize) -> Self {
+    pub(super) fn new(page_size: PageSize, theme: PdfTheme) -> Self {
         Self {
             page_size,
+            theme,
             pages: Vec::new(),
             body: String::new(),
-            y: CONTENT_TOP,
+            y: theme.margin_top,
             elements: 0,
         }
     }
 
+    pub(super) fn theme(&self) -> PdfTheme {
+        self.theme
+    }
+
+    pub(super) fn content_top(&self) -> f32 {
+        self.theme.margin_top
+    }
+
     pub(super) fn content_bottom(&self) -> f32 {
-        self.page_size.content_bottom()
+        self.page_size.height - self.theme.margin_bottom
     }
 
     pub(super) fn content_height(&self) -> f32 {
-        self.page_size.content_height()
+        self.content_bottom() - self.content_top()
     }
 
     pub(super) fn new_page(&mut self) -> io::Result<()> {
@@ -65,13 +83,13 @@ impl Paginator {
             return Err(invalid_input("page count exceeds the limit"));
         }
         self.pages.push(std::mem::take(&mut self.body));
-        self.y = CONTENT_TOP;
+        self.y = self.theme.margin_top;
         self.elements = 0;
         Ok(())
     }
 
     pub(super) fn ensure_space(&mut self, height: f32) -> io::Result<()> {
-        if self.y + height > self.content_bottom() + 0.01 && self.y > CONTENT_TOP + 0.01 {
+        if self.y + height > self.content_bottom() + 0.01 && self.y > self.content_top() + 0.01 {
             self.new_page()?;
         }
         Ok(())
@@ -99,23 +117,33 @@ impl Paginator {
         ))
     }
 
-    pub(super) fn stroke_rect(
+    pub(super) fn stroke_rect_styled(
         &mut self,
         x: f32,
         y: f32,
         width: f32,
         height: f32,
+        stroke: &str,
+        stroke_width: f32,
     ) -> io::Result<()> {
         self.emit(format!(
             "<rect x=\"{x:.2}\" y=\"{y:.2}\" width=\"{width:.2}\" height=\"{height:.2}\" \
-             fill=\"none\" stroke=\"#BDBDBD\" stroke-width=\"0.7\"/>"
+             fill=\"none\" stroke=\"{stroke}\" stroke-width=\"{stroke_width:.2}\"/>"
         ))
     }
 
-    pub(super) fn line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32) -> io::Result<()> {
+    pub(super) fn line_styled(
+        &mut self,
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        stroke: &str,
+        stroke_width: f32,
+    ) -> io::Result<()> {
         self.emit(format!(
             "<line x1=\"{x1:.2}\" y1=\"{y1:.2}\" x2=\"{x2:.2}\" y2=\"{y2:.2}\" \
-             stroke=\"#BDBDBD\" stroke-width=\"0.7\"/>"
+             stroke=\"{stroke}\" stroke-width=\"{stroke_width:.2}\"/>"
         ))
     }
 
@@ -242,6 +270,29 @@ impl Paginator {
             }
             self.pages.push(self.body);
         }
+        if self.theme.show_page_numbers && self.pages.len() > 1 {
+            let total = self.pages.len();
+            let cx = self.page_size.width * 0.5;
+            let footer_y = self.page_size.height - (self.theme.margin_bottom * 0.45).max(20.0);
+            let font = FontSpec {
+                size: 8.5,
+                bold: false,
+                italic: false,
+                mono: false,
+                serif: self.theme.serif_body,
+            };
+            for (idx, page) in self.pages.iter_mut().enumerate() {
+                page.push_str(&format!(
+                    "<text x=\"{cx:.2}\" y=\"{footer_y:.2}\" text-anchor=\"middle\" \
+                     font-family=\"{}\" font-size=\"{:.2}\" fill=\"{}\">{} / {}</text>",
+                    font.families(),
+                    font.size,
+                    self.theme.footer_color,
+                    idx + 1,
+                    total,
+                ));
+            }
+        }
         Ok(self.pages)
     }
 }
@@ -261,13 +312,43 @@ fn draw_line(
         .fold(0.0f32, f32::max);
     let line_height = line_height + extra;
     paginator.ensure_space(line_height)?;
+    if let Some((bg_x, bg_w, bg_color)) = flow.bg_fill {
+        paginator.rect(bg_x, paginator.y, bg_w, line_height, bg_color)?;
+    }
     if let Some(bar_x) = flow.bar_x {
-        paginator.rect(bar_x, paginator.y, 3.0, line_height, "#C9C9C9")?;
+        paginator.rect(bar_x, paginator.y, 2.8, line_height, flow.bar_color)?;
     }
     let baseline = paginator.y + base.size * BASELINE_FACTOR + extra * 0.5;
     paginator.text_line(line, flow.x, baseline, base, flow.color)?;
     paginator.y += line_height;
     Ok(())
+}
+
+fn draw_container_spacer(paginator: &mut Paginator, flow: Flow, height: f32) -> io::Result<()> {
+    if height <= 0.01 {
+        return Ok(());
+    }
+    if paginator.y + height <= paginator.content_bottom() + 0.01 {
+        if let Some((bg_x, bg_w, bg_color)) = flow.bg_fill {
+            paginator.rect(bg_x, paginator.y, bg_w, height, bg_color)?;
+        }
+        if let Some(bar_x) = flow.bar_x {
+            paginator.rect(bar_x, paginator.y, 2.8, height, flow.bar_color)?;
+        }
+    }
+    paginator.y += height;
+    Ok(())
+}
+
+/// Papyrus-branded semantic styling for GFM Alerts (restrained paper-and-ink palette).
+fn alert_style(kind: BlockQuoteKind) -> (&'static str, &'static str, &'static str) {
+    match kind {
+        BlockQuoteKind::Note => ("Note", "#1F5F99", "#F3F6FA"),
+        BlockQuoteKind::Tip => ("Tip", "#1E6F50", "#F2F8F5"),
+        BlockQuoteKind::Important => ("Important", "#6B46A8", "#F6F3FA"),
+        BlockQuoteKind::Warning => ("Warning", "#9A6314", "#FAF7F0"),
+        BlockQuoteKind::Caution => ("Caution", "#B83232", "#FCF3F3"),
+    }
 }
 
 pub(super) fn layout_blocks(
@@ -276,21 +357,90 @@ pub(super) fn layout_blocks(
     flow: Flow,
     blocks: &[Block],
 ) -> io::Result<()> {
+    let theme = paginator.theme();
+    let body_lh = theme.body_lh * flow.font_scale;
     // Keep at most one decoded standalone image for the next paragraph.
     let mut pending = None;
     for (index, block) in blocks.iter().enumerate() {
         match block {
+            Block::MetaHeader { title, meta_line } => {
+                if let Some(title_text) = title {
+                    let size = theme.heading_sizes[0];
+                    let base = FontSpec {
+                        size,
+                        bold: true,
+                        italic: false,
+                        mono: false,
+                        serif: theme.serif_body,
+                    };
+                    let lh = size * 1.35;
+                    let inlines = [Inline::Text {
+                        text: title_text.clone(),
+                        style: Style::default(),
+                    }];
+                    let lines = wrap_pieces(&tokenize(&inlines), base, flow.width, ctx.measurer)?;
+                    for line in &lines {
+                        draw_line(
+                            paginator,
+                            Flow {
+                                color: theme.heading_color,
+                                ..flow
+                            },
+                            line,
+                            base,
+                            lh,
+                        )?;
+                    }
+                    paginator.y += 4.0;
+                }
+                if let Some(meta) = meta_line {
+                    let size = (theme.body_size * 0.88).max(8.5);
+                    let base = FontSpec {
+                        size,
+                        bold: false,
+                        italic: false,
+                        mono: false,
+                        serif: theme.serif_body,
+                    };
+                    let lh = size * 1.5;
+                    let inlines = [Inline::Text {
+                        text: meta.clone(),
+                        style: Style::default(),
+                    }];
+                    let lines = wrap_pieces(&tokenize(&inlines), base, flow.width, ctx.measurer)?;
+                    for line in &lines {
+                        draw_line(
+                            paginator,
+                            Flow {
+                                color: theme.muted_color,
+                                ..flow
+                            },
+                            line,
+                            base,
+                            lh,
+                        )?;
+                    }
+                    paginator.y += 6.0;
+                }
+            }
             Block::Heading { level, inlines } => {
-                let size = HEADING_SIZES[usize::from(level.saturating_sub(1)).min(5)];
+                let size = theme.heading_sizes[usize::from(level.saturating_sub(1)).min(5)]
+                    * flow.font_scale;
                 let base = FontSpec {
                     size,
                     bold: true,
                     italic: false,
                     mono: false,
+                    serif: theme.serif_body,
                 };
                 let line_height = size * 1.35;
-                if paginator.y > CONTENT_TOP + 0.01 {
-                    paginator.y += if *level <= 2 { 14.0 } else { 10.0 };
+                if paginator.y > paginator.content_top() + 0.01 {
+                    paginator.y += match *level {
+                        1 => 18.0,
+                        2 => 16.0,
+                        3 => 12.0,
+                        _ => 9.0,
+                    };
                 }
                 // Images inside headings degrade to their alt text.
                 let inlines: Vec<Inline> = inlines
@@ -306,10 +456,20 @@ pub(super) fn layout_blocks(
                 let heading_pieces =
                     tokenize_with_inline_math(&inlines, ctx, base, flow.width, line_height * 1.4)?;
                 let lines = wrap_pieces(&heading_pieces, base, flow.width, ctx.measurer)?;
+                let after_gap = match *level {
+                    1 => 9.0,
+                    2 => 7.5,
+                    _ => 5.5,
+                };
                 let reserve = match blocks.get(index + 1) {
                     Some(Block::Paragraph(items)) => {
                         pending = match items.as_slice() {
-                            [Inline::Rich(kind, src)] if *kind != crate::rich::Kind::Inline => {
+                            [Inline::Rich(kind, src)]
+                                if !matches!(
+                                    *kind,
+                                    crate::rich::Kind::Inline | crate::rich::Kind::InlineSvg
+                                ) =>
+                            {
                                 resolve_rich(ctx.images, *kind, src)?
                             }
                             [Inline::Image { dest, .. }] => {
@@ -317,34 +477,56 @@ pub(super) fn layout_blocks(
                             }
                             _ => None,
                         };
-                        6.0 + match &pending {
-                            Some(ResolvedImage::Loaded { width, height, .. }) => {
-                                image_size(flow.width, paginator.content_height(), *width, *height)
+                        after_gap
+                            + match &pending {
+                                Some(ResolvedImage::Loaded { width, height, .. }) => {
+                                    image_size(
+                                        flow.width,
+                                        paginator.content_height(),
+                                        *width,
+                                        *height,
+                                    )
                                     .1
+                                }
+                                _ => body_lh * 2.0,
                             }
-                            _ => BODY_LH,
-                        }
                     }
-                    Some(Block::Table { .. }) => 6.0 + TABLE_LH * 2.0 + CELL_PAD * 4.0 + 4.0,
-                    Some(Block::Code { .. }) => 6.0 + CODE_PAD * 2.0 + CODE_LH + 6.0,
+                    Some(Block::Table { .. }) => after_gap + TABLE_LH * 2.5 + CELL_PAD * 4.0 + 4.0,
+                    Some(Block::Code { .. }) => after_gap + CODE_PAD * 2.0 + CODE_LH * 2.0 + 6.0,
                     Some(Block::Heading {
                         level: next_level, ..
                     }) => {
                         let next_sz =
-                            HEADING_SIZES[usize::from(next_level.saturating_sub(1)).min(5)];
-                        6.0 + 10.0 + next_sz * 1.35 + 6.0 + BODY_LH
+                            theme.heading_sizes[usize::from(next_level.saturating_sub(1)).min(5)];
+                        after_gap + 12.0 + next_sz * 1.35 + 6.0 + body_lh
                     }
-                    Some(_) => 6.0 + BODY_LH,
+                    Some(_) => after_gap + body_lh * 1.5,
                     None => 0.0,
                 };
                 let needed = lines.len() as f32 * line_height + reserve;
                 if needed <= paginator.content_height() {
                     paginator.ensure_space(needed)?;
                 }
+                let heading_flow = Flow {
+                    color: theme.heading_color,
+                    ..flow
+                };
                 for line in &lines {
-                    draw_line(paginator, flow, line, base, line_height)?;
+                    draw_line(paginator, heading_flow, line, base, line_height)?;
                 }
-                paginator.y += 6.0;
+                // Subtle typographic hairline below H1 and H2 (when not inside quotes/lists).
+                if *level <= 2 && flow.bar_x.is_none() {
+                    let rule_y = paginator.y + 2.5;
+                    paginator.line_styled(
+                        flow.x,
+                        rule_y,
+                        flow.x + flow.width,
+                        rule_y,
+                        theme.heading_rule_color,
+                        if *level == 1 { 0.85 } else { 0.5 },
+                    )?;
+                }
+                paginator.y += after_gap;
             }
             Block::Paragraph(inlines) => {
                 if let (Some(image), [item]) = (pending.take(), inlines.as_slice()) {
@@ -357,22 +539,26 @@ pub(super) fn layout_blocks(
                 } else {
                     layout_paragraph(paginator, ctx, flow, inlines)?;
                 }
-                paginator.y += 6.0;
+                draw_container_spacer(paginator, flow, theme.para_gap * flow.font_scale)?;
             }
             Block::Code { lang, text } => {
-                if paginator.y > CONTENT_TOP + 0.01 {
+                if paginator.y > paginator.content_top() + 0.01 {
                     paginator.y += 4.0;
                 }
+                let code_size = theme.code_size * flow.font_scale;
+                let code_lh = theme.code_lh * flow.font_scale;
                 let base = FontSpec {
-                    size: CODE_SIZE,
+                    size: code_size,
                     bold: false,
                     italic: false,
                     mono: true,
+                    serif: false,
                 };
-                let inner_width = (flow.width - 2.0 * CODE_PAD).max(8.0);
+                let inner_width = (flow.width - 2.0 * theme.code_pad_x).max(8.0);
                 let hl_lang =
                     papyrus_typeset::highlight::Language::from_info(lang.as_deref().unwrap_or(""));
                 let mut hl_state = papyrus_typeset::highlight::LineState::Normal;
+                let mut rendered_lines: Vec<Option<Line>> = Vec::new();
                 for raw_line in text.trim_end_matches('\n').split('\n') {
                     let source_line = expand_code_line(raw_line);
                     let pieces = if source_line.is_empty() {
@@ -385,28 +571,78 @@ pub(super) fn layout_blocks(
                     } else {
                         highlighted_code_pieces(hl_lang, &source_line, &mut hl_state)
                     };
-                    let lines = wrap_pieces(&pieces, base, inner_width, ctx.measurer)?;
-                    if lines.is_empty() {
-                        paginator.ensure_space(CODE_LH)?;
-                        paginator.rect(flow.x, paginator.y, flow.width, CODE_LH, CODE_BG)?;
-                        paginator.y += CODE_LH;
-                    }
-                    for line in &lines {
-                        paginator.ensure_space(CODE_LH)?;
-                        paginator.rect(flow.x, paginator.y, flow.width, CODE_LH, CODE_BG)?;
-                        let baseline = paginator.y + CODE_SIZE * BASELINE_FACTOR;
-                        paginator.text_line(line, flow.x + CODE_PAD, baseline, base, "#1F1F1F")?;
-                        paginator.y += CODE_LH;
+                    let wrapped = wrap_code_pieces(&pieces, base, inner_width, ctx.measurer)?;
+                    if wrapped.is_empty() {
+                        rendered_lines.push(None);
+                    } else {
+                        rendered_lines.extend(wrapped.into_iter().map(Some));
                     }
                 }
-                paginator.y += 6.0;
+                // Keep short code blocks intact on one page; otherwise keep at least 2 lines before breaking.
+                let total_h = rendered_lines.len().max(1) as f32 * code_lh + 2.0 * theme.code_pad_y;
+                if total_h <= paginator.content_height() {
+                    paginator.ensure_space(total_h)?;
+                } else {
+                    paginator.ensure_space(code_lh * 2.0 + theme.code_pad_y)?;
+                }
+
+                // Draw code block in clean contiguous page chunks with subtle border and vertical padding.
+                let mut cursor = 0usize;
+                let total = rendered_lines.len();
+                while cursor < total {
+                    let pad_top = if cursor == 0 { theme.code_pad_y } else { 3.0 };
+                    paginator.ensure_space(pad_top + code_lh + 3.0)?;
+                    let avail =
+                        paginator.content_bottom() - paginator.y - pad_top - theme.code_pad_y;
+                    let fit = ((avail / code_lh).floor() as usize).max(1);
+                    let take = fit.min(total - cursor);
+                    let pad_bot = if cursor + take >= total {
+                        theme.code_pad_y
+                    } else {
+                        3.0
+                    };
+                    let box_top = paginator.y;
+                    let box_h = pad_top + take as f32 * code_lh + pad_bot;
+                    paginator.rect(flow.x, box_top, flow.width, box_h, theme.code_bg)?;
+                    paginator.stroke_rect_styled(
+                        flow.x,
+                        box_top,
+                        flow.width,
+                        box_h,
+                        theme.code_border,
+                        0.55,
+                    )?;
+                    paginator.y += pad_top;
+                    for slot in &rendered_lines[cursor..cursor + take] {
+                        if let Some(line) = slot {
+                            let baseline = paginator.y + code_size * BASELINE_FACTOR;
+                            paginator.text_line(
+                                line,
+                                flow.x + theme.code_pad_x,
+                                baseline,
+                                base,
+                                theme.body_color,
+                            )?;
+                        }
+                        paginator.y += code_lh;
+                    }
+                    paginator.y += pad_bot;
+                    cursor += take;
+                }
+                paginator.y += 8.0;
             }
             Block::List {
                 ordered,
                 start,
                 items,
             } => {
-                let base = FontSpec::body();
+                let base = FontSpec {
+                    size: theme.body_size * flow.font_scale,
+                    bold: false,
+                    italic: false,
+                    mono: false,
+                    serif: theme.serif_body,
+                };
                 for (index, item) in items.iter().enumerate() {
                     let marker = if *ordered {
                         format!("{}.", start.saturating_add(index as u64))
@@ -414,34 +650,89 @@ pub(super) fn layout_blocks(
                         "\u{2022}".to_string()
                     };
                     let item_min_space =
-                        first_item_min_height(item).min(paginator.content_height());
+                        first_item_min_height(item, theme).min(paginator.content_height());
                     paginator.ensure_space(item_min_space)?;
                     let marker_line = Line {
                         pieces: vec![(marker, Style::default())],
                         formulas: vec![],
                         width: 0.0,
                     };
-                    let baseline = paginator.y + BODY_SIZE * BASELINE_FACTOR;
-                    paginator.text_line(&marker_line, flow.x, baseline, base, flow.color)?;
+                    let baseline = paginator.y + base.size * BASELINE_FACTOR;
+                    paginator.text_line(&marker_line, flow.x, baseline, base, theme.muted_color)?;
                     let item_flow = Flow {
                         x: flow.x + LIST_INDENT,
                         width: (flow.width - LIST_INDENT).max(40.0),
                         ..flow
                     };
                     layout_blocks(paginator, ctx, item_flow, item)?;
-                    paginator.y += 3.0;
+                    paginator.y += 2.0;
                 }
-                paginator.y += 3.0;
+                paginator.y += 4.0;
             }
             Block::Quote(inner) => {
+                if paginator.y > paginator.content_top() + 0.01 {
+                    paginator.y += 3.0;
+                }
                 let quote_flow = Flow {
                     x: flow.x + QUOTE_INDENT,
                     width: (flow.width - QUOTE_INDENT).max(40.0),
-                    color: "#575757",
+                    color: theme.quote_color,
                     bar_x: Some(flow.x),
+                    bar_color: theme.quote_bar,
+                    bg_fill: flow.bg_fill,
+                    font_scale: flow.font_scale * 0.96,
                 };
+                draw_container_spacer(paginator, quote_flow, 2.0)?;
                 layout_blocks(paginator, ctx, quote_flow, inner)?;
-                paginator.y += 4.0;
+                paginator.y += 5.0;
+            }
+            Block::Alert {
+                kind,
+                blocks: inner,
+            } => {
+                if paginator.y > paginator.content_top() + 0.01 {
+                    paginator.y += 4.0;
+                }
+                let (label, accent, tint) = alert_style(*kind);
+                let title_size = theme.body_size * flow.font_scale * 0.96;
+                let title_lh = title_size * 1.45;
+                // Keep alert header together with at least 2 body lines.
+                paginator.ensure_space(title_lh + body_lh * 2.0 + 10.0)?;
+                let alert_flow = Flow {
+                    x: flow.x + QUOTE_INDENT,
+                    width: (flow.width - QUOTE_INDENT - 8.0).max(40.0),
+                    color: theme.body_color,
+                    bar_x: Some(flow.x),
+                    bar_color: accent,
+                    bg_fill: Some((flow.x, flow.width, tint)),
+                    font_scale: flow.font_scale * 0.96,
+                };
+                draw_container_spacer(paginator, alert_flow, 5.0)?;
+                let title_font = FontSpec {
+                    size: title_size,
+                    bold: true,
+                    italic: false,
+                    mono: false,
+                    serif: theme.serif_body,
+                };
+                let title_line = Line {
+                    pieces: vec![(label.to_string(), Style::default())],
+                    formulas: vec![],
+                    width: 0.0,
+                };
+                draw_line(
+                    paginator,
+                    Flow {
+                        color: accent,
+                        ..alert_flow
+                    },
+                    &title_line,
+                    title_font,
+                    title_lh,
+                )?;
+                draw_container_spacer(paginator, alert_flow, 2.0)?;
+                layout_blocks(paginator, ctx, alert_flow, inner)?;
+                paginator.y += 6.0;
             }
             Block::Table {
                 aligns,
@@ -450,11 +741,68 @@ pub(super) fn layout_blocks(
             } => {
                 layout_table(paginator, ctx, flow, aligns, *header_rows, grid)?;
             }
+            Block::Footnotes(entries) => {
+                if entries.is_empty() {
+                    continue;
+                }
+                if paginator.y > paginator.content_top() + 0.01 {
+                    paginator.y += 12.0;
+                }
+                let fn_scale = 0.86;
+                let fn_size = (theme.body_size * fn_scale).max(8.5);
+                let fn_lh = theme.body_lh * fn_scale;
+                paginator.ensure_space(14.0 + fn_lh * 2.0)?;
+                // Crisp short book-style footnote separator rule (35% of text width).
+                let rule_w = (flow.width * 0.35).min(160.0);
+                paginator.line_styled(
+                    flow.x,
+                    paginator.y,
+                    flow.x + rule_w,
+                    paginator.y,
+                    theme.rule_color,
+                    0.75,
+                )?;
+                paginator.y += 10.0;
+                let num_font = FontSpec {
+                    size: fn_size,
+                    bold: true,
+                    italic: false,
+                    mono: false,
+                    serif: theme.serif_body,
+                };
+                let num_indent = 18.0;
+                for (num, body) in entries {
+                    paginator.ensure_space(fn_lh * 1.5)?;
+                    let num_line = Line {
+                        pieces: vec![(format!("{num}."), Style::default())],
+                        formulas: vec![],
+                        width: 0.0,
+                    };
+                    let baseline = paginator.y + fn_size * BASELINE_FACTOR;
+                    paginator.text_line(
+                        &num_line,
+                        flow.x,
+                        baseline,
+                        num_font,
+                        theme.accent_link,
+                    )?;
+                    let fn_flow = Flow {
+                        x: flow.x + num_indent,
+                        width: (flow.width - num_indent).max(40.0),
+                        color: theme.muted_color,
+                        bar_x: None,
+                        bar_color: theme.quote_bar,
+                        bg_fill: None,
+                        font_scale: fn_scale,
+                    };
+                    layout_blocks(paginator, ctx, fn_flow, body)?;
+                }
+            }
             Block::Rule => {
-                paginator.ensure_space(14.0)?;
-                let y = paginator.y + 7.0;
-                paginator.line(flow.x, y, flow.x + flow.width, y)?;
-                paginator.y += 14.0;
+                paginator.ensure_space(16.0)?;
+                let y = paginator.y + 8.0;
+                paginator.line_styled(flow.x, y, flow.x + flow.width, y, theme.rule_color, 0.7)?;
+                paginator.y += 16.0;
             }
         }
     }
@@ -546,14 +894,22 @@ fn syntax_token_hex(kind: papyrus_typeset::highlight::TokenKind) -> Option<&'sta
     }
 }
 
-/// Lay out a paragraph, placing inline images as standalone centered blocks.
+/// Lay out a paragraph, placing standalone media as centered blocks and keeping
+/// inline math + inline SVG seamlessly within the text flow.
 fn layout_paragraph(
     paginator: &mut Paginator,
     ctx: &mut LayoutCtx<'_>,
     flow: Flow,
     inlines: &[Inline],
 ) -> io::Result<()> {
-    let base = FontSpec::body();
+    let theme = paginator.theme();
+    let base = FontSpec {
+        size: theme.body_size * flow.font_scale,
+        bold: false,
+        italic: false,
+        mono: false,
+        serif: theme.serif_body,
+    };
     let mut run: Vec<Inline> = Vec::new();
     for inline in inlines {
         match inline {
@@ -580,18 +936,20 @@ fn layout_paragraph(
     flush_paragraph_run(paginator, ctx, flow, &run, base)
 }
 
-fn first_item_min_height(item: &[Block]) -> f32 {
+fn first_item_min_height(item: &[Block], theme: PdfTheme) -> f32 {
     match item.first() {
         Some(Block::Heading { level, .. }) => {
-            HEADING_SIZES[usize::from(level.saturating_sub(1)).min(5)] * 1.35 + 6.0
+            theme.heading_sizes[usize::from(level.saturating_sub(1)).min(5)] * 1.35 + 6.0
         }
-        Some(Block::Code { .. }) => CODE_LH + 4.0,
-        Some(Block::Table { .. }) => TABLE_LH * 2.0 + 4.0,
+        Some(Block::Code { .. }) => theme.code_lh + 6.0,
+        Some(Block::Table { .. }) => theme.table_lh * 2.0 + theme.table_pad_y * 4.0 + 4.0,
         Some(Block::List { items, .. }) => items
             .first()
-            .map_or(BODY_LH, |inner| first_item_min_height(inner)),
-        Some(Block::Quote(inner)) => first_item_min_height(inner),
-        _ => BODY_LH,
+            .map_or(theme.body_lh, |inner| first_item_min_height(inner, theme)),
+        Some(Block::Quote(inner)) | Some(Block::Alert { blocks: inner, .. }) => {
+            first_item_min_height(inner, theme)
+        }
+        _ => theme.body_lh,
     }
 }
 
@@ -634,6 +992,18 @@ pub(super) fn tokenize_with_inline_math(
     Ok(pieces)
 }
 
+fn line_total_height(line: &Line, base_lh: f32) -> f32 {
+    let extra = line
+        .formulas
+        .iter()
+        .map(|(_, _, img)| (img.height + 4. - base_lh).max(0.))
+        .fold(0.0f32, f32::max);
+    base_lh + extra
+}
+
+/// Lay out wrapped paragraph lines with typographic orphan & widow protection:
+/// - Never leave a single first line (orphan) alone at the bottom of a page.
+/// - Never strand a single final line (widow) alone at the top of the next page.
 fn flush_paragraph_run(
     paginator: &mut Paginator,
     ctx: &mut LayoutCtx<'_>,
@@ -644,11 +1014,42 @@ fn flush_paragraph_run(
     if run.is_empty() {
         return Ok(());
     }
+    let theme = paginator.theme();
+    let base_lh = theme.body_lh * flow.font_scale;
     let pieces =
         tokenize_with_inline_math(run, ctx, base, flow.width, paginator.content_height() - 8.)?;
     let lines = wrap_pieces(&pieces, base, flow.width, ctx.measurer)?;
-    for line in &lines {
-        draw_line(paginator, flow, line, base, BODY_LH)?;
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let heights: Vec<f32> = lines
+        .iter()
+        .map(|l| line_total_height(l, base_lh))
+        .collect();
+    let n = lines.len();
+
+    // Orphan check: if we have >= 2 lines and cannot fit at least the first 2 lines on this page
+    // (or all 2-3 lines of a short paragraph), start cleanly on the next page.
+    let min_keep_start = if n <= 3 { n } else { 2 };
+    let need_start: f32 = heights[..min_keep_start].iter().sum();
+    if need_start <= paginator.content_height() {
+        paginator.ensure_space(need_start)?;
+    }
+
+    let mut i = 0usize;
+    while i < n {
+        // Widow check: when 2 lines remain (`n - i == 2`), keep them together if both fit on a fresh page.
+        if n - i == 2 {
+            let pair_h = heights[i] + heights[i + 1];
+            if paginator.y + pair_h > paginator.content_bottom() + 0.01
+                && paginator.y > paginator.content_top() + 0.01
+                && pair_h <= paginator.content_height()
+            {
+                paginator.new_page()?;
+            }
+        }
+        draw_line(paginator, flow, &lines[i], base, base_lh)?;
+        i += 1;
     }
     Ok(())
 }
@@ -672,6 +1073,7 @@ fn place_resolved(
     dest: &str,
     alt: &str,
 ) -> io::Result<()> {
+    let theme = paginator.theme();
     match image {
         ResolvedImage::Placeholder => {
             let label = if alt.trim().is_empty() { dest } else { alt };
@@ -682,10 +1084,16 @@ fn place_resolved(
                     ..Style::default()
                 },
             }];
-            let base = FontSpec::body();
+            let base = FontSpec {
+                size: theme.body_size * flow.font_scale,
+                bold: false,
+                italic: false,
+                mono: false,
+                serif: theme.serif_body,
+            };
             let lines = wrap_pieces(&tokenize(&inlines), base, flow.width, ctx.measurer)?;
             for line in &lines {
-                draw_line(paginator, flow, line, base, BODY_LH)?;
+                draw_line(paginator, flow, line, base, theme.body_lh * flow.font_scale)?;
             }
             paginator.y += 4.0;
             Ok(())
@@ -708,7 +1116,7 @@ fn place_resolved(
                  preserveAspectRatio=\"none\" href=\"data:image/png;base64,{png_base64}\"/>",
                 paginator.y,
             ))?;
-            paginator.y += draw_h + 8.0;
+            paginator.y += draw_h + 10.0;
             Ok(())
         }
     }

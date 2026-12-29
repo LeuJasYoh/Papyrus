@@ -44,7 +44,10 @@ mod layout;
 mod parse;
 mod table;
 mod text;
+mod theme;
 mod writer;
+
+pub use theme::PdfThemeId;
 
 use std::fs;
 use std::io;
@@ -54,7 +57,26 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use layout::{Flow, LayoutCtx, Paginator, layout_blocks};
 use parse::{Block, document_title, parse_with_options};
 use text::{Measurer, system_fontdb};
+use theme::PdfTheme;
 use writer::{StreamingPdf, render_page};
+
+/// Configurable print layout options for native PDF export.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PdfOptions {
+    pub page_size: PageSize,
+    pub theme: PdfThemeId,
+    pub show_page_numbers: bool,
+}
+
+impl Default for PdfOptions {
+    fn default() -> Self {
+        Self {
+            page_size: PageSize::A4,
+            theme: PdfThemeId::Technical,
+            show_page_numbers: true,
+        }
+    }
+}
 
 /// Page dimensions in PDF points (1/72 inch).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -80,52 +102,32 @@ impl PageSize {
             Self::A4
         }
     }
-
-    pub(super) fn content_width(self) -> f32 {
-        self.width - 2.0 * MARGIN
-    }
-
-    pub(super) fn content_bottom(self) -> f32 {
-        self.height - MARGIN
-    }
-
-    pub(super) fn content_height(self) -> f32 {
-        self.content_bottom() - CONTENT_TOP
-    }
 }
 
-/// Page margin on all sides, in points (~2 cm).
-pub(super) const MARGIN: f32 = 56.7;
-/// Top of the content area.
-pub(super) const CONTENT_TOP: f32 = MARGIN;
 /// Rasterization scale (2.0 = 144 dpi).
 pub(super) const RENDER_SCALE: f32 = 2.0;
 /// JPEG quality for page rasters.
 pub(super) const JPEG_QUALITY: u8 = 90;
-/// Body text size and line height.
-pub(super) const BODY_SIZE: f32 = 11.0;
-pub(super) const BODY_LH: f32 = 16.5;
-/// Code text size and line height.
-pub(super) const CODE_SIZE: f32 = 9.5;
-pub(super) const CODE_LH: f32 = 13.5;
-pub(super) const CODE_PAD: f32 = 8.0;
-pub(super) const CODE_BG: &str = "#F5F5F5";
-/// Table text size and line height.
-pub(super) const TABLE_SIZE: f32 = 10.0;
+/// Default body text size (used by `FontSpec::body` in tests).
+#[cfg(test)]
+pub(super) const BODY_SIZE: f32 = 10.5;
+/// Code and table spacing defaults used for heading look-ahead reservation.
+pub(super) const CODE_LH: f32 = 13.8;
+pub(super) const CODE_PAD: f32 = 9.0;
 pub(super) const TABLE_LH: f32 = 14.5;
-pub(super) const CELL_PAD: f32 = 5.0;
+pub(super) const CELL_PAD: f32 = 6.5;
 /// List and quote indents.
-pub(super) const LIST_INDENT: f32 = 22.0;
+pub(super) const LIST_INDENT: f32 = 20.0;
 pub(super) const QUOTE_INDENT: f32 = 14.0;
-/// Heading sizes for H1..H6.
-pub(super) const HEADING_SIZES: [f32; 6] = [22.0, 18.0, 15.0, 13.0, 11.5, 11.0];
 /// Safety factor absorbing shaping/kerning drift when summing token widths.
 pub(super) const WIDTH_SAFETY: f32 = 1.03;
 /// Baseline offset from line top, as a fraction of the font size.
-pub(super) const BASELINE_FACTOR: f32 = 0.86;
+pub(super) const BASELINE_FACTOR: f32 = 0.84;
 /// Font family lists; CJK-capable system fonts first, generic fallback last.
 pub(super) const SANS_FAMILIES: &str =
     "'Microsoft YaHei','SimHei','SimSun','Noto Sans CJK SC','WenQuanYi Micro Hei',Arial,sans-serif";
+pub(super) const SERIF_FAMILIES: &str =
+    "'Source Han Serif SC','Noto Serif CJK SC','SimSun','Times New Roman',Georgia,serif";
 pub(super) const MONO_FAMILIES: &str =
     "Consolas,'Courier New','Microsoft YaHei','Noto Sans Mono CJK SC',monospace";
 
@@ -216,6 +218,32 @@ pub fn export_with_paper_cancellable<F>(
     dialect: &papyrus_config::DialectOptions,
     page_size: PageSize,
     cancel: &AtomicBool,
+    on_progress: F,
+) -> io::Result<()>
+where
+    F: FnMut(usize, usize),
+{
+    export_with_pdf_options_cancellable(
+        source,
+        document,
+        target,
+        dialect,
+        PdfOptions {
+            page_size,
+            ..PdfOptions::default()
+        },
+        cancel,
+        on_progress,
+    )
+}
+
+pub fn export_with_pdf_options_cancellable<F>(
+    source: &str,
+    document: Option<&Path>,
+    target: &Path,
+    dialect: &papyrus_config::DialectOptions,
+    pdf_options: PdfOptions,
+    cancel: &AtomicBool,
     mut on_progress: F,
 ) -> io::Result<()>
 where
@@ -231,6 +259,7 @@ where
         Ok(())
     }
 
+    let page_size = pdf_options.page_size;
     check_cancel(cancel)?;
     if source.len() > MAX_SOURCE_BYTES {
         return Err(invalid_input("markdown source exceeds the size limit"));
@@ -245,7 +274,7 @@ where
         .and_then(|doc| doc.parent())
         .and_then(|dir| fs::canonicalize(dir).ok());
 
-    let pages = paginate(&blocks, &mut measurer, doc_dir, page_size)?;
+    let pages = paginate_with_options(&blocks, &mut measurer, doc_dir, pdf_options)?;
     check_cancel(cancel)?;
 
     if target.exists() {
@@ -317,6 +346,15 @@ pub fn layout_page_svgs(
     document: Option<&Path>,
     dialect: &papyrus_config::DialectOptions,
 ) -> io::Result<Vec<String>> {
+    layout_page_svgs_with_options(source, document, dialect, PdfOptions::default())
+}
+
+pub fn layout_page_svgs_with_options(
+    source: &str,
+    document: Option<&Path>,
+    dialect: &papyrus_config::DialectOptions,
+    pdf_options: PdfOptions,
+) -> io::Result<Vec<String>> {
     if source.len() > MAX_SOURCE_BYTES {
         return Err(invalid_input("markdown source exceeds the size limit"));
     }
@@ -326,16 +364,35 @@ pub fn layout_page_svgs(
     let doc_dir = document
         .and_then(|doc| doc.parent())
         .and_then(|dir| fs::canonicalize(dir).ok());
-    paginate(&blocks, &mut measurer, doc_dir, PageSize::A4)
+    paginate_with_options(&blocks, &mut measurer, doc_dir, pdf_options)
 }
 
+#[cfg(test)]
 fn paginate(
     blocks: &[Block],
     measurer: &mut Measurer,
     doc_dir: Option<PathBuf>,
     page_size: PageSize,
 ) -> io::Result<Vec<String>> {
-    let mut paginator = Paginator::new(page_size);
+    paginate_with_options(
+        blocks,
+        measurer,
+        doc_dir,
+        PdfOptions {
+            page_size,
+            ..PdfOptions::default()
+        },
+    )
+}
+
+fn paginate_with_options(
+    blocks: &[Block],
+    measurer: &mut Measurer,
+    doc_dir: Option<PathBuf>,
+    pdf_options: PdfOptions,
+) -> io::Result<Vec<String>> {
+    let theme = PdfTheme::resolve(pdf_options.theme, pdf_options.show_page_numbers);
+    let mut paginator = Paginator::new(pdf_options.page_size, theme);
     {
         let mut ctx = LayoutCtx {
             measurer,
@@ -343,10 +400,13 @@ fn paginate(
             images: 0,
         };
         let flow = Flow {
-            x: MARGIN,
-            width: page_size.content_width(),
-            color: "#1F1F1F",
+            x: theme.margin_x,
+            width: pdf_options.page_size.width - 2.0 * theme.margin_x,
+            color: theme.body_color,
             bar_x: None,
+            bar_color: theme.quote_bar,
+            bg_fill: None,
+            font_scale: 1.0,
         };
         layout_blocks(&mut paginator, &mut ctx, flow, blocks)?;
     }
@@ -861,15 +921,16 @@ mod tests {
 
     #[test]
     fn mixed_content_reaches_pdf_page_drawing() {
-        let source = "---\nkey: metadata\n---\n\n> [!NOTE]\n> alerttext\n\n7. **firstitem**\n   - [x] inneritem\n8. lastitem[^note]\n\n<details><summary>caption</summary>detailsbody</details>\n\n<table><tr><td>leftcell</td><td>rightcell</td></tr></table>\n\n<script>unsafeJS()</script>\n\nlineone<br>linetwo <img alt=\"picturealt\" src=\"https://example.org/x\">\n\n[^note]: **definition**\n\n    continuation\n";
+        let source = "---\ntitle: 文档元标题\nauthor: 审校者\nkey: metadata\n---\n\n> [!NOTE]\n> alerttext\n\n7. **firstitem**\n   - [x] inneritem\n8. lastitem[^note]\n\n<details><summary>caption</summary>detailsbody</details>\n\n<table><tr><td>leftcell</td><td>rightcell</td></tr></table>\n\n<script>unsafeJS()</script>\n\nlineone<br>linetwo <img alt=\"picturealt\" src=\"https://example.org/x\">\n\n[^note]: **definition**\n\n    continuation\n";
         let blocks = parse_document(source).unwrap();
         let mut measurer = Measurer::new(system_fontdb());
         let pages = paginate(&blocks, &mut measurer, None, PageSize::A4).unwrap();
         assert_eq!(pages.len(), 1);
         let svg = &pages[0];
         for fragment in [
-            "metadata",
-            "[!NOTE]",
+            "文档元标题",
+            "审校者",
+            "Note",
             "alerttext",
             "7.",
             "firstitem",
@@ -886,10 +947,23 @@ mod tests {
             "picturealt",
             "definition",
             "continuation",
+            "baseline-shift=\"super\"",
+            ">1.</text>",
         ] {
             assert!(svg.contains(fragment), "missing {fragment} in {svg}");
         }
-        assert_eq!(svg.matches("[^note]").count(), 2);
+        assert!(
+            !svg.contains("key: metadata"),
+            "raw YAML frontmatter must not dump as code block"
+        );
+        assert!(
+            !svg.contains("[!NOTE]"),
+            "raw alert syntax must not leak into PDF"
+        );
+        assert!(
+            !svg.contains("[^note]"),
+            "raw footnote syntax must not leak into PDF"
+        );
         assert!(!svg.contains("unsafeJS") && !svg.contains("example.org"));
         let temp = TempDir::new("mixed");
         let pdf = export_ok(source, None, &temp.path().join("mixed.pdf"));

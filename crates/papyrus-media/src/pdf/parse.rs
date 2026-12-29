@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::io;
 
-use pulldown_cmark::{Alignment, Event, HeadingLevel, Tag, TagEnd};
+use pulldown_cmark::{Alignment, BlockQuoteKind, Event, HeadingLevel, Tag, TagEnd};
 
 use super::{
     MAX_BLOCKS, MAX_IMAGES, MAX_INLINE_NESTING, MAX_NESTING, MAX_TABLE_CELLS, MAX_TABLE_COLS,
@@ -55,8 +56,23 @@ pub(super) enum GridSlot {
     },
 }
 
+/// Parsed YAML frontmatter metadata extracted without dumping raw YAML into the body.
+#[derive(Clone, Default)]
+pub(super) struct FrontmatterMeta {
+    pub(super) title: Option<String>,
+    pub(super) author: Option<String>,
+    pub(super) date: Option<String>,
+    pub(super) subtitle: Option<String>,
+}
+
 /// A block-level Markdown element.
 pub(super) enum Block {
+    /// Quiet document metadata header synthesized from YAML frontmatter when not
+    /// already duplicated by the first H1 heading.
+    MetaHeader {
+        title: Option<String>,
+        meta_line: Option<String>,
+    },
     Heading {
         level: u8,
         inlines: Vec<Inline>,
@@ -72,15 +88,20 @@ pub(super) enum Block {
         items: Vec<Vec<Block>>,
     },
     Quote(Vec<Block>),
+    Alert {
+        kind: BlockQuoteKind,
+        blocks: Vec<Block>,
+    },
     Table {
         aligns: Vec<Alignment>,
         header_rows: usize,
         grid: Vec<Vec<GridSlot>>,
     },
+    Footnotes(Vec<(usize, Vec<Block>)>),
     Rule,
 }
 
-/// Parse-time workload counters.
+/// Parse-time workload counters + document-scoped footnote & frontmatter registries.
 #[derive(Default)]
 struct Budget {
     dialect: papyrus_config::DialectOptions,
@@ -88,9 +109,22 @@ struct Budget {
     text_chars: usize,
     images: usize,
     table_cells: usize,
+    frontmatter: Option<FrontmatterMeta>,
+    footnote_numbers: HashMap<String, usize>,
+    next_footnote: usize,
+    footnote_defs: Vec<(String, Vec<Block>)>,
 }
 
 impl Budget {
+    fn assign_footnote(&mut self, label: &str) -> usize {
+        if let Some(&num) = self.footnote_numbers.get(label) {
+            return num;
+        }
+        self.next_footnote += 1;
+        let num = self.next_footnote;
+        self.footnote_numbers.insert(label.to_owned(), num);
+        num
+    }
     fn block(&mut self) -> io::Result<()> {
         self.blocks += 1;
         if self.blocks > MAX_BLOCKS {
@@ -144,7 +178,54 @@ pub(super) fn parse_with_options(
         dialect: dialect.clone(),
         ..Default::default()
     };
-    parse_blocks(&mut events, &mut budget, 0)
+    let mut blocks = parse_blocks(&mut events, &mut budget, 0)?;
+
+    // Synthesize a clean frontmatter metadata header only when metadata contains
+    // author/date/subtitle or a title that does not duplicate the leading H1.
+    if let Some(meta) = budget.frontmatter.take() {
+        let first_h1 = blocks.iter().find_map(|b| match b {
+            Block::Heading { level: 1, inlines } => Some(flatten_text(inlines).trim().to_owned()),
+            _ => None,
+        });
+        let display_title = meta.title.filter(|t| {
+            first_h1
+                .as_deref()
+                .is_none_or(|h1| !h1.eq_ignore_ascii_case(t.trim()))
+        });
+        let mut parts = Vec::new();
+        if let Some(sub) = meta.subtitle.filter(|s| !s.trim().is_empty()) {
+            parts.push(sub);
+        }
+        if let Some(author) = meta.author.filter(|s| !s.trim().is_empty()) {
+            parts.push(author);
+        }
+        if let Some(date) = meta.date.filter(|s| !s.trim().is_empty()) {
+            parts.push(date);
+        }
+        let meta_line = (!parts.is_empty()).then(|| parts.join(" · "));
+        if display_title.is_some() || meta_line.is_some() {
+            blocks.insert(
+                0,
+                Block::MetaHeader {
+                    title: display_title,
+                    meta_line,
+                },
+            );
+        }
+    }
+
+    // Emit collected footnote definitions cleanly at the end in sequential reference order.
+    if !budget.footnote_defs.is_empty() {
+        let mut numbered: Vec<(usize, Vec<Block>)> = Vec::new();
+        for (label, body) in std::mem::take(&mut budget.footnote_defs) {
+            let num = budget.assign_footnote(&label);
+            numbered.push((num, body));
+        }
+        numbered.sort_by_key(|(n, _)| *n);
+        blocks.push(Block::Footnotes(numbered));
+    }
+
+    Ok(blocks)
 }
 
 /// Parse a block sequence, stopping (without consuming) at the next end tag.
@@ -249,14 +330,17 @@ fn parse_blocks(
                         });
                     }
                     Tag::BlockQuote(kind) => {
-                        let mut inner = parse_blocks(events, budget, depth + 1)?;
-                        if let Some(kind) = kind {
-                            let marker = format!("[!{kind:?}]").to_ascii_uppercase();
-                            prepend_label(&mut inner, &marker, budget)?;
-                        }
+                        let inner = parse_blocks(events, budget, depth + 1)?;
                         expect_end(events, |end| matches!(end, TagEnd::BlockQuote(_)))?;
                         budget.block()?;
-                        blocks.push(Block::Quote(inner));
+                        if let Some(kind) = kind {
+                            blocks.push(Block::Alert {
+                                kind,
+                                blocks: inner,
+                            });
+                        } else {
+                            blocks.push(Block::Quote(inner));
+                        }
                     }
                     Tag::Table(aligns) => {
                         if aligns.len() > MAX_TABLE_COLS {
@@ -340,10 +424,9 @@ fn parse_blocks(
                         });
                     }
                     Tag::FootnoteDefinition(label) => {
-                        let mut body = parse_blocks(events, budget, depth + 1)?;
+                        let body = parse_blocks(events, budget, depth + 1)?;
                         expect_end(events, |end| matches!(end, TagEnd::FootnoteDefinition))?;
-                        prepend_label(&mut body, &format!("[^{label}]:"), budget)?;
-                        blocks.append(&mut body);
+                        budget.footnote_defs.push((label.into_string(), body));
                     }
                     Tag::MetadataBlock(kind) => {
                         let mut raw = String::new();
@@ -354,11 +437,10 @@ fn parse_blocks(
                             }
                         }
                         expect_end(events, |end| *end == TagEnd::MetadataBlock(kind))?;
-                        budget.block()?;
-                        blocks.push(Block::Code {
-                            lang: Some("yaml".to_string()),
-                            text: raw,
-                        });
+                        let parsed = parse_yaml_frontmatter(&raw);
+                        if budget.frontmatter.is_none() {
+                            budget.frontmatter = Some(parsed);
+                        }
                     }
                     Tag::HtmlBlock => {
                         let mut raw = String::new();
@@ -667,24 +749,37 @@ fn convert_html_table_to_pdf_block(
     }))
 }
 
-fn prepend_label(body: &mut Vec<Block>, label: &str, budget: &mut Budget) -> io::Result<()> {
-    let mut marker = Vec::new();
-    push_text(
-        &mut marker,
-        &format!("{label} "),
-        Style {
-            bold: true,
-            ..Style::default()
-        },
-        budget,
-    )?;
-    if let Some(Block::Paragraph(first)) = body.first_mut() {
-        first.splice(0..0, marker);
-    } else {
-        budget.block()?;
-        body.insert(0, Block::Paragraph(marker));
+/// Parse simple single-line YAML frontmatter fields (`title`, `author`, `date`, `subtitle`)
+/// without introducing an external YAML dependency or dumping raw YAML blocks into the PDF body.
+fn parse_yaml_frontmatter(raw: &str) -> FrontmatterMeta {
+    let mut meta = FrontmatterMeta::default();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        let val = value
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .trim()
+            .to_owned();
+        if val.is_empty() {
+            continue;
+        }
+        match key.as_str() {
+            "title" => meta.title = Some(val),
+            "author" => meta.author = Some(val),
+            "date" => meta.date = Some(val),
+            "subtitle" => meta.subtitle = Some(val),
+            _ => {}
+        }
     }
-    Ok(())
+    meta
 }
 
 fn is_inline_event(event: &Event<'_>) -> bool {
@@ -823,7 +918,17 @@ fn inline_run(
                 out.push(Inline::Rich(crate::rich::Kind::Display, src.to_string()));
             }
             Event::FootnoteReference(label) => {
-                push_text(&mut out, &format!("[^{label}]"), Style::default(), budget)?;
+                let num = budget.assign_footnote(&label);
+                push_text(
+                    &mut out,
+                    &num.to_string(),
+                    Style {
+                        script: Some(Script::Super),
+                        color: Some("#1F5F99"),
+                        ..Style::default()
+                    },
+                    budget,
+                )?;
             }
             Event::Html(raw) | Event::InlineHtml(raw) => {
                 if papyrus_markdown::html_block::is_svg_html_block(&raw) {
@@ -960,7 +1065,17 @@ fn collect_inline_html_tag(
                 out.push(Inline::Rich(crate::rich::Kind::Inline, src.to_string()));
             }
             Event::FootnoteReference(label) => {
-                push_text(&mut out, &format!("[^{label}]"), Style::default(), budget)?;
+                let num = budget.assign_footnote(&label);
+                push_text(
+                    &mut out,
+                    &num.to_string(),
+                    Style {
+                        script: Some(Script::Super),
+                        color: Some("#1F5F99"),
+                        ..Style::default()
+                    },
+                    budget,
+                )?;
             }
             Event::Html(raw) | Event::InlineHtml(raw) => {
                 if let Some(tag) = papyrus_markdown::html_block::parse_open_tag(&raw) {
@@ -1175,12 +1290,27 @@ fn heading_level(level: HeadingLevel) -> u8 {
 
 pub(super) fn document_title(blocks: &[Block]) -> String {
     for block in blocks {
-        if let Block::Heading { inlines, .. } = block {
-            let text = flatten_text(inlines);
-            let text: String = text.chars().filter(|c| !c.is_control()).take(120).collect();
-            if !text.trim().is_empty() {
-                return text;
+        match block {
+            Block::Heading { inlines, .. } => {
+                let text = flatten_text(inlines);
+                let text: String = text.chars().filter(|c| !c.is_control()).take(120).collect();
+                if !text.trim().is_empty() {
+                    return text;
+                }
             }
+            Block::MetaHeader {
+                title: Some(title), ..
+            } => {
+                let text: String = title
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(120)
+                    .collect();
+                if !text.trim().is_empty() {
+                    return text;
+                }
+            }
+            _ => {}
         }
     }
     "Papyrus Export".to_string()
