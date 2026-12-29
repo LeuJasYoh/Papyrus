@@ -16,8 +16,14 @@ use windows_sys::Win32::{
 /// Unique owner of a kernel notification handle, transferable from the scan worker.
 pub struct DirectoryWatch {
     #[cfg(windows)]
-    handle: usize,
+    handle: HANDLE,
 }
+
+// SAFETY: A Win32 change-notification `HANDLE` is a process-wide kernel handle
+// exclusively owned by `DirectoryWatch` (never duplicated, and all operations require
+// `&mut self`), so moving ownership across threads is safe. Intentionally `!Sync`.
+#[cfg(windows)]
+unsafe impl Send for DirectoryWatch {}
 
 #[cfg(windows)]
 impl DirectoryWatch {
@@ -39,17 +45,15 @@ impl DirectoryWatch {
                     | FILE_NOTIFY_CHANGE_SIZE,
             )
         };
-        if handle == INVALID_HANDLE_VALUE {
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self {
-            handle: handle as usize,
-        })
+        Ok(Self { handle })
     }
 
     /// Rearm before scanning so changes during a scan trigger another refresh.
     pub fn changed(&mut self) -> io::Result<bool> {
-        let handle = self.handle as HANDLE;
+        let handle = self.handle;
         // SAFETY: the unique owner keeps the handle live for both calls.
         unsafe {
             match WaitForSingleObject(handle, 0) {
@@ -66,7 +70,7 @@ impl Drop for DirectoryWatch {
     fn drop(&mut self) {
         // SAFETY: only open creates an owner and this handle is never duplicated.
         unsafe {
-            FindCloseChangeNotification(self.handle as HANDLE);
+            FindCloseChangeNotification(self.handle);
         }
     }
 }

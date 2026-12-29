@@ -999,50 +999,7 @@ fn inline_run(
             }
             Event::Html(raw) | Event::InlineHtml(raw) => {
                 if papyrus_markdown::html_block::is_svg_html_block(&raw) {
-                    let mut svg_buf = raw.to_string();
-                    let mut svg_depth = 1usize;
-                    let mut closed = raw.trim_end().ends_with("/>")
-                        || raw.trim_end().to_ascii_lowercase().ends_with("</svg>");
-                    if closed {
-                        svg_depth = 0;
-                    }
-                    while svg_depth > 0 {
-                        match events.peek() {
-                            Some(Event::InlineHtml(_) | Event::Html(_)) => {
-                                let Some(Event::InlineHtml(part) | Event::Html(part)) =
-                                    events.next()
-                                else {
-                                    break;
-                                };
-                                if svg_buf.len() + part.len() <= 65_536 {
-                                    svg_buf.push_str(&part);
-                                    if papyrus_markdown::html_block::is_svg_html_block(&part)
-                                        && !part.trim_end().ends_with("/>")
-                                    {
-                                        svg_depth += 1;
-                                    } else if part.trim().eq_ignore_ascii_case("</svg>") {
-                                        svg_depth = svg_depth.saturating_sub(1);
-                                        if svg_depth == 0 {
-                                            closed = true;
-                                        }
-                                    }
-                                } else {
-                                    svg_buf.push_str(&part);
-                                    break;
-                                }
-                            }
-                            Some(Event::Text(_)) if svg_buf.len() < 65_536 => {
-                                if let Some(Event::Text(part)) = events.next() {
-                                    svg_buf.push_str(&part);
-                                }
-                            }
-                            Some(Event::SoftBreak) if svg_buf.len() < 65_536 => {
-                                events.next();
-                                svg_buf.push('\n');
-                            }
-                            _ => break,
-                        }
-                    }
+                    let (svg_buf, closed) = crate::rich::collect_inline_svg(&raw, events);
                     budget.text(&svg_buf)?;
                     if closed && crate::rich::is_standalone_svg(&svg_buf) {
                         out.push(Inline::Rich(crate::rich::Kind::InlineSvg, svg_buf));

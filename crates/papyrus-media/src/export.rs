@@ -300,7 +300,7 @@ pub fn pandoc_cancellable_with_program(
         .spawn()
         .map_err(map_spawn_error)?;
     #[cfg(windows)]
-    let job_guard = ProcessTreeGuard::attach(&child);
+    let mut job_guard = ProcessTreeGuard::attach(&child);
     let stderr_handle = child.stderr.take().map(|mut pipe| {
         std::thread::spawn(move || {
             let mut collected = Vec::new();
@@ -349,6 +349,10 @@ pub fn pandoc_cancellable_with_program(
             ));
         }
         if let Some(status) = child.try_wait()? {
+            #[cfg(windows)]
+            if let Some(ref mut g) = job_guard {
+                g.disarm();
+            }
             break status;
         }
         std::thread::sleep(Duration::from_millis(25));
@@ -393,6 +397,7 @@ pub fn pandoc_cancellable_with_program(
 #[cfg(windows)]
 struct ProcessTreeGuard {
     job: std::os::windows::io::OwnedHandle,
+    active: bool,
 }
 
 #[cfg(windows)]
@@ -419,8 +424,12 @@ impl ProcessTreeGuard {
             if AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) == 0 {
                 return None;
             }
-            Some(Self { job })
+            Some(Self { job, active: true })
         }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
     }
 
     fn terminate(&self) {
@@ -433,6 +442,15 @@ impl ProcessTreeGuard {
         // SAFETY: `self.job` is a valid Win32 Job Object handle owned by `self`.
         unsafe {
             let _ = TerminateJobObject(self.job.as_raw_handle(), 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcessTreeGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.terminate();
         }
     }
 }
@@ -718,11 +736,12 @@ fn embedded_rich(
 /// while permitting whitelisted inline formatting tags (`<u>`, `<mark>`, `<sub>`,
 /// `<sup>`, `<br>`) and dialect extensions (`==highlight==`, `~sub~`, `~~del~~`).
 fn sanitize<'a>(
-    mut parser: impl Iterator<Item = Event<'a>>,
+    parser: impl Iterator<Item = Event<'a>>,
     document: Option<&Path>,
     budget: &mut EmbedBudget,
     dialect: &papyrus_config::DialectOptions,
 ) -> Vec<Event<'static>> {
+    let mut parser = parser.peekable();
     let mut out = Vec::new();
     let mut code_depth = 0usize;
     let mut inside_link = false;
@@ -795,49 +814,7 @@ fn sanitize<'a>(
             // attribute-free formatting whitelist, and escape everything else.
             Event::InlineHtml(raw) => {
                 if papyrus_markdown::html_block::is_svg_html_block(&raw) {
-                    let mut svg_buf = raw.to_string();
-                    let mut svg_depth = 1usize;
-                    let mut closed = raw.trim_end().ends_with("/>")
-                        || raw.trim_end().to_ascii_lowercase().ends_with("</svg>");
-                    if closed {
-                        svg_depth = 0;
-                    }
-                    let mut deferred = Vec::new();
-                    while svg_depth > 0 {
-                        let Some(next) = parser.next() else {
-                            break;
-                        };
-                        match next {
-                            Event::InlineHtml(part) | Event::Html(part) => {
-                                if svg_buf.len() + part.len() <= 65_536 {
-                                    svg_buf.push_str(&part);
-                                    if papyrus_markdown::html_block::is_svg_html_block(&part)
-                                        && !part.trim_end().ends_with("/>")
-                                    {
-                                        svg_depth += 1;
-                                    } else if part.trim().eq_ignore_ascii_case("</svg>") {
-                                        svg_depth = svg_depth.saturating_sub(1);
-                                        if svg_depth == 0 {
-                                            closed = true;
-                                        }
-                                    }
-                                } else {
-                                    svg_buf.push_str(&part);
-                                    break;
-                                }
-                            }
-                            Event::Text(part) if svg_buf.len() + part.len() <= 65_536 => {
-                                svg_buf.push_str(&part);
-                            }
-                            Event::SoftBreak if svg_buf.len() < 65_536 => {
-                                svg_buf.push('\n');
-                            }
-                            other => {
-                                deferred.push(other.into_static());
-                                break;
-                            }
-                        }
-                    }
+                    let (svg_buf, closed) = crate::rich::collect_inline_svg(&raw, &mut parser);
                     if closed
                         && crate::rich::is_standalone_svg(&svg_buf)
                         && let Some(image) =
@@ -847,7 +824,6 @@ fn sanitize<'a>(
                     } else {
                         out.push(Event::Text(svg_buf.into()));
                     }
-                    out.extend(deferred);
                 } else if is_whitelisted_inline_html(&raw) {
                     out.push(Event::InlineHtml(raw.into_static()));
                 } else {

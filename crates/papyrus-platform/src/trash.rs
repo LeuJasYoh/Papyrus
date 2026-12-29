@@ -17,8 +17,24 @@ pub fn move_to_recycle_bin(path: &Path) -> io::Result<()> {
     if !path.exists() {
         return Err(io::Error::new(io::ErrorKind::NotFound, "path not found"));
     }
-    // SHFileOperationW requires a double-NUL terminated UTF-16 string.
-    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    // MSDN requires fully qualified paths for thread-safe `SHFileOperationW`, and
+    // `SHFileOperationW` does not accept `\\?\` verbatim prefixes.
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let clean = abs
+        .to_str()
+        .and_then(|s| s.strip_prefix(r"\\?\"))
+        .map(Path::new)
+        .unwrap_or(&abs);
+    // SHFileOperationW requires a double-NUL terminated UTF-16 list; reject interior NULs
+    // so `pFrom` can never address a second unintended path.
+    let mut wide: Vec<u16> = clean.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     wide.push(0);
     wide.push(0);
 

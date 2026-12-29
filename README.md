@@ -37,11 +37,9 @@ cargo run --locked -p papyrus-app
 
 ### 语法与原生渲染
 
-- [x] 独立公式按实际嵌套深度检查，源码上限 64 KiB。覆盖大型矩阵、并列分组与中文诊断范围。
-- [x] Mermaid 普通流程图与公式流程图共用 Papyrus 浅色和深色配色，保留作者指定的预设主题。
-- [x] 支持独立 SVG 和 `svg` 围栏的静态预览及 HTML、PDF 导出。扩展语义 HTML 标签、嵌套列表与引用。
-- [ ] 补齐 KaTeX 命令、Mermaid 图型和指令的兼容用例，核对两套引擎的布局、字体与命中区域。
-- [ ] 继续完善图文混排的行内 SVG、HTML 表格跨行跨列及预览与导出一致性。
+- [x] 独立公式与 Mermaid 内嵌公式均按实际括号嵌套深度检查，源码上限 64 KiB，支持文档级 `\newcommand`/`\def`/`\gdef` 宏展开、含内部环境（矩阵/`cases`/`aligned` 等）的自动编号与 `\eqref`，以及高上限 SVG/PDF 公式导出。
+- [x] Mermaid 双引擎统一为 Papyrus 档案纸墨视觉语言（浅色暖纸白卡、深色暖炭卡、蓝/青绿/暖橙品牌强调色），保留作者指定主题与样式；补齐无方向 `flowchart`/`graph`、时序图双向箭头 `<<->>`/`<<-->>`、`accTitle`/`accDescr` 及 YAML frontmatter / `%%{init}%%` 安全配置兼容。
+- [x] 支持独立 SVG、`svg` 围栏与行内 `<svg>` 图文混排的实时预览及 HTML / PDF 导出（含复杂渐变、`clipPath` 与内部 `<use>`，失败及超限时保留完整原文回退）；扩展静态 HTML 表格 `colspan`/`rowspan`、`<ruby>`、`<details open>`、`<ol start/reversed>` 并严格拦截脚本与不安全属性。
 
 ### 文件 I/O 与异常恢复
 

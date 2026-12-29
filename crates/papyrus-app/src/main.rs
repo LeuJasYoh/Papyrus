@@ -1216,20 +1216,7 @@ fn button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
 mod native_smoke;
 
 fn system_locale_tag() -> String {
-    #[cfg(windows)]
-    {
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
-        }
-        let mut buf = [0u16; 85];
-        // SAFETY: Standard Win32 call filling a stack-allocated UTF-16 buffer.
-        let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
-        if len > 1 {
-            return String::from_utf16_lossy(&buf[..(len as usize - 1)]);
-        }
-    }
-    std::env::var("LANG").unwrap_or_else(|_| "zh-CN".to_string())
+    papyrus_platform::system_locale_tag()
 }
 
 fn action_for_canonical_id(canonical: &str) -> Option<(Box<dyn Action>, Option<&'static str>)> {

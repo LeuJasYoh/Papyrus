@@ -43,17 +43,49 @@ fn with_spell_factory<T>(
     run(&factory)
 }
 
+/// Drain up to `fetched` COM-allocated `PWSTR` strings from `buf` into `out`,
+/// guaranteeing every returned non-null string is freed via `CoTaskMemFree` even on panic.
+#[cfg(windows)]
+fn drain_com_strings(buf: &mut [windows::core::PWSTR], fetched: u32, out: &mut Vec<String>) {
+    use windows::Win32::System::Com::CoTaskMemFree;
+
+    struct ComStringBatch<'a>(&'a mut [windows::core::PWSTR]);
+    impl Drop for ComStringBatch<'_> {
+        fn drop(&mut self) {
+            for pw in self.0.iter_mut() {
+                if !pw.is_null() {
+                    // SAFETY: Each non-null slot holds a task-memory string allocated by
+                    // COM `IEnumString::Next` and owned exclusively by this batch.
+                    unsafe {
+                        CoTaskMemFree(Some(pw.0.cast()));
+                    }
+                    *pw = windows::core::PWSTR::null();
+                }
+            }
+        }
+    }
+
+    let count = (fetched as usize).min(buf.len());
+    let batch = ComStringBatch(&mut buf[..count]);
+    for pw in batch.0.iter() {
+        if !pw.is_null() {
+            // SAFETY: Non-null `PWSTR` returned by `IEnumString::Next` is NUL-terminated UTF-16.
+            if let Ok(s) = unsafe { pw.to_string() } {
+                out.push(s);
+            }
+        }
+    }
+}
+
 /// Probe and run Windows native `ISpellCheckerFactory` / `ISpellChecker` COM API.
 #[cfg(windows)]
 pub fn check_spelling_native(language_tag: &str, text: &str) -> io::Result<Vec<SpellingIssue>> {
     use windows::core::{HSTRING, PCWSTR};
 
-    // SAFETY: Each PCWSTR borrows a NUL-terminated HSTRING through its call.
-    // Next receives the array capacity and only fetched strings are read and freed.
-    with_spell_factory(|factory| unsafe {
+    with_spell_factory(|factory| {
         let lang = HSTRING::from(language_tag);
-        let supported = factory
-            .IsSupported(PCWSTR(lang.as_ptr()))
+        // SAFETY: `factory` is live on this initialized COM thread and `lang` is NUL-terminated.
+        let supported = unsafe { factory.IsSupported(PCWSTR(lang.as_ptr())) }
             .map_err(|e| io::Error::other(format!("IsSupported failed: {e}")))?;
         if !supported.as_bool() {
             return Err(io::Error::new(
@@ -62,19 +94,20 @@ pub fn check_spelling_native(language_tag: &str, text: &str) -> io::Result<Vec<S
             ));
         }
 
-        let checker = factory
-            .CreateSpellChecker(PCWSTR(lang.as_ptr()))
+        // SAFETY: `lang` lives across the COM call on the factory's apartment thread.
+        let checker = unsafe { factory.CreateSpellChecker(PCWSTR(lang.as_ptr())) }
             .map_err(|e| io::Error::other(format!("CreateSpellChecker failed: {e}")))?;
 
         let input = HSTRING::from(text);
-        let errors = checker
-            .Check(PCWSTR(input.as_ptr()))
+        // SAFETY: `input` is a valid NUL-terminated HSTRING live across the call.
+        let errors = unsafe { checker.Check(PCWSTR(input.as_ptr())) }
             .map_err(|e| io::Error::other(format!("Check failed: {e}")))?;
 
         let mut issues = Vec::new();
         loop {
             let mut err_opt = None;
-            let hr = errors.Next(&mut err_opt);
+            // SAFETY: `errors` is a valid COM enumerator on this thread; `err_opt` is a valid out-param.
+            let hr = unsafe { errors.Next(&mut err_opt) };
             hr.ok()
                 .map_err(|e| io::Error::other(format!("spelling enumeration failed: {e}")))?;
             if hr != windows::Win32::Foundation::S_OK {
@@ -83,27 +116,25 @@ pub fn check_spelling_native(language_tag: &str, text: &str) -> io::Result<Vec<S
             let Some(err) = err_opt else {
                 break;
             };
-            let start = err.StartIndex().unwrap_or(0);
-            let len = err.Length().unwrap_or(0);
+            // SAFETY: `err` is a live `ISpellingError` COM interface owned by this scope.
+            let start = unsafe { err.StartIndex() }.unwrap_or(0);
+            // SAFETY: `err` is a live `ISpellingError` COM interface owned by this scope.
+            let len = unsafe { err.Length() }.unwrap_or(0);
             let word_utf16: Vec<u16> = text
                 .encode_utf16()
                 .skip(start as usize)
                 .take(len as usize)
                 .collect();
             let word = String::from_utf16_lossy(&word_utf16);
+            let word_h = HSTRING::from(word.as_str());
             let mut suggestions = Vec::new();
-            if let Ok(enum_sugg) = checker.Suggest(PCWSTR(HSTRING::from(word.as_str()).as_ptr())) {
+            // SAFETY: `word_h` is a local NUL-terminated HSTRING outliving `Suggest`.
+            if let Ok(enum_sugg) = unsafe { checker.Suggest(PCWSTR(word_h.as_ptr())) } {
                 let mut buf = [windows::core::PWSTR::null(); 8];
                 let mut fetched = 0u32;
-                if enum_sugg.Next(&mut buf, Some(&mut fetched)).is_ok() {
-                    for pw in buf.iter().take(fetched as usize) {
-                        if !pw.is_null()
-                            && let Ok(s) = pw.to_string()
-                        {
-                            suggestions.push(s);
-                        }
-                        windows::Win32::System::Com::CoTaskMemFree(Some(pw.0.cast()));
-                    }
+                // SAFETY: `buf` provides writable slots matching its slice length.
+                if unsafe { enum_sugg.Next(&mut buf, Some(&mut fetched)) }.is_ok() {
+                    drain_com_strings(&mut buf, fetched, &mut suggestions);
                 }
             }
             issues.push(SpellingIssue {
@@ -127,34 +158,23 @@ pub fn check_spelling_native(_language_tag: &str, _text: &str) -> io::Result<Vec
 /// Enumerate installed Windows native spell-checking language tags.
 #[cfg(windows)]
 pub fn supported_spellcheck_languages() -> io::Result<Vec<String>> {
-    use windows::Win32::System::Com::CoTaskMemFree;
-
-    // SAFETY: The enumerator stays on the factory thread. Next receives the
-    // array capacity, and only returned strings are converted and freed once.
-    with_spell_factory(|factory| unsafe {
-        let enum_langs = factory
-            .SupportedLanguages()
+    with_spell_factory(|factory| {
+        // SAFETY: `factory` is live on this initialized COM thread.
+        let enum_langs = unsafe { factory.SupportedLanguages() }
             .map_err(|e| io::Error::other(format!("SupportedLanguages failed: {e}")))?;
 
         let mut langs = Vec::new();
         let mut buf = [windows::core::PWSTR::null(); 16];
         loop {
             let mut fetched = 0u32;
-            enum_langs
-                .Next(&mut buf, Some(&mut fetched))
+            // SAFETY: `buf` provides writable slots matching its slice length.
+            unsafe { enum_langs.Next(&mut buf, Some(&mut fetched)) }
                 .ok()
                 .map_err(|e| io::Error::other(format!("language enumeration failed: {e}")))?;
             if fetched == 0 {
                 break;
             }
-            for pw in buf.iter().take(fetched as usize) {
-                if !pw.is_null()
-                    && let Ok(s) = pw.to_string()
-                {
-                    langs.push(s);
-                }
-                CoTaskMemFree(Some(pw.0.cast()));
-            }
+            drain_com_strings(&mut buf, fetched, &mut langs);
         }
         Ok(langs)
     })

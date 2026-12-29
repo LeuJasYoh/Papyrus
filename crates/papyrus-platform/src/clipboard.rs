@@ -69,148 +69,232 @@ pub fn parse_cf_html(bytes: &[u8]) -> Option<String> {
 }
 
 #[cfg(windows)]
+mod win_guards {
+    use std::ffi::c_void;
+    use std::io;
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL};
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, OpenClipboard};
+    use windows_sys::Win32::System::Memory::{
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+    };
+
+    /// RAII token proving the Win32 clipboard is open on this thread.
+    pub(super) struct ClipboardGuard;
+
+    impl ClipboardGuard {
+        pub(super) fn open() -> io::Result<Self> {
+            // SAFETY: Null HWND associates the open clipboard with the current task.
+            if unsafe { OpenClipboard(ptr::null_mut()) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self)
+        }
+    }
+
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            // SAFETY: Paired 1:1 with a successful `OpenClipboard` on this thread.
+            unsafe {
+                CloseClipboard();
+            }
+        }
+    }
+
+    /// Owns a movable `HGLOBAL` until ownership transfers to Windows via `SetClipboardData`.
+    pub(super) struct GlobalMemGuard {
+        handle: HGLOBAL,
+    }
+
+    impl GlobalMemGuard {
+        pub(super) fn alloc_moveable(len: usize) -> io::Result<Self> {
+            if len == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "clipboard payload must be non-empty",
+                ));
+            }
+            // SAFETY: `len > 0`; `GlobalAlloc` returns either null or a freshly owned movable HGLOBAL.
+            let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, len) };
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self { handle })
+        }
+
+        pub(super) fn handle(&self) -> HGLOBAL {
+            self.handle
+        }
+
+        /// Disarms the guard after `SetClipboardData` takes ownership of the handle.
+        pub(super) fn transfer_to_system(self) {
+            std::mem::forget(self);
+        }
+    }
+
+    impl Drop for GlobalMemGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.handle` was allocated by `GlobalAlloc` and not transferred to Windows.
+            unsafe {
+                GlobalFree(self.handle);
+            }
+        }
+    }
+
+    /// RAII guard for a `GlobalLock` / `GlobalUnlock` pair on a valid `HGLOBAL`.
+    pub(super) struct GlobalLockGuard {
+        handle: HGLOBAL,
+        ptr: *mut c_void,
+    }
+
+    impl GlobalLockGuard {
+        /// # Safety
+        /// `handle` must be a valid movable `HGLOBAL` that outlives the returned guard.
+        pub(super) unsafe fn lock(handle: HGLOBAL) -> Option<Self> {
+            // SAFETY: Caller guarantees `handle` is a valid movable `HGLOBAL`.
+            let ptr = unsafe { GlobalLock(handle) };
+            if ptr.is_null() {
+                return None;
+            }
+            Some(Self { handle, ptr })
+        }
+
+        pub(super) fn as_ptr(&self) -> *mut c_void {
+            self.ptr
+        }
+    }
+
+    impl Drop for GlobalLockGuard {
+        fn drop(&mut self) {
+            // SAFETY: Paired 1:1 with a successful `GlobalLock(self.handle)`.
+            unsafe {
+                GlobalUnlock(self.handle);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
 pub fn write_clipboard_text_and_html(
     plain_text: &str,
     html_fragment: Option<&str>,
 ) -> io::Result<()> {
     use std::ptr;
-    use windows_sys::Win32::Foundation::GlobalFree;
+    use win_guards::{ClipboardGuard, GlobalLockGuard, GlobalMemGuard};
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
-    };
-    use windows_sys::Win32::System::Memory::{
-        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+        EmptyClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
     use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 
-    unsafe fn set_global_bytes(format: u32, data: &[u8]) -> io::Result<()> {
-        // SAFETY: Caller owns the open clipboard. The new movable block cannot overlap
-        // data and is locked for the copy. Only successful SetClipboardData transfers
-        // ownership to Windows. All earlier failures release our allocation.
-        unsafe {
-            let hmem = GlobalAlloc(GMEM_MOVEABLE, data.len());
-            if hmem.is_null() {
-                return Err(io::Error::last_os_error());
+    fn set_global_bytes(_clipboard: &ClipboardGuard, format: u32, data: &[u8]) -> io::Result<()> {
+        let mem = GlobalMemGuard::alloc_moveable(data.len())?;
+        {
+            // SAFETY: `mem.handle()` is a valid movable HGLOBAL owned by `mem`.
+            let lock = unsafe { GlobalLockGuard::lock(mem.handle()) }
+                .ok_or_else(io::Error::last_os_error)?;
+            // SAFETY: `lock.as_ptr()` points to `data.len()` writable bytes in a newly
+            // allocated heap block that cannot overlap `data`.
+            unsafe {
+                ptr::copy_nonoverlapping(data.as_ptr(), lock.as_ptr().cast::<u8>(), data.len());
             }
-            let ptr_mem = GlobalLock(hmem);
-            if ptr_mem.is_null() {
-                let error = io::Error::last_os_error();
-                GlobalFree(hmem);
-                return Err(error);
-            }
-            ptr::copy_nonoverlapping(data.as_ptr(), ptr_mem.cast::<u8>(), data.len());
-            GlobalUnlock(hmem);
-            if SetClipboardData(format, hmem).is_null() {
-                let error = io::Error::last_os_error();
-                GlobalFree(hmem);
-                return Err(error);
-            }
-            Ok(())
         }
-    }
-
-    // SAFETY: The clipboard stays open through both writes. The UTF-16 vector
-    // contains initialized padding-free units and outlives its borrowed byte view.
-    unsafe {
-        if OpenClipboard(ptr::null_mut()) == 0 {
+        // SAFETY: `_clipboard` proves the clipboard is open and `mem.handle()` is unlocked.
+        // Ownership transfers to Windows only when `SetClipboardData` returns non-null.
+        if unsafe { SetClipboardData(format, mem.handle()) }.is_null() {
             return Err(io::Error::last_os_error());
         }
-        let result = (|| -> io::Result<()> {
-            if EmptyClipboard() == 0 {
-                return Err(io::Error::last_os_error());
-            }
-
-            let utf16: Vec<u16> = plain_text.encode_utf16().chain(Some(0)).collect();
-            let utf16_bytes =
-                std::slice::from_raw_parts(utf16.as_ptr().cast::<u8>(), utf16.len() * 2);
-            set_global_bytes(u32::from(CF_UNICODETEXT), utf16_bytes)?;
-
-            if let Some(html) = html_fragment {
-                let format_name: Vec<u16> = "HTML Format\0".encode_utf16().collect();
-                let cf_html = RegisterClipboardFormatW(format_name.as_ptr());
-                if cf_html == 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                let mut payload = format_cf_html(html);
-                payload.push(0);
-                set_global_bytes(cf_html, &payload)?;
-            }
-            Ok(())
-        })();
-        CloseClipboard();
-        result
+        mem.transfer_to_system();
+        Ok(())
     }
+
+    let clipboard = ClipboardGuard::open()?;
+    // SAFETY: `clipboard` proves the clipboard is open on this thread.
+    if unsafe { EmptyClipboard() } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let utf16_bytes: Vec<u8> = plain_text
+        .encode_utf16()
+        .chain(Some(0))
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    set_global_bytes(&clipboard, u32::from(CF_UNICODETEXT), &utf16_bytes)?;
+
+    if let Some(html) = html_fragment {
+        let format_name: Vec<u16> = "HTML Format\0".encode_utf16().collect();
+        // SAFETY: `format_name` is a NUL-terminated UTF-16 string.
+        let cf_html = unsafe { RegisterClipboardFormatW(format_name.as_ptr()) };
+        if cf_html == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut payload = format_cf_html(html);
+        payload.push(0);
+        set_global_bytes(&clipboard, cf_html, &payload)?;
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
 pub fn read_clipboard_text_and_html() -> io::Result<ClipboardSnapshot> {
-    use std::ptr;
+    use win_guards::{ClipboardGuard, GlobalLockGuard};
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-        RegisterClipboardFormatW,
+        GetClipboardData, IsClipboardFormatAvailable, RegisterClipboardFormatW,
     };
-    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    use windows_sys::Win32::System::Memory::GlobalSize;
     use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 
-    unsafe fn read_format_bytes(format: u32) -> Option<Vec<u8>> {
-        // SAFETY: Caller keeps the clipboard open and requests only HGLOBAL formats.
-        // Copy at most GlobalSize bytes while locked. The system owns the handle,
-        // and only the owned copy survives GlobalUnlock.
-        unsafe {
+    fn read_format_bytes(_clipboard: &ClipboardGuard, format: u32) -> Option<Vec<u8>> {
+        // SAFETY: `_clipboard` proves the clipboard is open; querying availability and
+        // fetching an HGLOBAL-backed format returns a system-owned handle valid until CloseClipboard.
+        let hmem = unsafe {
             if IsClipboardFormatAvailable(format) == 0 {
                 return None;
             }
-            let hmem = GetClipboardData(format);
-            if hmem.is_null() {
-                return None;
-            }
-            let size = GlobalSize(hmem);
-            if size == 0 || size > isize::MAX as usize {
-                return None;
-            }
-            let mut out = Vec::new();
-            out.try_reserve_exact(size).ok()?;
-            let ptr_mem = GlobalLock(hmem);
-            if ptr_mem.is_null() {
-                return None;
-            }
-            let slice = std::slice::from_raw_parts(ptr_mem.cast::<u8>(), size);
-            out.extend_from_slice(slice);
-            GlobalUnlock(hmem);
-            Some(out)
-        }
-    }
-
-    // SAFETY: Single OpenClipboard..CloseClipboard transaction.
-    unsafe {
-        if OpenClipboard(ptr::null_mut()) == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let plain_text = read_format_bytes(u32::from(CF_UNICODETEXT)).map(|bytes| {
-            let u16s: Vec<u16> = bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .take_while(|&v| v != 0)
-                .collect();
-            String::from_utf16_lossy(&u16s)
-        });
-
-        let format_name: Vec<u16> = "HTML Format\0".encode_utf16().collect();
-        let cf_html = RegisterClipboardFormatW(format_name.as_ptr());
-        let html_fragment = if cf_html != 0 {
-            read_format_bytes(cf_html).and_then(|bytes| parse_cf_html(&bytes))
-        } else {
-            None
+            GetClipboardData(format)
         };
-
-        CloseClipboard();
-        Ok(ClipboardSnapshot {
-            plain_text,
-            html_fragment,
-        })
+        if hmem.is_null() {
+            return None;
+        }
+        // SAFETY: `hmem` is a non-null clipboard HGLOBAL valid while `_clipboard` is alive.
+        let size = unsafe { GlobalSize(hmem) };
+        if size == 0 || size > isize::MAX as usize {
+            return None;
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(size).ok()?;
+        // SAFETY: `hmem` is a valid system-owned HGLOBAL that outlives `lock`.
+        let lock = unsafe { GlobalLockGuard::lock(hmem) }?;
+        // SAFETY: `lock.as_ptr()` points to at least `size` readable bytes while locked.
+        let slice = unsafe { std::slice::from_raw_parts(lock.as_ptr().cast::<u8>(), size) };
+        out.extend_from_slice(slice);
+        Some(out)
     }
+
+    let clipboard = ClipboardGuard::open()?;
+    let plain_text = read_format_bytes(&clipboard, u32::from(CF_UNICODETEXT)).map(|bytes| {
+        let u16s: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .take_while(|&v| v != 0)
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    });
+
+    let format_name: Vec<u16> = "HTML Format\0".encode_utf16().collect();
+    // SAFETY: `format_name` is a NUL-terminated UTF-16 string.
+    let cf_html = unsafe { RegisterClipboardFormatW(format_name.as_ptr()) };
+    let html_fragment = if cf_html != 0 {
+        read_format_bytes(&clipboard, cf_html).and_then(|bytes| parse_cf_html(&bytes))
+    } else {
+        None
+    };
+
+    Ok(ClipboardSnapshot {
+        plain_text,
+        html_fragment,
+    })
 }
 
 #[cfg(not(windows))]

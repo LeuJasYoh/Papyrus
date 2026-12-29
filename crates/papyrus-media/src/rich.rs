@@ -89,6 +89,68 @@ pub fn is_standalone_svg(source: &str) -> bool {
     source.trim().len() <= 65_536 && has_standalone_svg_wrapper(source)
 }
 
+/// Collects a bounded inline `<svg>...</svg>` snippet from a peekable
+/// `pulldown_cmark` event stream starting with the opening `<svg...` event.
+/// Returns `(collected_source, is_closed)`.
+pub(crate) fn collect_inline_svg<'a, I>(
+    first: &str,
+    events: &mut std::iter::Peekable<I>,
+) -> (String, bool)
+where
+    I: Iterator<Item = pulldown_cmark::Event<'a>>,
+{
+    use pulldown_cmark::Event;
+
+    const MAX_INLINE_SVG_BYTES: usize = 65_536;
+
+    let mut svg_buf = first.to_string();
+    let trimmed_end = first.trim_end();
+    let mut closed = trimmed_end.ends_with("/>")
+        || trimmed_end
+            .len()
+            .checked_sub(6)
+            .is_some_and(|start| trimmed_end.as_bytes()[start..].eq_ignore_ascii_case(b"</svg>"));
+    let mut svg_depth = usize::from(!closed);
+
+    while svg_depth > 0 {
+        match events.peek() {
+            Some(Event::InlineHtml(_) | Event::Html(_)) => {
+                let Some(Event::InlineHtml(part) | Event::Html(part)) = events.next() else {
+                    break;
+                };
+                if svg_buf.len() + part.len() <= MAX_INLINE_SVG_BYTES {
+                    svg_buf.push_str(&part);
+                    if papyrus_markdown::html_block::is_svg_html_block(&part)
+                        && !part.trim_end().ends_with("/>")
+                    {
+                        svg_depth += 1;
+                    } else if part.trim().eq_ignore_ascii_case("</svg>") {
+                        svg_depth = svg_depth.saturating_sub(1);
+                        if svg_depth == 0 {
+                            closed = true;
+                        }
+                    }
+                } else {
+                    svg_buf.push_str(&part);
+                    break;
+                }
+            }
+            Some(Event::Text(_)) if svg_buf.len() < MAX_INLINE_SVG_BYTES => {
+                if let Some(Event::Text(part)) = events.next() {
+                    svg_buf.push_str(&part);
+                }
+            }
+            Some(Event::SoftBreak) if svg_buf.len() < MAX_INLINE_SVG_BYTES => {
+                events.next();
+                svg_buf.push('\n');
+            }
+            _ => break,
+        }
+    }
+
+    (svg_buf, closed)
+}
+
 pub fn standalone_svg(source: &str) -> Option<RgbaImage> {
     use crate::export::{MAX_SVG_EXPORT_PIXELS, MAX_SVG_EXPORT_SIDE, rasterize_svg};
     if !is_standalone_svg(source) {

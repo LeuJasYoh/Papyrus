@@ -8,7 +8,9 @@ use std::io;
 /// Rejects non-HTTP(S) schemes and non-2xx HTTP status codes.
 pub fn fetch_url_bytes(url: &str, max_bytes: usize) -> io::Result<Vec<u8>> {
     let trimmed = url.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+        || trimmed.contains('\0')
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "only http:// and https:// image URLs are supported",
@@ -36,9 +38,10 @@ fn shared_winhttp_session() -> io::Result<*mut std::ffi::c_void> {
 
     struct SharedSession(*mut c_void);
     // SAFETY: Microsoft WinHTTP documents that a session HINTERNET from WinHttpOpen is
-    // thread-safe for concurrent WinHttpConnect calls and maintains an internal TCP/TLS
-    // keep-alive & HTTP/2 connection pool for the lifetime of the process.
+    // thread-safe across threads and remains valid for the lifetime of the process.
     unsafe impl Send for SharedSession {}
+    // SAFETY: Concurrent `WinHttpConnect` calls sharing one WinHTTP session handle are
+    // documented as thread-safe; the handle is never closed while the static is live.
     unsafe impl Sync for SharedSession {}
 
     static SESSION: OnceLock<Result<SharedSession, String>> = OnceLock::new();
@@ -156,6 +159,8 @@ fn fetch_impl(url: &str, max_bytes: usize) -> io::Result<Vec<u8>> {
     if connect_raw.is_null() {
         return Err(io::Error::last_os_error());
     }
+    // Declared before `request` so reverse-order drops close the child request handle
+    // before its parent connection handle, as required by WinHTTP.
     let connect = WinHttpHandle(connect_raw);
 
     let verb: Vec<u16> = "GET\0".encode_utf16().collect();
@@ -275,6 +280,12 @@ mod tests {
         );
         assert_eq!(
             fetch_url_bytes("https://example.com/a.png", 0)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            fetch_url_bytes("https://example.com/a\0.png", 1024)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::InvalidInput

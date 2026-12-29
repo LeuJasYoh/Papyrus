@@ -10,6 +10,27 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+/// Returns the user's BCP-47 locale tag (e.g. `"zh-CN"` or `"en-US"`).
+pub fn system_locale_tag() -> String {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
+        }
+        // LOCALE_NAME_MAX_LENGTH is 85 UTF-16 code units including terminating NUL.
+        let mut buf = [0u16; 85];
+        // SAFETY: `buf` is a writable stack buffer of `buf.len()` UTF-16 code units
+        // that lives across the Win32 call; the length argument matches its capacity.
+        let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+        if len > 1 {
+            let end = (len as usize).saturating_sub(1).min(buf.len());
+            return String::from_utf16_lossy(&buf[..end]);
+        }
+    }
+    std::env::var("LANG").unwrap_or_else(|_| "zh-CN".to_string())
+}
+
 /// Cancel an active Windows IME composition string belonging to the current
 /// process's foreground window (e.g. when switching tabs mid-preedit) so the
 /// abandoned preedit never leaks into the next keystroke.
@@ -399,15 +420,28 @@ fn replace_existing(
     let destination: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     let replacement: Vec<u16> = temporary.as_os_str().encode_wide().chain([0]).collect();
     let name = &destination[..destination.len() - 1];
+    if name.contains(&0) || replacement[..replacement.len() - 1].contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let name_bytes = std::mem::size_of_val(name);
-    let size = std::mem::size_of::<FILE_RENAME_INFO>() + name_bytes;
+    let name_bytes_u32 = u32::try_from(name_bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "destination path too long"))?;
+    let size = std::mem::size_of::<FILE_RENAME_INFO>()
+        .checked_add(name_bytes)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "destination path too long"))?;
+    let size_u32 = u32::try_from(size)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "destination path too long"))?;
+    const {
+        assert!(std::mem::align_of::<FILE_RENAME_INFO>() <= std::mem::align_of::<usize>());
+    }
     let mut buffer = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
     let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-    // SAFETY: the buffer has pointer alignment, enough capacity for the structure and name,
-    // is zero initialized, and uses the FFI type's exact layout.
+    // SAFETY: `buffer` is `usize`-aligned (checked >= align_of::<FILE_RENAME_INFO>()),
+    // zero-initialized, and large enough for `FILE_RENAME_INFO` plus `name_bytes`
+    // (including the trailing NUL already covered by `FileName: [u16; 1]`).
     unsafe {
         (*info).Anonymous.Flags = FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS;
-        (*info).FileNameLength = name_bytes as u32;
+        (*info).FileNameLength = name_bytes_u32;
         let name_buffer = buffer
             .as_mut_ptr()
             .cast::<u8>()
@@ -433,13 +467,14 @@ fn replace_existing(
             check_windows_metadata(path, &destination)?;
             copy_windows_dacl(&destination, &replacement)?;
             check_destination()?;
-            // SAFETY: the open file handle has DELETE access; the buffer has the required layout.
+            // SAFETY: the open file handle has DELETE access; `buffer` has at least `size_u32`
+            // bytes initialized with the documented `FILE_RENAME_INFO` layout.
             if unsafe {
                 SetFileInformationByHandle(
                     input.as_raw_handle(),
                     FileRenameInfoEx,
                     buffer.as_ptr().cast(),
-                    size as u32,
+                    size_u32,
                 )
             } == 0
             {
@@ -487,12 +522,17 @@ fn copy_windows_dacl(destination: &[u16], replacement: &[u16]) -> io::Result<()>
             &mut size,
         )
     };
-    if result != 0 || size == 0 {
+    if result != 0 {
+        return Err(io::Error::other(
+            "unexpected GetFileSecurityW success on zero-length size query",
+        ));
+    }
+    if size == 0 {
         return Err(io::Error::last_os_error());
     }
-    let mut descriptor = vec![0u32; (size as usize).div_ceil(4)];
+    let mut descriptor = vec![0usize; (size as usize).div_ceil(std::mem::size_of::<usize>())];
     let descriptor_ptr = descriptor.as_mut_ptr().cast();
-    // SAFETY: descriptor is correctly aligned and has at least size bytes of writable storage.
+    // SAFETY: `descriptor` is pointer-aligned and has at least `size` bytes of writable storage.
     if unsafe {
         GetFileSecurityW(
             destination.as_ptr(),
@@ -545,6 +585,16 @@ fn check_windows_metadata(path: &Path, destination: &[u16]) -> io::Result<()> {
             "refusing to replace encrypted or reparse-point file; use Save As",
         ));
     }
+    struct FindStreamGuard(windows_sys::Win32::Foundation::HANDLE);
+    impl Drop for FindStreamGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is an exclusively owned valid handle from `FindFirstStreamW`.
+            unsafe {
+                FindClose(self.0);
+            }
+        }
+    }
+
     let mut data = WIN32_FIND_STREAM_DATA::default();
     // SAFETY: valid NUL-terminated path and initialized output buffer of the documented size.
     let handle = unsafe {
@@ -555,13 +605,14 @@ fn check_windows_metadata(path: &Path, destination: &[u16]) -> io::Result<()> {
             0,
         )
     };
-    if handle == INVALID_HANDLE_VALUE {
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
         let error = io::Error::last_os_error();
         if error.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) {
             return Ok(());
         }
         return Err(error);
     }
+    let guard = FindStreamGuard(handle);
     let name = String::from_utf16_lossy(
         &data.cStreamName[..data
             .cStreamName
@@ -569,11 +620,10 @@ fn check_windows_metadata(path: &Path, destination: &[u16]) -> io::Result<()> {
             .position(|&unit| unit == 0)
             .unwrap_or(data.cStreamName.len())],
     );
-    // SAFETY: owned valid stream enumeration handle and writable output buffer.
-    let has_next = unsafe { FindNextStreamW(handle, std::ptr::from_mut(&mut data).cast()) } != 0;
+    // SAFETY: `guard.0` is an owned valid stream enumeration handle and `data` is writable.
+    let has_next = unsafe { FindNextStreamW(guard.0, std::ptr::from_mut(&mut data).cast()) } != 0;
     let end_error = io::Error::last_os_error();
-    // SAFETY: enumeration handle is closed once.
-    unsafe { FindClose(handle) };
+    drop(guard);
     if name != "::$DATA" || has_next {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -681,5 +731,24 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn system_locale_tag_and_d3d11_preflight_succeed_safely() {
+        let locale = system_locale_tag();
+        assert!(!locale.trim().is_empty());
+        assert!(!locale.contains('\0'));
+        #[cfg(windows)]
+        {
+            let preflight = diagnostics::preflight_graphics();
+            assert!(
+                matches!(
+                    preflight,
+                    diagnostics::GraphicsPreflight::Hardware
+                        | diagnostics::GraphicsPreflight::WarpFallback
+                ),
+                "expected D3D11 hardware or WARP preflight via System32, got: {preflight:?}"
+            );
+        }
     }
 }

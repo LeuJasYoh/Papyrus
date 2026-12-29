@@ -49,17 +49,17 @@ flowchart TD
 ### 纯逻辑层（零 GPUI 依赖）
 
 - `papyrus-core`：Rope（常规文件）与磁盘 Piece Table（大文件）双态缓冲、UTF-8/UTF-16 坐标、字素簇边界、事务 `PositionMap`、撤销重做与保存点。
-- `papyrus-platform`：Windows 文件身份校验、原子写入、Win32 `CF_HTML` 剪贴板、WinHTTP 远程图片抓取、目录变化监听、回收站删除与系统拼写检查。
+- `papyrus-platform`：Windows 文件身份校验、原子写入、系统区域探测、Win32 `CF_HTML` 剪贴板、WinHTTP 远程图片抓取、目录变化监听、回收站删除、D3D11 预检与系统拼写检查（FFI 与 COM 资源均由 RAII 守卫管理）。
 - `papyrus-vfs`：编码探测、行尾（LF/CRLF）保留、大文件边界与原子替换保存。
 - `papyrus-config`：强类型 `AppSettings`、版本迁移、`SettingsReducer` 与统一 `DialectOptions`。
 - `papyrus-commands`：强类型 `CommandId`、双语 i18n `MsgKey`、菜单元数据、快捷键归一化与浮层栈管理。
 - `papyrus-theme`：与 UI 框架解耦的语义排版主题、5 套内置预设与离散缩放 `ViewZoom`。
-- `papyrus-markdown`：基于 `pulldown-cmark` 的全量与增量解析、视图投影、表格模型、公式编号与方言扩展。
+- `papyrus-markdown`：基于 `pulldown-cmark` 的全量与增量解析、视图投影（含静态 HTML 表格跨行跨列与 SVG 原文保真）、表格模型、公式宏/编号与方言扩展。
 - `papyrus-typeset`：UAX #14 + 禁则中文断行、表格列宽分配、代码高亮与数学公式回退盒模型。
 - `papyrus-diagram`：纯 Rust 原生 22 类 Mermaid 解析、自适应布局、平台无关 `Scene` / `HitRegion` 与 SVG 生成。
 - `papyrus-links`：内存态双链图谱（`[[双链]]`、`![[内嵌]]`、反链、层级 `#标签`、Frontmatter、断链/孤立笔记与重命名改链规划）。
 - `papyrus-search`：零重依赖增量全文检索与快速打开模糊索引。
-- `papyrus-media`：双轨 Mermaid 渲染（常规 22 类优先 `papyrus-diagram`，含 `$$` 公式图与未支持图型路由至 Merman）、RaTeX 安全公式管线、SVG 光栅化、图片解码及 HTML / PDF / Pandoc 导出。
+- `papyrus-media`：双轨 Mermaid 渲染（Papyrus 纸墨视觉语言；常规 22 类优先 `papyrus-diagram`，含 `$$` 公式图与未支持图型路由至 Merman）、RaTeX 安全公式管线、独立与行内 SVG 光栅化、图片解码及 HTML / PDF / Pandoc 导出。
 - `papyrus-workspace`：目录枚举、文档大纲、文档内查找替换与 `FolderIndex`（整合 `papyrus-links` 与 `papyrus-search`）。
 
 ### UI 与桌面应用层（GPUI `=0.3.14`）
