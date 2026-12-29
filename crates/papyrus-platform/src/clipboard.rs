@@ -84,7 +84,9 @@ pub fn write_clipboard_text_and_html(
     use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 
     unsafe fn set_global_bytes(format: u32, data: &[u8]) -> io::Result<()> {
-        // SAFETY: Win32 GlobalAlloc/GlobalLock/SetClipboardData contract; on failure free handle.
+        // SAFETY: Caller owns the open clipboard. The new movable block cannot overlap
+        // data and is locked for the copy. Only successful SetClipboardData transfers
+        // ownership to Windows. All earlier failures release our allocation.
         unsafe {
             let hmem = GlobalAlloc(GMEM_MOVEABLE, data.len());
             if hmem.is_null() {
@@ -92,20 +94,23 @@ pub fn write_clipboard_text_and_html(
             }
             let ptr_mem = GlobalLock(hmem);
             if ptr_mem.is_null() {
+                let error = io::Error::last_os_error();
                 GlobalFree(hmem);
-                return Err(io::Error::last_os_error());
+                return Err(error);
             }
             ptr::copy_nonoverlapping(data.as_ptr(), ptr_mem.cast::<u8>(), data.len());
             GlobalUnlock(hmem);
             if SetClipboardData(format, hmem).is_null() {
+                let error = io::Error::last_os_error();
                 GlobalFree(hmem);
-                return Err(io::Error::last_os_error());
+                return Err(error);
             }
             Ok(())
         }
     }
 
-    // SAFETY: Single OpenClipboard..CloseClipboard transaction.
+    // SAFETY: The clipboard stays open through both writes. The UTF-16 vector
+    // contains initialized padding-free units and outlives its borrowed byte view.
     unsafe {
         if OpenClipboard(ptr::null_mut()) == 0 {
             return Err(io::Error::last_os_error());
@@ -148,7 +153,9 @@ pub fn read_clipboard_text_and_html() -> io::Result<ClipboardSnapshot> {
     use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 
     unsafe fn read_format_bytes(format: u32) -> Option<Vec<u8>> {
-        // SAFETY: Caller holds OpenClipboard lock.
+        // SAFETY: Caller keeps the clipboard open and requests only HGLOBAL formats.
+        // Copy at most GlobalSize bytes while locked. The system owns the handle,
+        // and only the owned copy survives GlobalUnlock.
         unsafe {
             if IsClipboardFormatAvailable(format) == 0 {
                 return None;
@@ -158,15 +165,17 @@ pub fn read_clipboard_text_and_html() -> io::Result<ClipboardSnapshot> {
                 return None;
             }
             let size = GlobalSize(hmem);
-            if size == 0 {
+            if size == 0 || size > isize::MAX as usize {
                 return None;
             }
+            let mut out = Vec::new();
+            out.try_reserve_exact(size).ok()?;
             let ptr_mem = GlobalLock(hmem);
             if ptr_mem.is_null() {
                 return None;
             }
             let slice = std::slice::from_raw_parts(ptr_mem.cast::<u8>(), size);
-            let out = slice.to_vec();
+            out.extend_from_slice(slice);
             GlobalUnlock(hmem);
             Some(out)
         }

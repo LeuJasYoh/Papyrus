@@ -9,16 +9,15 @@ pub struct SpellingIssue {
     pub suggestions: Vec<String>,
 }
 
-/// Probe and run Windows native `ISpellCheckerFactory` / `ISpellChecker` COM API.
 #[cfg(windows)]
-pub fn check_spelling_native(language_tag: &str, text: &str) -> io::Result<Vec<SpellingIssue>> {
+fn with_spell_factory<T>(
+    run: impl FnOnce(&windows::Win32::Globalization::ISpellCheckerFactory) -> io::Result<T>,
+) -> io::Result<T> {
     use windows::Win32::Globalization::{ISpellCheckerFactory, SpellCheckerFactory};
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
         CoUninitialize,
     };
-    use windows::core::{HSTRING, PCWSTR};
-
     struct ComGuard(bool);
     impl Drop for ComGuard {
         fn drop(&mut self) {
@@ -29,15 +28,29 @@ pub fn check_spelling_native(language_tag: &str, text: &str) -> io::Result<Vec<S
         }
     }
 
-    // SAFETY: Standard Windows COM initialization and ISpellCheckerFactory calls.
-    unsafe {
-        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let _guard = ComGuard(hr.is_ok());
+    // SAFETY: Reserved argument is null. RPC_E_CHANGED_MODE means the caller
+    // already owns a different apartment. Only S_OK and S_FALSE need balancing.
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    if hr.is_err() && hr != windows::Win32::Foundation::RPC_E_CHANGED_MODE {
+        return Err(io::Error::other(format!("CoInitializeEx failed: {hr:?}")));
+    }
+    let _guard = ComGuard(hr.is_ok());
+    // SAFETY: The factory and callback-local interfaces drop on this initialized
+    // thread before the guard. No aggregation or cross-thread transfer is used.
+    let factory: ISpellCheckerFactory =
+        unsafe { CoCreateInstance(&SpellCheckerFactory, None, CLSCTX_INPROC_SERVER) }
+            .map_err(|e| io::Error::other(format!("SpellCheckerFactory unavailable: {e}")))?;
+    run(&factory)
+}
 
-        let factory: ISpellCheckerFactory =
-            CoCreateInstance(&SpellCheckerFactory, None, CLSCTX_INPROC_SERVER)
-                .map_err(|e| io::Error::other(format!("SpellCheckerFactory unavailable: {e}")))?;
+/// Probe and run Windows native `ISpellCheckerFactory` / `ISpellChecker` COM API.
+#[cfg(windows)]
+pub fn check_spelling_native(language_tag: &str, text: &str) -> io::Result<Vec<SpellingIssue>> {
+    use windows::core::{HSTRING, PCWSTR};
 
+    // SAFETY: Each PCWSTR borrows a NUL-terminated HSTRING through its call.
+    // Next receives the array capacity and only fetched strings are read and freed.
+    with_spell_factory(|factory| unsafe {
         let lang = HSTRING::from(language_tag);
         let supported = factory
             .IsSupported(PCWSTR(lang.as_ptr()))
@@ -62,6 +75,8 @@ pub fn check_spelling_native(language_tag: &str, text: &str) -> io::Result<Vec<S
         loop {
             let mut err_opt = None;
             let hr = errors.Next(&mut err_opt);
+            hr.ok()
+                .map_err(|e| io::Error::other(format!("spelling enumeration failed: {e}")))?;
             if hr != windows::Win32::Foundation::S_OK {
                 break;
             }
@@ -82,7 +97,9 @@ pub fn check_spelling_native(language_tag: &str, text: &str) -> io::Result<Vec<S
                 let mut fetched = 0u32;
                 if enum_sugg.Next(&mut buf, Some(&mut fetched)).is_ok() {
                     for pw in buf.iter().take(fetched as usize) {
-                        if let Ok(s) = pw.to_string() {
+                        if !pw.is_null()
+                            && let Ok(s) = pw.to_string()
+                        {
                             suggestions.push(s);
                         }
                         windows::Win32::System::Com::CoTaskMemFree(Some(pw.0.cast()));
@@ -96,7 +113,7 @@ pub fn check_spelling_native(language_tag: &str, text: &str) -> io::Result<Vec<S
             });
         }
         Ok(issues)
-    }
+    })
 }
 
 #[cfg(not(windows))]
@@ -110,31 +127,11 @@ pub fn check_spelling_native(_language_tag: &str, _text: &str) -> io::Result<Vec
 /// Enumerate installed Windows native spell-checking language tags.
 #[cfg(windows)]
 pub fn supported_spellcheck_languages() -> io::Result<Vec<String>> {
-    use windows::Win32::Globalization::{ISpellCheckerFactory, SpellCheckerFactory};
-    use windows::Win32::System::Com::{
-        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-        CoTaskMemFree, CoUninitialize,
-    };
+    use windows::Win32::System::Com::CoTaskMemFree;
 
-    struct ComGuard(bool);
-    impl Drop for ComGuard {
-        fn drop(&mut self) {
-            if self.0 {
-                // SAFETY: Paired with successful CoInitializeEx on this thread.
-                unsafe { CoUninitialize() };
-            }
-        }
-    }
-
-    // SAFETY: Standard COM calls to enumerate SupportedLanguages.
-    unsafe {
-        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let _guard = ComGuard(hr.is_ok());
-
-        let factory: ISpellCheckerFactory =
-            CoCreateInstance(&SpellCheckerFactory, None, CLSCTX_INPROC_SERVER)
-                .map_err(|e| io::Error::other(format!("SpellCheckerFactory unavailable: {e}")))?;
-
+    // SAFETY: The enumerator stays on the factory thread. Next receives the
+    // array capacity, and only returned strings are converted and freed once.
+    with_spell_factory(|factory| unsafe {
         let enum_langs = factory
             .SupportedLanguages()
             .map_err(|e| io::Error::other(format!("SupportedLanguages failed: {e}")))?;
@@ -143,19 +140,24 @@ pub fn supported_spellcheck_languages() -> io::Result<Vec<String>> {
         let mut buf = [windows::core::PWSTR::null(); 16];
         loop {
             let mut fetched = 0u32;
-            let _ = enum_langs.Next(&mut buf, Some(&mut fetched));
+            enum_langs
+                .Next(&mut buf, Some(&mut fetched))
+                .ok()
+                .map_err(|e| io::Error::other(format!("language enumeration failed: {e}")))?;
             if fetched == 0 {
                 break;
             }
             for pw in buf.iter().take(fetched as usize) {
-                if let Ok(s) = pw.to_string() {
+                if !pw.is_null()
+                    && let Ok(s) = pw.to_string()
+                {
                     langs.push(s);
                 }
                 CoTaskMemFree(Some(pw.0.cast()));
             }
         }
         Ok(langs)
-    }
+    })
 }
 
 #[cfg(not(windows))]

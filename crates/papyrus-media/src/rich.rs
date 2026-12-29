@@ -59,14 +59,83 @@ pub enum Kind {
     Inline,
     Display,
     Mermaid,
+    Svg,
+}
+
+impl Kind {
+    pub(crate) fn export_scale(self) -> f32 {
+        match self {
+            Self::Svg => 1.0,
+            Self::Mermaid => 0.5,
+            Self::Inline | Self::Display => 0.375,
+        }
+    }
+}
+
+/// Cheap syntax-only standalone `<svg>...</svg>` check without a size cap.
+pub fn has_standalone_svg_wrapper(source: &str) -> bool {
+    let source = source.trim();
+    source.strip_prefix("<svg").is_some_and(|tail| {
+        tail.starts_with([' ', '\r', '\n', '\t', '>']) && tail.ends_with("</svg>")
+    })
+}
+
+/// Cheap block recognition only. The vector parser validates the entire XML
+/// document before rendering. Never insert this source as trusted HTML.
+pub fn is_standalone_svg(source: &str) -> bool {
+    source.trim().len() <= 65_536 && has_standalone_svg_wrapper(source)
+}
+
+pub fn standalone_svg(source: &str) -> Option<RgbaImage> {
+    use crate::export::{MAX_SVG_EXPORT_PIXELS, MAX_SVG_EXPORT_SIDE, rasterize_svg};
+    if !is_standalone_svg(source) {
+        return None;
+    }
+    rasterize_svg(
+        source.trim().as_bytes(),
+        MAX_SVG_EXPORT_SIDE,
+        MAX_SVG_EXPORT_PIXELS,
+    )
+    .ok()
 }
 
 pub fn fenced(info: &str, dialect: &papyrus_config::DialectOptions) -> Option<Kind> {
     match info.split_whitespace().next()? {
+        "svg" if dialect.enable_diagram => Some(Kind::Svg),
         "math" if dialect.enable_gitlab_math => Some(Kind::Display),
         "mermaid" if dialect.enable_diagram => Some(Kind::Mermaid),
         _ => None,
     }
+}
+
+/// CommonMark treats a single-line SVG as a paragraph of inline tags.
+/// Pass the complete source to the same static renderer as multiline blocks.
+pub(crate) fn export_events<'a>(
+    source: &'a str,
+    normalized: &'a str,
+    options: pulldown_cmark::Options,
+    dialect: &'a papyrus_config::DialectOptions,
+) -> impl Iterator<Item = pulldown_cmark::Event<'a>> + 'a {
+    use pulldown_cmark::{Event, Tag, TagEnd};
+    let mut events =
+        papyrus_markdown::math_input::events_with_offsets(source, normalized, options, dialect);
+    let mut pending = Vec::new();
+    std::iter::from_fn(move || {
+        if let Some(next) = pending.pop() {
+            return Some(next);
+        }
+        let (event, range) = events.next()?;
+        if matches!(event, Event::Start(Tag::Paragraph))
+            && let Some(raw) = source.get(range)
+            && has_standalone_svg_wrapper(raw)
+        {
+            events.find(|(event, _)| matches!(event, Event::End(TagEnd::Paragraph)))?;
+            pending.push(Event::End(TagEnd::HtmlBlock));
+            pending.push(Event::Html(raw.into()));
+            return Some(Event::Start(Tag::HtmlBlock));
+        }
+        Some(event)
+    })
 }
 
 pub(crate) fn math_svg_inline(source: &str, rgb: [u8; 3]) -> Option<String> {
@@ -74,12 +143,9 @@ pub(crate) fn math_svg_inline(source: &str, rgb: [u8; 3]) -> Option<String> {
 }
 
 fn math_svg(source: &str, display: bool, rgb: [u8; 3]) -> Option<String> {
-    if source.len() > 8192 || source.matches('{').count() > 256 {
-        return None;
-    }
-    // Reject pathological non-brace nesting (\sqrt \sqrt ..., \begin{matrix}...)
-    // before entering the parser, protecting even `panic = "abort"` release builds.
-    crate::math::check_nesting_depth(source).ok()?;
+    // Count active groups, environments and prefixes before entering RaTeX.
+    // A wide matrix can contain thousands of independent shallow groups.
+    crate::math::check_source(source).ok()?;
     let nodes = ratex_parser::parse(source).ok()?;
     let [r, g, b] = rgb.map(|v| f32::from(v) / 255.);
     let options = ratex_layout::LayoutOptions {
@@ -140,6 +206,7 @@ pub fn render(kind: Kind, source: &str, ink: [u8; 3]) -> Option<RgbaImage> {
         return None;
     }
     let svg = match kind {
+        Kind::Svg => return standalone_svg(source),
         Kind::Mermaid => return diagram_preview(source, false),
         _ => math_svg(source, kind == Kind::Display, ink)?,
     };

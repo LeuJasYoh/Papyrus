@@ -665,14 +665,22 @@ impl Editor {
         if reuse
             && let Some((_, parsed, _)) = &self.parsed
             && let Some((span, body_start, kind)) =
-                rich_media::block_media_with_body(parsed, at, &self.dialect)
+                rich_media::block_media_with_body(parsed, at, &self.dialect).or_else(|| {
+                    rich_media::raw_svg_block(parsed, at, |span| {
+                        self.display_read(display..display + span.end - span.start)
+                    })
+                })
         {
             let caret_in_block = !self.read_only && span.start <= caret && caret <= span.end;
             let editing_in_block = self.rich()
                 && self
                     .editing_line
                     .is_some_and(|l| span.start <= l && l <= span.end);
-            reveal_media = caret_in_block || editing_in_block;
+            let selecting_svg = matches!(&kind, rich_media::BlockMedia::Svg(_))
+                && !state.selection.is_empty()
+                && state.selection.start < to_display(span.end)
+                && state.selection.end > display;
+            reveal_media = caret_in_block || editing_in_block || selecting_svg;
             if reveal_media {
                 if let rich_media::BlockMedia::Math(ref source) = kind
                     && !source.trim().is_empty()
@@ -715,6 +723,18 @@ impl Editor {
                             }
                             rendered
                         }
+                    }
+                    rich_media::BlockMedia::Svg(source) => {
+                        self.pictures.svg(source).map(|(image, dims)| {
+                            rich_media::block_bitmap(
+                                span.clone(),
+                                origin,
+                                width,
+                                image,
+                                dims,
+                                zoom_f,
+                            )
+                        })
                     }
                     rich_media::BlockMedia::Mermaid(source) => self
                         .pictures

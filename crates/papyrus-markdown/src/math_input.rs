@@ -105,6 +105,16 @@ pub fn events<'a>(
     opts: Options,
     d: &'a DialectOptions,
 ) -> impl Iterator<Item = Event<'a>> + 'a {
+    events_with_offsets(src, normalized, opts, d).map(|(event, _)| event)
+}
+
+/// Keep original byte spans for consumers that need verbatim embedded content.
+pub fn events_with_offsets<'a>(
+    src: &'a str,
+    normalized: &'a str,
+    opts: Options,
+    d: &'a DialectOptions,
+) -> impl Iterator<Item = (Event<'a>, Range<usize>)> + 'a {
     let mut equations = crate::equations::Equations::default();
     let coalesce = d.enable_subscript || d.enable_superscript;
     if crate::equations::document_needs_pass(src) {
@@ -132,7 +142,7 @@ pub fn events<'a>(
         if matches!(event, Event::DisplayMath(_) | Event::InlineMath(_)) {
             equations.apply_at(cur_idx, &mut event, &(r.start as u64..r.end as u64));
         }
-        event
+        (event, r)
     })
 }
 

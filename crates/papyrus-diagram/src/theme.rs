@@ -95,6 +95,7 @@ pub struct DiagramTheme {
     pub dark: bool,
     pub canvas_bg: Color,
     pub canvas_border: Color,
+    pub surface_fill: Color,
     pub card_fill: Color,
     pub card_stroke: Color,
     pub card_shadow: Color,
@@ -125,87 +126,51 @@ pub struct DiagramTheme {
 impl DiagramTheme {
     pub fn new(theme: Theme) -> Self {
         let dark = theme == Theme::Dark;
-        // Neutral paper-harmonized palette aligned with Papyrus's 5 light/dark
-        // book-typesetting themes (warm/neutral charcoal dark `#262626`, crisp
-        // paper light `#FAFAFA`, zero cool blue cast).
-        let neutral = |light_l, dark_l, light_c, dark_c| {
-            Color::oklch(
-                if dark { dark_l } else { light_l },
-                if dark { dark_c } else { light_c },
-                255.0,
-            )
+        // Papyrus ribbon: blue ink for structure, turquoise for actors and
+        // stored data, warm orange for annotations and decision points.
+        let ink = |light: u32, night: u32| {
+            let rgb = if dark { night } else { light };
+            Color {
+                r: ((rgb >> 16) & 255) as f64 / 255.0,
+                g: ((rgb >> 8) & 255) as f64 / 255.0,
+                b: (rgb & 255) as f64 / 255.0,
+                a: 1.0,
+            }
         };
-        let blue = Accent::Blue.hue();
+        let paper = ink(0xfcfdff, 0x20262d);
+        let surface = ink(0xffffff, 0x242c35);
+        let text = ink(0x192e42, 0xe6eef6);
         Self {
             theme,
             dark,
-            canvas_bg: if dark {
-                Color::oklch(0.268, 0.001, 255.0)
-            } else {
-                Color {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
-                    a: 1.0,
-                }
-            },
-            canvas_border: neutral(0.920, 0.345, 0.001, 0.002),
-            card_fill: if dark {
-                Color::oklch(0.285, 0.002, 255.0)
-            } else {
-                Color {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
-                    a: 1.0,
-                }
-            },
-            card_stroke: neutral(0.620, 0.520, 0.003, 0.003),
+            canvas_bg: paper,
+            canvas_border: ink(0xe0e8f0, 0x35414b),
+            surface_fill: surface,
+            card_fill: ink(0xeaf4ff, 0x253d55),
+            card_stroke: ink(0x5085ba, 0x76abdf),
             card_shadow: Color::TRANSPARENT,
-            card_header_fill: neutral(0.968, 0.315, 0.002, 0.002),
-            divider: neutral(0.880, 0.390, 0.002, 0.002),
-            container_fill: neutral(0.980, 0.278, 0.001, 0.002),
-            container_stroke: neutral(0.820, 0.415, 0.003, 0.003),
-            container_header_fill: neutral(0.956, 0.305, 0.002, 0.002),
-            container_title: neutral(0.24, 0.84, 0.003, 0.003),
-            text: neutral(0.14, 0.86, 0.002, 0.002),
-            text_secondary: neutral(0.36, 0.76, 0.003, 0.003),
-            text_muted: neutral(0.50, 0.68, 0.003, 0.003),
-            edge: Color::oklch(if dark { 0.62 } else { 0.38 }, 0.004, 255.0),
-            edge_reply: Color::oklch(if dark { 0.54 } else { 0.52 }, 0.003, 255.0),
-            edge_label_bg: if dark {
-                Color::oklch(0.268, 0.001, 255.0)
-            } else {
-                Color {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
-                    a: 1.0,
-                }
-            },
-            edge_label_border: neutral(0.860, 0.400, 0.002, 0.003),
-            edge_label_text: neutral(0.28, 0.80, 0.003, 0.003),
-            lifeline: neutral(0.815, 0.400, 0.002, 0.002),
-            activation_fill: Color::oklch(if dark { 0.66 } else { 0.64 }, 0.095, blue)
-                .with_alpha(if dark { 0.34 } else { 0.22 }),
-            actor_fill: Color::oklch(
-                if dark { 0.268 } else { 0.962 },
-                if dark { 0.028 } else { 0.020 },
-                blue,
-            ),
-            actor_icon: Color::oklch(
-                if dark { 0.76 } else { 0.47 },
-                if dark { 0.10 } else { 0.115 },
-                blue,
-            ),
-            note_fill: Color::oklch(
-                if dark { 0.262 } else { 0.976 },
-                if dark { 0.026 } else { 0.022 },
-                if dark { 78.0 } else { 82.0 },
-            ),
-            note_stroke: Color::oklch(if dark { 0.45 } else { 0.855 }, 0.055, 78.0),
-            note_text: neutral(0.28, 0.90, 0.016, 0.012),
-            pseudo_ink: Color::oklch(if dark { 0.78 } else { 0.34 }, 0.024, 255.0),
+            card_header_fill: ink(0xd6eaff, 0x2c4c6d),
+            divider: ink(0xbaccdc, 0x4d6982),
+            container_fill: ink(0xf3f7fb, 0x242f39),
+            container_stroke: ink(0xa9c0d4, 0x506c82),
+            container_header_fill: ink(0xe5eef6, 0x2c404f),
+            container_title: ink(0x205479, 0xaddaff),
+            text,
+            text_secondary: ink(0x42586b, 0xc0cfdd),
+            text_muted: ink(0x526679, 0xaec3d6),
+            edge: ink(0x46657e, 0x93b6ce),
+            edge_reply: ink(0x327879, 0x75c6be),
+            edge_label_bg: paper,
+            edge_label_border: ink(0xc8d7e4, 0x476073),
+            edge_label_text: ink(0x294962, 0xd0e1ee),
+            lifeline: ink(0x93b0c4, 0x617c90),
+            activation_fill: ink(0x3286fe, 0x71b6ff).with_alpha(0.26),
+            actor_fill: ink(0xe0f6f4, 0x1b4347),
+            actor_icon: ink(0x087478, 0x69d3cc),
+            note_fill: ink(0xfff3dc, 0x473527),
+            note_stroke: ink(0xc28231, 0xe5a35d),
+            note_text: ink(0x643c11, 0xffdfae),
+            pseudo_ink: ink(0x275f96, 0x89c6ff),
         }
     }
 
@@ -253,15 +218,20 @@ impl DiagramTheme {
 
     /// 语义形状的极克制纸面点缀填充与描边（低饱和书卷调校，保留辨识度而不喧宾夺主）。
     pub fn semantic_tint(self, accent: Accent) -> (Color, Color) {
+        match accent {
+            Accent::Amber => return (self.note_fill, self.note_stroke),
+            Accent::Teal => return (self.actor_fill, self.actor_icon),
+            _ => {}
+        }
         let hue = accent.hue();
         let fill = Color::oklch(
-            if self.dark { 0.288 } else { 0.982 },
-            if self.dark { 0.014 } else { 0.010 },
+            if self.dark { 0.322 } else { 0.957 },
+            if self.dark { 0.055 } else { 0.034 },
             hue,
         );
         let stroke = Color::oklch(
-            if self.dark { 0.52 } else { 0.62 },
-            if self.dark { 0.036 } else { 0.032 },
+            if self.dark { 0.712 } else { 0.56 },
+            if self.dark { 0.108 } else { 0.102 },
             hue,
         );
         (fill, stroke)
@@ -920,18 +890,18 @@ impl DiagramTheme {
             (
                 Color::oklch(
                     if self.dark {
-                        if warm { 0.69 } else { 0.62 }
+                        if warm { 0.68 } else { 0.60 }
                     } else if warm {
                         0.68
                     } else {
-                        0.60
+                        0.51
                     },
-                    if self.dark { 0.105 } else { 0.115 },
+                    if self.dark { 0.112 } else { 0.125 },
                     hue,
                 ),
                 Color::oklch(
-                    if self.dark { 0.74 } else { 0.51 },
-                    if self.dark { 0.105 } else { 0.115 },
+                    if self.dark { 0.74 } else { 0.43 },
+                    if self.dark { 0.112 } else { 0.125 },
                     hue,
                 ),
             )
@@ -1022,7 +992,7 @@ impl DiagramTheme {
     pub fn accent_card(self, accent: Accent) -> CardStyle {
         let hue = accent.hue();
         CardStyle {
-            fill: self.card_fill,
+            fill: self.surface_fill,
             header_fill: Color::oklch(
                 if self.dark { 0.292 } else { 0.946 },
                 if self.dark { 0.036 } else { 0.028 },

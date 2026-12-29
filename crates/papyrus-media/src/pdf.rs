@@ -467,9 +467,8 @@ fn parse_with_options(
 ) -> io::Result<Vec<Block>> {
     let options = papyrus_markdown::options_from_dialect(dialect);
     let norm = papyrus_markdown::math_input::input(source, options, dialect);
-    let iter: Box<dyn Iterator<Item = Event<'_>> + '_> = Box::new(
-        papyrus_markdown::math_input::events(source, &norm, options, dialect),
-    );
+    let iter: Box<dyn Iterator<Item = Event<'_>> + '_> =
+        Box::new(crate::rich::export_events(source, &norm, options, dialect));
     let mut events = iter.peekable();
     let mut budget = Budget {
         dialect: dialect.clone(),
@@ -655,6 +654,23 @@ fn parse_blocks(
                             }
                         }
                         expect_end(events, |end| matches!(end, TagEnd::HtmlBlock))?;
+                        if crate::rich::is_standalone_svg(&raw) {
+                            budget.text(&raw)?;
+                            budget.block()?;
+                            blocks.push(Block::Paragraph(vec![Inline::Rich(
+                                crate::rich::Kind::Svg,
+                                raw,
+                            )]));
+                            continue;
+                        }
+                        if crate::rich::has_standalone_svg_wrapper(&raw)
+                            || papyrus_markdown::html_block::is_svg_html_block(&raw)
+                        {
+                            budget.text(&raw)?;
+                            budget.block()?;
+                            blocks.push(Block::Code(raw));
+                            continue;
+                        }
                         let block = papyrus_markdown::Block {
                             source: 0..raw.len() as u64,
                             events: 0..0,
@@ -1199,10 +1215,7 @@ fn tokenize(inlines: &[Inline]) -> Vec<Piece> {
     let mut pieces: Vec<Piece> = Vec::new();
     for inline in inlines {
         match inline {
-            Inline::Rich(_, src) => pieces.push(Piece::Text {
-                text: src.clone(),
-                style: Style::default(),
-            }),
+            Inline::Rich(_, src) => tokenize_text(&mut pieces, src, Style::default()),
             Inline::Break => pieces.push(Piece::Break),
             Inline::Image { alt, .. } => {
                 pieces.push(Piece::Text {
@@ -1210,36 +1223,41 @@ fn tokenize(inlines: &[Inline]) -> Vec<Piece> {
                     style: Style::default(),
                 });
             }
-            Inline::Text { text, style } => {
-                let mut word = String::new();
-                for c in text.chars() {
-                    if c == '\n' {
-                        flush_word(&mut pieces, &mut word, *style);
-                        pieces.push(Piece::Break);
-                    } else if c.is_whitespace() {
-                        flush_word(&mut pieces, &mut word, *style);
-                        match pieces.last_mut() {
-                            Some(Piece::Text { text, .. }) => text.push(' '),
-                            _ => pieces.push(Piece::Text {
-                                text: " ".to_string(),
-                                style: *style,
-                            }),
-                        }
-                    } else if is_wide(c) {
-                        flush_word(&mut pieces, &mut word, *style);
-                        pieces.push(Piece::Text {
-                            text: c.to_string(),
-                            style: *style,
-                        });
-                    } else {
-                        word.push(c);
-                    }
-                }
-                flush_word(&mut pieces, &mut word, *style);
-            }
+            Inline::Text { text, style } => tokenize_text(&mut pieces, text, *style),
         }
     }
     pieces
+}
+
+fn tokenize_text(pieces: &mut Vec<Piece>, text: &str, style: Style) {
+    let mut word = String::new();
+    for c in text.chars() {
+        if c == '\r' {
+            continue;
+        }
+        if c == '\n' {
+            flush_word(pieces, &mut word, style);
+            pieces.push(Piece::Break);
+        } else if c.is_whitespace() {
+            flush_word(pieces, &mut word, style);
+            match pieces.last_mut() {
+                Some(Piece::Text { text, .. }) => text.push(' '),
+                _ => pieces.push(Piece::Text {
+                    text: " ".to_string(),
+                    style,
+                }),
+            }
+        } else if is_wide(c) {
+            flush_word(pieces, &mut word, style);
+            pieces.push(Piece::Text {
+                text: c.to_string(),
+                style,
+            });
+        } else {
+            word.push(c);
+        }
+    }
+    flush_word(pieces, &mut word, style);
 }
 
 fn flush_word(pieces: &mut Vec<Piece>, word: &mut String, style: Style) {
@@ -2036,11 +2054,7 @@ fn resolve_rich(
     let Some(img) = crate::rich::render(kind, src, [25; 3]) else {
         return Ok(None);
     };
-    let scale = if kind == crate::rich::Kind::Mermaid {
-        0.5
-    } else {
-        0.375
-    };
+    let scale = kind.export_scale();
     Ok(Some(ResolvedImage::Loaded {
         png_base64: base64_encode(&encode_flattened_png(&img)?),
         width: (img.width() as f32 * scale).ceil() as u32,
@@ -2979,6 +2993,28 @@ mod tests {
             &target,
         );
         assert!(validate_pdf(&bytes) >= 1);
+        assert!(find_last(&bytes, b"/Subtype /Image").is_some());
+    }
+
+    #[test]
+    fn svg_source_survives_pdf_fallback() {
+        let src = "<svg>\n<g>\n</svg>";
+        let pieces = tokenize(&[Inline::Rich(crate::rich::Kind::Svg, src.into())]);
+        assert_eq!(
+            pieces.iter().filter(|p| matches!(p, Piece::Break)).count(),
+            2
+        );
+        let large = format!("<svg>\n<!--{}-->\n</svg>", "x".repeat(65536));
+        let blocks = parse_document(&large).unwrap();
+        assert!(matches!(&blocks[..], [Block::Code(s)] if s.trim() == large));
+    }
+
+    #[test]
+    fn standalone_svg_is_an_image_in_pdf() {
+        let temp = TempDir::new("standalone-svg");
+        let src = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><circle cx="10" cy="10" r="8"/></svg>"#;
+        let bytes = export_ok(src, None, &temp.path().join("out.pdf"));
+        assert_eq!(validate_pdf(&bytes), 1);
         assert!(find_last(&bytes, b"/Subtype /Image").is_some());
     }
 

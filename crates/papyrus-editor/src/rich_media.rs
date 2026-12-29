@@ -127,10 +127,6 @@ pub(super) fn layout_math_scene(
     display: bool,
     w: &Window,
 ) -> Option<Arc<rich_math::Scene>> {
-    if source.len() > 8192 || source.matches('{').count() > 256 {
-        return None;
-    }
-    rich_math::check_nesting_depth(source).ok()?;
     let style = if display {
         rich_math::Style::Display
     } else {
@@ -767,16 +763,35 @@ pub(super) fn diagram_bitmap(
     zoom: f32,
     dark: bool,
 ) -> Media {
-    let k = (zoom * 0.5).min(width / f32::from(dims.width));
+    let mut media = block_bitmap(span, origin, width, img, dims, zoom * 0.5);
+    media.hits = diagram_hit_regions(
+        source,
+        &media.source,
+        body_start,
+        media.bounds.origin,
+        media.bounds.size,
+        dark,
+    );
+    media
+}
+
+pub(super) fn block_bitmap(
+    span: Range<u64>,
+    origin: Point<Pixels>,
+    width: f32,
+    img: Arc<RenderImage>,
+    dims: Size<Pixels>,
+    zoom: f32,
+) -> Media {
+    let k = zoom.min(width / f32::from(dims.width));
     let bounds = Bounds::new(
         origin + point(px((width - f32::from(dims.width) * k) * 0.5), px(10.)),
         size(dims.width * k, dims.height * k),
     );
-    let hits = diagram_hit_regions(source, &span, body_start, bounds.origin, bounds.size, dark);
     Media {
         bounds,
         source: span,
-        hits,
+        hits: Vec::new(),
         shapes: vec![Draw::Diagram(bounds, img)],
     }
 }
@@ -1316,6 +1331,37 @@ pub(super) fn mermaid(
 pub(super) enum BlockMedia {
     Math(String),
     Mermaid(String),
+    Svg(String),
+}
+
+/// Read the original XML so Markdown entity decoding and emphasis never
+/// change text inside SVG. Only consider a complete top-level source block.
+pub(super) fn raw_svg_block(
+    parsed: &ParsedDocument,
+    at: u64,
+    read: impl FnOnce(Range<u64>) -> Option<String>,
+) -> Option<(Range<u64>, u64, BlockMedia)> {
+    let block = parsed
+        .blocks
+        .get(parsed.blocks.partition_point(|b| b.source.end <= at))?;
+    if block.source.start != at
+        || block.source.end - block.source.start > 65_536
+        || !matches!(
+            block.kind,
+            papyrus_markdown::BlockKind::Container(TagEnd::HtmlBlock | TagEnd::Paragraph)
+        )
+    {
+        return None;
+    }
+    let events = parsed.events.get(block.events.clone())?;
+    if !matches!(events.get(1).map(|event| &event.event),
+        Some(Event::Html(tag) | Event::InlineHtml(tag)) if tag.trim_start().starts_with("<svg"))
+    {
+        return None;
+    }
+    let raw = read(block.source.clone())?;
+    papyrus_media::rich::is_standalone_svg(&raw)
+        .then(|| (block.source.clone(), at, BlockMedia::Svg(raw)))
 }
 #[cfg(test)]
 pub(super) fn block_media(parsed: &ParsedDocument, at: u64) -> Option<(Range<u64>, BlockMedia)> {
@@ -1354,6 +1400,10 @@ pub(super) fn block_media_with_body(
         events.first().map(|e| &e.event)
         && let Some(kind) = papyrus_media::rich::fenced(lang, dialect)
     {
+        if kind == papyrus_media::rich::Kind::Svg && block.source.end - block.source.start > 65_536
+        {
+            return None;
+        }
         let mut source = String::new();
         let mut body_start = None;
         for e in events {
@@ -1368,10 +1418,15 @@ pub(super) fn block_media_with_body(
         return Some((
             block.source.clone(),
             body_start,
-            if kind == papyrus_media::rich::Kind::Mermaid {
-                BlockMedia::Mermaid(source)
-            } else {
-                BlockMedia::Math(source)
+            match kind {
+                papyrus_media::rich::Kind::Mermaid => BlockMedia::Mermaid(source),
+                papyrus_media::rich::Kind::Svg => {
+                    if !papyrus_media::rich::is_standalone_svg(&source) {
+                        return None;
+                    }
+                    BlockMedia::Svg(source)
+                }
+                _ => BlockMedia::Math(source),
             },
         ));
     }

@@ -561,8 +561,8 @@ pub fn layout_quadrant(
             rect: chosen,
             radius: 4.5,
             color: theme
-                .card_fill
-                .with_alpha(if theme.dark { 0.84 } else { 0.86 }),
+                .surface_fill
+                .with_alpha(if theme.dark { 0.88 } else { 0.90 }),
         });
         let mut text_ps = laid.primitives;
         translate(&mut text_ps, chosen.x + pill_pad_x, chosen.y + pill_pad_y);
@@ -589,7 +589,7 @@ pub fn layout_quadrant(
             outline,
             details: Vec::new(),
             fill: pp.color,
-            stroke: theme.card_fill,
+            stroke: theme.surface_fill,
             stroke_width: 2.0,
         });
         hit_regions.push(HitRegion {

@@ -18,12 +18,17 @@ fn showcase_doc_path() -> PathBuf {
 #[test]
 fn showcase_html_plain_html_and_pdf_export_fidelity() {
     let doc_path = showcase_doc_path();
-    let source = fs::read_to_string(&doc_path).expect("read showcase fixture");
+    let document = fs::read_to_string(&doc_path).expect("read showcase fixture");
+    // The full diagram gallery is rendered in showcase_visual_acceptance.
+    // Exercise export variants on the article, including its SVGs and two diagrams.
+    let (source, _) = document
+        .split_once("## 五、图表与标注")
+        .expect("showcase gallery heading");
     let dialect = DialectOptions::default();
 
     // 1. Styled HTML with TOC sidebar
     let styled =
-        html_with_sidebar(&source, Some(&doc_path), &dialect, true).expect("styled HTML export");
+        html_with_sidebar(source, Some(&doc_path), &dialect, true).expect("styled HTML export");
     assert!(styled.contains("<style>"));
     assert!(styled.contains("class=\"papyrus-toc\""));
     assert!(styled.contains("纸面之上：中文长文写作与排版实践"));
@@ -43,7 +48,7 @@ fn showcase_html_plain_html_and_pdf_export_fidelity() {
     );
 
     // 2. Plain HTML without styles
-    let plain = html_without_styles(&source, Some(&doc_path), &dialect).expect("plain HTML export");
+    let plain = html_without_styles(source, Some(&doc_path), &dialect).expect("plain HTML export");
     assert!(!plain.contains("<style>"));
     assert!(plain.contains("纸面之上：中文长文写作与排版实践"));
     assert!(plain.contains("data:image/png;base64,"));
@@ -55,7 +60,7 @@ fn showcase_html_plain_html_and_pdf_export_fidelity() {
     let a4_path = temp.path().join("showcase-a4.pdf");
     let mut a4_progress = Vec::new();
     export_with_paper_cancellable(
-        &source,
+        source,
         Some(&doc_path),
         &a4_path,
         &dialect,
@@ -77,7 +82,7 @@ fn showcase_html_plain_html_and_pdf_export_fidelity() {
 
     // Anti-overwrite: exporting to existing PDF path must fail with AlreadyExists without modifying it
     let err = export_with_paper_cancellable(
-        &source,
+        source,
         Some(&doc_path),
         &a4_path,
         &dialect,
@@ -92,7 +97,7 @@ fn showcase_html_plain_html_and_pdf_export_fidelity() {
     // Letter PDF
     let letter_path = temp.path().join("showcase-letter.pdf");
     export_with_paper_cancellable(
-        &source,
+        source,
         Some(&doc_path),
         &letter_path,
         &dialect,
@@ -108,7 +113,7 @@ fn showcase_html_plain_html_and_pdf_export_fidelity() {
     let canceled_flag = AtomicBool::new(true);
     let canceled_path = temp.path().join("canceled.pdf");
     let cancel_err = export_with_paper_cancellable(
-        &source,
+        source,
         Some(&doc_path),
         &canceled_path,
         &dialect,

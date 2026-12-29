@@ -136,8 +136,10 @@ mod win {
                 "未找到 Direct3D 11 系统组件 (d3d11.dll)".to_string(),
             );
         }
+        // SAFETY: The module is live and the export name is a static C string.
         let proc_ptr = unsafe { GetProcAddress(module, c"D3D11CreateDevice".as_ptr()) };
         if proc_ptr.is_null() {
+            // SAFETY: Balance the successful load. No function pointer was obtained.
             unsafe {
                 FreeLibrary(module);
             }
@@ -148,9 +150,12 @@ mod win {
         // SAFETY: `D3D11CreateDevice` matches the documented Win32 stdcall signature.
         let create_fn: D3D11CreateDeviceFn = unsafe { std::mem::transmute(proc_ptr) };
 
-        let result = match unsafe { try_d3d11_driver(create_fn, D3D_DRIVER_TYPE_HARDWARE) } {
+        // SAFETY: Both driver probes run while the module is loaded. Each probe
+        // releases its device and context before returning.
+        let probe = |driver| unsafe { try_d3d11_driver(create_fn, driver) };
+        let result = match probe(D3D_DRIVER_TYPE_HARDWARE) {
             Ok(()) => GraphicsPreflight::Hardware,
-            Err(hw_hr) => match unsafe { try_d3d11_driver(create_fn, D3D_DRIVER_TYPE_WARP) } {
+            Err(hw_hr) => match probe(D3D_DRIVER_TYPE_WARP) {
                 Ok(()) => GraphicsPreflight::WarpFallback,
                 Err(warp_hr) => GraphicsPreflight::Unavailable(format!(
                     "Direct3D 11 硬件初始化失败 (0x{:08X})，软件渲染回退也失败 (0x{:08X})",
@@ -158,6 +163,7 @@ mod win {
                 )),
             },
         };
+        // SAFETY: Both probes have finished and no COM interface escapes this scope.
         unsafe {
             FreeLibrary(module);
         }

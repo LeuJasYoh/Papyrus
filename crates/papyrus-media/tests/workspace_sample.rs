@@ -4,7 +4,7 @@ use papyrus_media::{
 };
 use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
 
-const SAMPLE: &str = include_str!("../../../assets/fixtures/workspace.md");
+const SAMPLE: &str = include_str!("../../../fixtures/showcase/中文排版综合示范.md");
 
 fn mermaid_blocks(markdown: &str) -> Vec<String> {
     let mut blocks = Vec::new();
@@ -30,9 +30,11 @@ fn mermaid_blocks(markdown: &str) -> Vec<String> {
 }
 
 #[test]
-fn workspace_diagrams_have_nonempty_layouts() {
+fn showcase_diagrams_have_nonempty_layouts() {
     let blocks = mermaid_blocks(SAMPLE);
     let expected = [
+        "flowchart",
+        "sequenceDiagram",
         "flowchart",
         "sequenceDiagram",
         "classDiagram",
@@ -41,11 +43,33 @@ fn workspace_diagrams_have_nonempty_layouts() {
         "mindmap",
         "gitGraph",
         "pie",
+        "flowchart",
+        "zenuml",
+        "stateDiagram-v2",
+        "timeline",
+        "quadrantChart",
+        "xychart-beta",
+        "journey",
+        "kanban",
+        "radar-beta",
+        "sankey-beta",
+        "treemap-beta",
+        "packet-beta",
+        "block-beta",
+        "requirementDiagram",
+        "architecture-beta",
+        "C4Context",
     ];
     let mut kinds = Vec::new();
     for block in &blocks {
-        let diagram = layout(block).unwrap_or_else(|| panic!("failed to parse:\n{block}"));
-        assert!(!diagram.items.is_empty());
+        if block.starts_with("zenuml") || block.contains("$$") {
+            let pixels = rich::render(Kind::Mermaid, block, [25; 3])
+                .unwrap_or_else(|| panic!("failed to render:\n{block}"));
+            assert!(pixels.pixels().any(|pixel| pixel[3] > 0));
+        } else {
+            let diagram = layout(block).unwrap_or_else(|| panic!("failed to parse:\n{block}"));
+            assert!(!diagram.items.is_empty());
+        }
         kinds.push(
             block
                 .lines()

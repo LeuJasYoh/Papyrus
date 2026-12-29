@@ -121,7 +121,7 @@ fn render_html_body_with_toc(
     let options = papyrus_markdown::options_from_dialect(dialect);
     let mut budget = EmbedBudget::default();
     let norm = papyrus_markdown::math_input::input(source, options, dialect);
-    let parser = papyrus_markdown::math_input::events(source, &norm, options, dialect);
+    let parser = crate::rich::export_events(source, &norm, options, dialect);
     let mut events = sanitize(parser, path, &mut budget, dialect);
     let toc = if include_toc {
         let mut entries: Vec<(u8, String, String)> = Vec::new();
@@ -392,30 +392,31 @@ pub fn pandoc_cancellable_with_program(
 
 #[cfg(windows)]
 struct ProcessTreeGuard {
-    job: *mut std::ffi::c_void,
+    job: std::os::windows::io::OwnedHandle,
 }
 
 #[cfg(windows)]
 impl ProcessTreeGuard {
     fn attach(child: &std::process::Child) -> Option<Self> {
         use std::ffi::c_void;
-        use std::os::windows::io::AsRawHandle;
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn CreateJobObjectW(attrs: *const c_void, name: *const u16) -> *mut c_void;
             fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
-            fn CloseHandle(handle: *mut c_void) -> i32;
         }
 
-        // SAFETY: Standard Win32 Job Object lifecycle scoped to the spawned Pandoc child handle.
+        // SAFETY: Null attributes and name request an unnamed job. A non-null
+        // result is newly owned and closed once by OwnedHandle, even on failure.
+        // Both borrowed handles stay alive throughout the assignment call.
         unsafe {
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if job.is_null() {
                 return None;
             }
-            if AssignProcessToJobObject(job, child.as_raw_handle()) == 0 {
-                CloseHandle(job);
+            let job = OwnedHandle::from_raw_handle(job);
+            if AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) == 0 {
                 return None;
             }
             Some(Self { job })
@@ -424,28 +425,14 @@ impl ProcessTreeGuard {
 
     fn terminate(&self) {
         use std::ffi::c_void;
+        use std::os::windows::io::AsRawHandle;
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn TerminateJobObject(job: *mut c_void, exit_code: u32) -> i32;
         }
         // SAFETY: `self.job` is a valid Win32 Job Object handle owned by `self`.
         unsafe {
-            let _ = TerminateJobObject(self.job, 1);
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for ProcessTreeGuard {
-    fn drop(&mut self) {
-        use std::ffi::c_void;
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn CloseHandle(handle: *mut c_void) -> i32;
-        }
-        // SAFETY: `self.job` is a valid handle owned exclusively by `self`.
-        unsafe {
-            let _ = CloseHandle(self.job);
+            let _ = TerminateJobObject(self.job.as_raw_handle(), 1);
         }
     }
 }
@@ -483,22 +470,18 @@ enum UrlKind {
 /// Rejects any tag with attributes (`on*`, `javascript:`, etc.) and any active tag
 /// (`<script>`, `<iframe>`, `<style>`, etc.).
 fn is_whitelisted_inline_html(raw: &str) -> bool {
-    matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "<kbd>"
-            | "</kbd>"
-            | "<u>"
-            | "</u>"
-            | "<mark>"
-            | "</mark>"
-            | "<sub>"
-            | "</sub>"
-            | "<sup>"
-            | "</sup>"
-            | "<br>"
-            | "<br/>"
-            | "<br />"
-    )
+    let tag = raw.trim().to_ascii_lowercase();
+    if matches!(tag.as_str(), "<br>" | "<br/>" | "<br />") {
+        return true;
+    }
+    tag.strip_prefix('<')
+        .and_then(|body| body.strip_suffix('>'))
+        .is_some_and(|body| is_static_formatting_tag(body.strip_prefix('/').unwrap_or(body)))
+}
+
+fn is_static_formatting_tag(name: &str) -> bool {
+    // Links go through Markdown's URL sanitizer. No HTML attributes are copied.
+    name != "a" && papyrus_markdown::html_block::is_supported_inline_tag(name)
 }
 
 /// Accept only complete, balanced blocks. Never copy attributes or implicit closing
@@ -512,7 +495,8 @@ fn static_html_block(mut raw: &str) -> Option<String> {
         ));
         let (token, tail) = rest.split_once('>')?;
         raw = tail;
-        let token = token.trim_end();
+        let normalized = token.trim_end().to_ascii_lowercase();
+        let token = normalized.as_str();
         if matches!(token.trim_end_matches('/').trim_end(), "hr" | "br") {
             out.push_str(if token.starts_with("hr") {
                 "<hr>"
@@ -527,34 +511,13 @@ fn static_html_block(mut raw: &str) -> Option<String> {
             }
         } else {
             if stack.len() >= 64
-                || !matches!(
-                    token,
-                    "details"
-                        | "summary"
-                        | "table"
-                        | "thead"
-                        | "tbody"
-                        | "tfoot"
-                        | "caption"
-                        | "tr"
-                        | "th"
-                        | "td"
-                        | "div"
-                        | "span"
-                        | "p"
-                        | "sub"
-                        | "sup"
-                        | "mark"
-                        | "kbd"
-                        | "u"
-                        | "strong"
-                        | "em"
-                        | "code"
-                )
+                || !(papyrus_markdown::html_block::is_static_block_tag(token)
+                    || is_static_formatting_tag(token)
+                    || matches!(token, "thead" | "tbody" | "tfoot" | "th" | "td"))
             {
                 return None;
             }
-            stack.push(token);
+            stack.push(token.to_owned());
         }
         out.push('<');
         out.push_str(token);
@@ -582,18 +545,19 @@ fn embedded_rich(
     }
     budget.count += 1;
     budget.total += bytes;
-    let factor = if kind == crate::rich::Kind::Mermaid {
-        0.5
-    } else {
-        0.375
-    };
+    let factor = kind.export_scale();
     let width = (pixels.width() as f32 * factor).ceil() as u32;
     let style = if kind == crate::rich::Kind::Inline {
         "vertical-align:middle"
     } else {
         "display:block;margin:auto"
     };
-    let alt = source
+    let alt = if kind == crate::rich::Kind::Svg {
+        "SVG"
+    } else {
+        source
+    };
+    let alt = alt
         .replace('&', "&amp;")
         .replace('"', "&quot;")
         .replace('<', "&lt;")
@@ -667,6 +631,12 @@ fn sanitize<'a>(
                         Event::End(TagEnd::HtmlBlock) => break,
                         _ => {}
                     }
+                }
+                if crate::rich::is_standalone_svg(&raw)
+                    && let Some(image) = embedded_rich(crate::rich::Kind::Svg, &raw, budget)
+                {
+                    out.push(image);
+                    continue;
                 }
                 let safe = static_html_block(&raw)
                     .unwrap_or_else(|| format!("<pre>{}</pre>", escape_html(&raw)));
@@ -1407,6 +1377,26 @@ mod tests {
     }
 
     #[test]
+    fn standalone_svg_is_static_and_preserves_surrounding_markdown() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="12"><rect width="24" height="12" fill="#3286fe"/></svg>"##;
+        for block in [
+            svg.to_owned(),
+            svg.replace("><", ">\n<"),
+            format!("```svg\n{svg}\n```"),
+        ] {
+            let result = html(&format!("前文\n\n{block}\n\n**后文**"), None).unwrap();
+            let bytes = embedded_payload(&result).expect("static SVG");
+            let image = image::load_from_memory(&bytes).unwrap().to_rgba8();
+            assert_eq!(image.dimensions(), (24, 12));
+            assert_eq!(image.get_pixel(5, 5).0, [50, 134, 254, 255]);
+            assert!(result.contains("前文") && result.contains("<strong>后文</strong>"));
+            assert!(!result.contains("<svg"));
+        }
+        let rejected = html(&svg.replace("<rect", "<script>bad()</script><rect"), None).unwrap();
+        assert!(!rejected.contains("<script>bad") && !rejected.contains("data:image/png"));
+    }
+
+    #[test]
     fn html_structure_uses_chinese_css() {
         let out = html("# 标题\n\n正文段落。", None).expect("html");
         assert!(out.starts_with("<!DOCTYPE html>"));
@@ -1494,8 +1484,29 @@ $$E=mc^2\label{energy}$$";
         assert!(!out.contains("<script"), "script must be escaped");
         assert!(!out.contains("<img src=x"), "img must be escaped");
         assert!(out.contains("&lt;script&gt;"));
-        assert!(out.contains("&lt;b&gt;"));
+        assert!(out.contains("<b>粗体</b>"));
         assert!(out.contains("&lt;img"));
+    }
+
+    #[test]
+    fn semantic_html_keeps_balanced_structure_and_escapes_untrusted_blocks() {
+        let raw = "<ARTICLE><h2>题目</h2><blockquote><ol><li>甲</li><li>乙</li></ol></blockquote><dl><dt>词</dt><dd>义</dd></dl></ARTICLE>";
+        let out = html(raw, None).unwrap();
+        assert!(out.contains(&raw.to_ascii_lowercase()), "{out}");
+        let inline = html(
+            "例 <i>斜体</i> <samp>输出</samp> <q>引用</q> <dfn>定义</dfn>",
+            None,
+        )
+        .unwrap();
+        assert!(inline.contains("<i>斜体</i> <samp>输出</samp> <q>引用</q> <dfn>定义</dfn>"));
+        for invalid in [
+            "<article onclick=bad>事件</article>",
+            "<section><script>bad()</script></section>",
+            "<ol><li>甲</ol>",
+            "<p><b style='color:red'>属性</b></p>",
+        ] {
+            assert!(static_html_block(invalid).is_none(), "{invalid}");
+        }
     }
 
     #[test]

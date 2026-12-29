@@ -103,6 +103,8 @@ fn theme_headers_only_accept_a_single_known_preset() {
     let chart = "flowchart LR\nA[输入] --> B[输出]";
     let draw = |prefix: &str| render(Kind::Mermaid, &format!("{prefix}\n{chart}"), [0; 3]);
     let dark = draw("---\r\nconfig:\r\n  theme: dark\r\n---").unwrap();
+    let titled = draw("---\ntitle: 写作流程\nconfig:\n  theme: dark\n---").unwrap();
+    assert!(titled.height() > dark.height());
     let init = draw("%%{init: {'theme': 'dark'}}%%").unwrap();
     assert!(dark == init);
     let preview = papyrus_media::rich::diagram_preview;

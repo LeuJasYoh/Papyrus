@@ -251,7 +251,7 @@ pub fn layout_gantt(
     primitives.push(Primitive::RoundedRect {
         rect: inner_table,
         radius: (CARD_RADIUS - 1.0).max(0.0),
-        color: theme.card_fill,
+        color: theme.surface_fill,
     });
 
     DiagramTheme::push_card_header_band(
@@ -464,7 +464,7 @@ pub fn layout_gantt(
                     let m_stroke = if task.status.crit {
                         bar_stroke
                     } else {
-                        theme.card_fill
+                        theme.surface_fill
                     };
                     primitives.push(Primitive::GraphShape {
                         rect: bounding_rect(&diamond_outline),

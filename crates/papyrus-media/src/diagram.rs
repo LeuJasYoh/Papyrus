@@ -202,7 +202,7 @@ pub fn render_svg_with_math(source: &str, width: f64, theme: Theme) -> Option<St
 }
 
 fn measure_ratex_em(expr: &str) -> Option<(f64, f64, f64)> {
-    crate::math::check_nesting_depth(expr).ok()?;
+    crate::math::check_source(expr).ok()?;
     let nodes = ratex_parser::parse(expr).ok()?;
     let options = ratex_layout::LayoutOptions {
         style: ratex_types::MathStyle::Text,

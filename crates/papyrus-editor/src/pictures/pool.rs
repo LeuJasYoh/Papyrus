@@ -156,15 +156,19 @@ fn decode(key: &ImageKey) -> std::io::Result<Preview> {
             }
         }
         ImageKey::Diagram(src, dark) => {
-            let mut img = papyrus_media::rich::diagram_preview(src, *dark)
-                .ok_or_else(|| std::io::Error::other("Unsupported diagram"))?;
-            for p in img.pixels_mut() {
-                p.0.swap(0, 2);
-            }
-            Ok(Preview::Bitmap(img))
+            preview_bitmap(papyrus_media::rich::diagram_preview(src, *dark))
         }
+        ImageKey::Svg(src) => preview_bitmap(papyrus_media::rich::standalone_svg(src)),
         ImageKey::Remote(url) => load_or_fetch_remote_image(url).map(Preview::Bitmap),
     }
+}
+
+fn preview_bitmap(image: Option<image::RgbaImage>) -> std::io::Result<Preview> {
+    let mut img = image.ok_or_else(|| std::io::Error::other("Unsupported diagram or SVG"))?;
+    for pixel in img.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    Ok(Preview::Bitmap(img))
 }
 
 #[cfg(test)]

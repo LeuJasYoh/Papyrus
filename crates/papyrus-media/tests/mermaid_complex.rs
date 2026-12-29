@@ -185,6 +185,32 @@ fn all_five_mermaid_theme_presets_produce_distinct_visual_outputs() {
 }
 
 #[test]
+fn formula_nodes_keep_the_papyrus_paper_and_ink() {
+    for dark in [false, true] {
+        let theme = if dark {
+            papyrus_diagram::Theme::Dark
+        } else {
+            papyrus_diagram::Theme::Light
+        };
+        let palette = papyrus_diagram::DiagramTheme::new(theme);
+        for label in ["Energy", "$$E=mc^2$$"] {
+            let chart = format!("flowchart LR\nA[\"{label}\"] --> B[Result]");
+            let image = diagram_preview(&chart, dark).unwrap();
+            let fill = palette.card_fill;
+            let rgb = [fill.r, fill.g, fill.b].map(|v| (v * 255.).round() as u8);
+            assert!(
+                image
+                    .pixels()
+                    .filter(|p| p.0[..3] == rgb)
+                    .nth(100)
+                    .is_some(),
+                "missing {rgb:?} on {label} in {theme:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn multi_diagram_node_math_renders_in_light_and_dark_themes() {
     let cases: &[(&str, &str)] = &[
         (

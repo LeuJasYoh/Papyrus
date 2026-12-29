@@ -20,7 +20,7 @@ mod katex_cmap;
 /// 正文公式的统一 em 倍数，供宿主和表格列宽共同使用。
 pub const TYPOGRAPHY_SCALE: f64 = 1.21;
 
-pub const MAX_SOURCE_BYTES: usize = 16_384;
+pub const MAX_SOURCE_BYTES: usize = 64 * 1024;
 pub const MAX_ITEMS: usize = 32_768;
 const MAX_COMMANDS: usize = 131_072;
 const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
@@ -129,7 +129,7 @@ pub struct MathSyntaxDiagnostic {
 pub fn diagnose_syntax(source: &str) -> Option<MathSyntaxDiagnostic> {
     if source.len() > MAX_SOURCE_BYTES {
         return Some(MathSyntaxDiagnostic {
-            range: Some(MAX_SOURCE_BYTES..source.len()),
+            range: Some(source.floor_char_boundary(MAX_SOURCE_BYTES)..source.len()),
             message: format!("Formula source exceeds {MAX_SOURCE_BYTES} bytes"),
         });
     }
@@ -253,6 +253,15 @@ pub fn layout(
     )
 }
 
+pub(crate) fn check_source(source: &str) -> Result<(), Error> {
+    if source.len() > MAX_SOURCE_BYTES {
+        return Err(Error::ResourceLimit(format!(
+            "Formula source exceeds {MAX_SOURCE_BYTES} bytes"
+        )));
+    }
+    check_nesting_depth(source)
+}
+
 pub fn check_nesting_depth(source: &str) -> Result<(), Error> {
     let bytes = source.as_bytes();
     let mut index = 0usize;
@@ -366,10 +375,7 @@ fn layout_with_fallback(
     metrics: &HashMap<char, GlyphMetrics>,
     fallback: Arc<HashMap<char, FallbackGlyphMetrics>>,
 ) -> Result<Scene, Error> {
-    if source.len() > MAX_SOURCE_BYTES {
-        return Err(Error::ResourceLimit("Formula source exceeds 16 KiB".into()));
-    }
-    check_nesting_depth(source)?;
+    check_source(source)?;
     let ast = ratex_parser::parse(source).map_err(|e| {
         if e.message == "Recursion limit exceeded"
             || e.message.starts_with("Too many expansions")

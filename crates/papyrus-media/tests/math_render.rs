@@ -75,6 +75,32 @@ fn notation_changes_leave_distinct_ink() {
 }
 
 #[test]
+fn long_shallow_formulas_render_in_preview_and_export() {
+    use papyrus_media::math::{Style, diagnose_syntax, layout};
+    let row = [r"\frac{\mathrm{a}}{\mathrm{b}}"; 12].join("&");
+    let matrix = format!(
+        r"\begin{{matrix}}{}\end{{matrix}}",
+        vec![row; 48].join(r"\\")
+    );
+    assert!(matrix.len() > 16_384);
+    for source in [matrix, "{x}".repeat(300)] {
+        assert!(diagnose_syntax(&source).is_none());
+        let scene = layout(&source, Style::Display, &Default::default()).unwrap();
+        assert!(!scene.items.is_empty());
+        display(&source);
+    }
+}
+
+#[test]
+fn oversized_unicode_source_reports_a_sliceable_range() {
+    use papyrus_media::math::{MAX_SOURCE_BYTES, diagnose_syntax};
+    let source = "汉".repeat(MAX_SOURCE_BYTES / 3 + 1);
+    let diagnostic = diagnose_syntax(&source).unwrap();
+    assert_eq!(&source[diagnostic.range.unwrap()], "汉");
+    assert!(render(Kind::Display, &source, [0; 3]).is_none());
+}
+
+#[test]
 fn unresolved_references_errors_and_limits_signal_text_fallback() {
     for s in [
         r"x\label{a}",

@@ -51,6 +51,5 @@ KaTeX 字体随 Cargo 依赖 ratex-katex-fonts 0.1.16 嵌入，由 SIL OFL 1.1 �
 
 ## 测试样本
 
-- [workspace.md](../assets/fixtures/workspace.md)：工作区示例与回归测试样本（MIT），应用运行时不加载、不进入发行包。
+- [中文排版综合示范.md](../fixtures/showcase/中文排版综合示范.md) 与 [排版管线示意.svg](../fixtures/showcase/排版管线示意.svg)：Papyrus 原创综合验收样本和矢量插图（MIT），供原生窗口、工作区示例、图表与导出回归测试共用，不进入发行包。
 - `fixtures/mermaid/`：`papyrus-diagram` 布局与路由回归测试用 `.mmd` 样本（仅用于 `cargo test`，不进入发行包）。
-- `fixtures/showcase/`：五套主题中文排版综合视觉验收示范文档与原创 SVG 管线图（MIT，与 `native_smoke` 压力测试分离，不进入发行包）。

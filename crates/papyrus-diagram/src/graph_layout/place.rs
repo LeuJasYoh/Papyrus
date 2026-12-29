@@ -553,25 +553,43 @@ fn place_lr_container_nodes(
                 .fold(0.0, f64::max)
         })
         .collect::<Vec<_>>();
-    // 单带在温和收窄列距（仍 >= 15px）即可排下时保持 1 带水平汇合，避免被一刀切折成多行蛇形。
+    // 相邻两列若存在带标签直接连边，按标签宽度与箭头余量撑开列距，避免标签压线遮挡箭头。
+    let col_gaps: Vec<f64> = (0..order.len())
+        .map(|i| {
+            order.get(i + 1).map_or(NODE_GAP, |next| {
+                let needed = column_gap(graph, &order[i], next, label_widths, available);
+                if needed > COLUMN_GAP {
+                    needed
+                } else {
+                    NODE_GAP
+                }
+            })
+        })
+        .collect();
     let single_sum: f64 = widths.iter().sum();
+    let base_gaps_sum: f64 = col_gaps[..order.len().saturating_sub(1)].iter().sum();
     let gaps = order.len().saturating_sub(1);
-    let col_gap = if gaps > 0 && single_sum + NODE_GAP * gaps as f64 <= available + 0.01 {
-        NODE_GAP
+    let col_gaps: Vec<f64> = if gaps > 0 && single_sum + base_gaps_sum <= available + 0.01 {
+        col_gaps
     } else if gaps > 0
         && available >= 320.0
         && single_sum + LR_COMPACT_GAP * gaps as f64 <= available + 0.01
     {
-        ((available - single_sum) / gaps as f64).clamp(LR_COMPACT_GAP, NODE_GAP)
+        let compact = ((available - single_sum) / gaps as f64).clamp(LR_COMPACT_GAP, NODE_GAP);
+        vec![compact; order.len()]
     } else {
-        NODE_GAP
+        col_gaps
     };
     let weights = widths
         .iter()
-        .map(|width| width + col_gap)
+        .zip(&col_gaps)
+        .map(|(width, gap)| width + gap)
         .collect::<Vec<_>>();
     let band_width = |range: &std::ops::Range<usize>| {
-        widths[range.clone()].iter().sum::<f64>() + col_gap * range.len().saturating_sub(1) as f64
+        widths[range.clone()].iter().sum::<f64>()
+            + col_gaps[range.start..range.end.saturating_sub(1)]
+                .iter()
+                .sum::<f64>()
     };
     let mut band_count = 1usize;
     let ranges = loop {
@@ -605,7 +623,7 @@ fn place_lr_container_nodes(
                 groups[*node] = band;
                 node_y += boxes[*node].rect.height + NODE_GAP;
             }
-            x += widths[rank] + col_gap;
+            x += widths[rank] + col_gaps[rank];
         }
 
         // 先按 rank 从左到右设定汇点的垂直中心，再在同一列内消解重叠。

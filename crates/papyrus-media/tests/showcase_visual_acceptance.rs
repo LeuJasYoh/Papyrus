@@ -54,7 +54,7 @@ fn showcase_document_renders_cleanly_across_preview_html_and_pdf() {
         "pure macro definition block must not leak raw LaTeX source into HTML export"
     );
     assert!(
-        !html.contains("```mermaid"),
+        !html.contains(r#"class="language-mermaid""#),
         "all Mermaid diagrams in showcase must render rather than falling back to code"
     );
 

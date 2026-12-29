@@ -50,14 +50,16 @@ pub fn parse_open_tag(raw_tag: &str) -> Option<ParsedOpenTag> {
     let attrs = parse_attributes(&inner[name_end..]);
     let mut styles = Vec::new();
     match name.as_str() {
-        "b" | "strong" | "th" | "summary" => styles.push(Style::Strong),
-        "i" | "em" | "cite" | "var" | "figcaption" => styles.push(Style::Emphasis),
+        "b" | "strong" | "th" | "summary" | "dt" => styles.push(Style::Strong),
+        "i" | "em" | "cite" | "var" | "figcaption" | "dfn" | "address" => {
+            styles.push(Style::Emphasis)
+        }
         "u" | "ins" => styles.push(Style::Underline),
         "del" | "s" | "strike" => styles.push(Style::Strikethrough),
         "mark" => styles.push(Style::Highlight),
         "sup" => styles.push(Style::Superscript),
         "sub" => styles.push(Style::Subscript),
-        "code" | "kbd" | "samp" | "tt" => styles.push(Style::Code),
+        "code" | "kbd" | "samp" | "tt" | "pre" => styles.push(Style::Code),
         "a" => styles.push(Style::Link),
         "blockquote" => styles.push(Style::Quote),
         "center" => styles.push(Style::AlignCenter),
@@ -148,7 +150,72 @@ pub fn is_supported_inline_tag(name: &str) -> bool {
             | "small"
             | "big"
             | "abbr"
+            | "dfn"
+            | "q"
+            | "time"
+            | "bdi"
     )
+}
+
+/// Semantic boundaries shared by native projection and attribute-free HTML export.
+pub fn is_static_block_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "article"
+            | "section"
+            | "main"
+            | "header"
+            | "footer"
+            | "nav"
+            | "aside"
+            | "address"
+            | "div"
+            | "p"
+            | "blockquote"
+            | "pre"
+            | "figure"
+            | "figcaption"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "ul"
+            | "ol"
+            | "li"
+            | "dl"
+            | "dt"
+            | "dd"
+            | "details"
+            | "summary"
+            | "table"
+            | "caption"
+            | "tr"
+    )
+}
+
+/// Returns whether `raw` starts with an `<svg>` opening tag (case-insensitive).
+pub fn is_svg_html_block(raw: &str) -> bool {
+    let bytes = raw.trim_start().as_bytes();
+    bytes
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"<svg"))
+        && bytes
+            .get(4)
+            .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/'))
+}
+
+/// Returns whether `raw` is a complete standalone `<svg ...>...</svg>` block
+/// (case-insensitive, without imposing a size cap).
+pub fn is_standalone_svg_block(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    is_svg_html_block(trimmed)
+        && bytes.len() >= 10
+        && bytes
+            .get(bytes.len() - 6..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b"</svg>"))
 }
 
 /// Projects a top-level `TagEnd::HtmlBlock` into styled segments while keeping
@@ -156,6 +223,29 @@ pub fn is_supported_inline_tag(name: &str) -> bool {
 pub fn project_html_block(block: &Block, source: &str) -> ProjectedBlock {
     let raw_slice = &source[block.source.start as usize..block.source.end as usize];
     let base = block.source.start;
+
+    // Preserve SVG source verbatim on every line so live editing, selection,
+    // and render fallback never hide XML tags.
+    if is_svg_html_block(raw_slice) {
+        let segments = if raw_slice.is_empty() {
+            Vec::new()
+        } else {
+            vec![Segment {
+                kind: SegmentKind::Text,
+                source: block.source.clone(),
+                display: 0..(raw_slice.len() as u32),
+            }]
+        };
+        return ProjectedBlock::new(
+            block.kind,
+            block.source.clone(),
+            raw_slice.to_owned(),
+            segments,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+    }
 
     let mut display = String::with_capacity(raw_slice.len());
     let mut segments: Vec<Segment> = Vec::new();
@@ -168,6 +258,7 @@ pub fn project_html_block(block: &Block, source: &str) -> ProjectedBlock {
         href: Option<String>,
         disp_start: u32,
         src_start: u64,
+        item_count: usize,
     }
 
     let mut stack: Vec<OpenFrame> = Vec::new();
@@ -248,9 +339,11 @@ pub fn project_html_block(block: &Block, source: &str) -> ProjectedBlock {
             }
 
             if let Some(close_name) = parse_close_tag(tag_str) {
-                if close_name == "summary"
+                if is_static_block_tag(&close_name)
+                    && !display.is_empty()
                     && !display.ends_with('\n')
-                    && !source[src_range.end as usize..].starts_with(['\r', '\n'])
+                    && i < raw_slice.len()
+                    && !raw_slice[i..].starts_with(['\r', '\n'])
                 {
                     push_text(
                         &mut display,
@@ -309,7 +402,7 @@ pub fn project_html_block(block: &Block, source: &str) -> ProjectedBlock {
                         push_text(
                             &mut display,
                             &mut segments,
-                            " ",
+                            "\n",
                             src_range,
                             SegmentKind::Replaced,
                         );
@@ -374,10 +467,21 @@ pub fn project_html_block(block: &Block, source: &str) -> ProjectedBlock {
                         );
                     }
                     "li" => {
+                        let marker = match stack
+                            .iter_mut()
+                            .rev()
+                            .find(|frame| matches!(frame.name.as_str(), "ol" | "ul"))
+                        {
+                            Some(list) if list.name == "ol" => {
+                                list.item_count += 1;
+                                format!("{}. ", list.item_count)
+                            }
+                            _ => "• ".to_owned(),
+                        };
                         push_text(
                             &mut display,
                             &mut segments,
-                            "• ",
+                            &marker,
                             src_range.clone(),
                             SegmentKind::Replaced,
                         );
@@ -400,6 +504,21 @@ pub fn project_html_block(block: &Block, source: &str) -> ProjectedBlock {
                         in_table_row_cells = 0;
                         push_hidden(&mut segments, display.len() as u32, src_range.clone());
                     }
+                    name if is_static_block_tag(name)
+                        && !display.is_empty()
+                        && !display.ends_with('\n')
+                        && !stack.last().is_some_and(|frame| {
+                            frame.name == "li" && frame.disp_start == display.len() as u32
+                        }) =>
+                    {
+                        push_text(
+                            &mut display,
+                            &mut segments,
+                            "\n",
+                            src_range.clone(),
+                            SegmentKind::Replaced,
+                        );
+                    }
                     _ => {
                         push_hidden(&mut segments, display.len() as u32, src_range.clone());
                     }
@@ -412,6 +531,7 @@ pub fn project_html_block(block: &Block, source: &str) -> ProjectedBlock {
                         href: open.href,
                         disp_start: display.len() as u32,
                         src_start: src_range.start,
+                        item_count: 0,
                     });
                 }
                 continue;
@@ -631,6 +751,9 @@ fn parse_inline_css(css: &str, styles: &mut Vec<Style>) {
 pub fn parse_css_color(raw: &str) -> Option<u32> {
     let s = raw.trim();
     if let Some(hex) = s.strip_prefix('#') {
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         match hex.len() {
             3 => {
                 let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
@@ -746,6 +869,38 @@ mod tests {
         let tag = parse_open_tag(r#"<img / / alt="中文" // src="art.png">"#).unwrap();
         assert_eq!(tag.alt.as_deref(), Some("中文"));
         assert_eq!(tag.src.as_deref(), Some("art.png"));
+    }
+
+    #[test]
+    fn semantic_blocks_preserve_numbering_styles_and_source_offsets() {
+        let md = "<article><h2>标题</h2><blockquote>引文<br>续行</blockquote><ol><li>甲<ul><li>子</li></ul></li><li><p>乙</p></li></ol><dl><dt>术语</dt><dd>释义</dd></dl></article>";
+        let doc = Document::new(md);
+        let parsed = parse(&doc.snapshot(), &AtomicBool::new(false)).unwrap();
+        let block = project_html_block(&parsed.blocks[0], md);
+        assert_eq!(
+            block.display().trim_end(),
+            "标题\n引文\n续行\n1. 甲\n• 子\n2. 乙\n术语\n释义"
+        );
+        for (style, value) in [(Style::Quote, "引文\n续行"), (Style::Strong, "术语")] {
+            assert!(block.styles().iter().any(|run| {
+                run.style == style
+                    && block.display()[run.display.start as usize..run.display.end as usize]
+                        .trim_end()
+                        == value
+            }));
+        }
+        let mut offset = 0;
+        for segment in block.segments() {
+            assert_eq!(segment.source.start, offset);
+            offset = segment.source.end;
+        }
+        assert_eq!(offset, md.len() as u64);
+    }
+
+    #[test]
+    fn invalid_multibyte_color_is_ignored() {
+        assert_eq!(parse_css_color("#中"), None);
+        assert_eq!(parse_css_color("#a中bb"), None);
     }
 
     #[test]

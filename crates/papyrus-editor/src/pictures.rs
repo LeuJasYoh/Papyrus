@@ -27,6 +27,7 @@ pub(super) enum ImageKey {
     Local(PathBuf),
     Remote(String),
     Diagram(String, bool),
+    Svg(String),
 }
 
 impl ImageKey {
@@ -262,7 +263,12 @@ impl Pictures {
         if source.len() > 65536 {
             return None;
         }
-        let key = ImageKey::Diagram(source.to_owned(), dark);
+        self.visible_bitmap(ImageKey::Diagram(source.to_owned(), dark))
+    }
+    pub(super) fn svg(&mut self, source: String) -> Option<(Arc<RenderImage>, Size<Pixels>)> {
+        self.visible_bitmap(ImageKey::Svg(source))
+    }
+    fn visible_bitmap(&mut self, key: ImageKey) -> Option<(Arc<RenderImage>, Size<Pixels>)> {
         if !self.visible.contains(&key) {
             self.visible.push(key.clone());
         }
@@ -776,6 +782,84 @@ mod stable_layout {
 
         counts
     }
+    #[gpui::test]
+    fn standalone_svg_preview_preserves_source_and_reveals_on_edit(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="24"><rect width="40" height="24" fill="red"/></svg>"#;
+        let multiline = svg
+            .replace("><rect", ">\n<rect")
+            .replace("/></svg>", "/>\n</svg>");
+        cx.update(|w, cx| {
+            for block in [svg.to_string(), multiline, format!("```svg\n{svg}\n```")] {
+                let md = format!("前文\n\n{block}\n\n后文");
+                let start = md.find(&block).unwrap() as u64;
+                let editor = cx.new(|cx| Editor::new(Document::new(&md), cx));
+                editor.update(cx, |e, cx| {
+                    e.request_parse(w, cx);
+                    let bounds = Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)));
+                    let pending = e.layout_surface(bounds, w, cx);
+                    assert!(pending.media.is_empty());
+                    let key = e
+                        .pictures
+                        .visible
+                        .iter()
+                        .find(|k| matches!(k, ImageKey::Svg(_)))
+                        .expect("visible SVG must be queued for background decoding")
+                        .clone();
+                    let asset = super::pool::load(&key).expect("SVG should decode");
+                    assert_eq!(asset.data().size, size(px(40.), px(24.)));
+                    e.pictures.items.insert(key, Entry::loaded(asset, 1));
+                    let ready = e.layout_surface(bounds, w, cx);
+                    let media = ready
+                        .media
+                        .iter()
+                        .find(|m| m.source.start == start)
+                        .expect("SVG preview");
+                    assert_eq!(media.bounds.size, size(px(40.), px(24.)));
+                    e.anchor = 0;
+                    e.caret = md.len() as u64;
+                    assert!(e.layout_surface(bounds, w, cx).media.is_empty());
+                    e.caret = md.find("<rect").unwrap() as u64;
+                    e.anchor = e.caret;
+                    assert!(e.layout_surface(bounds, w, cx).media.is_empty());
+                    assert_eq!(e.document.read(0..e.document.len()).unwrap(), md);
+                });
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn mixed_or_rejected_svg_keeps_its_markdown(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|w, cx| {
+            let invalid = r#"<svg xmlns="http://www.w3.org/2000/svg"><g></svg>"#;
+            for block in [invalid, "前缀 <svg></svg>", "<svg></svg> 后缀"] {
+                let md = format!("前文\n\n{block}\n\n后文");
+                let editor = cx.new(|cx| Editor::new(Document::new(&md), cx));
+                editor.update(cx, |e, cx| {
+                    e.request_parse(w, cx);
+                    let bounds = Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)));
+                    let surface = e.layout_surface(bounds, w, cx);
+                    assert!(surface.media.is_empty());
+                    let key = e
+                        .pictures
+                        .visible
+                        .iter()
+                        .find(|k| matches!(k, ImageKey::Svg(_)));
+                    if block == invalid {
+                        assert!(
+                            super::pool::load(key.expect("XML validation runs on worker"))
+                                .is_none()
+                        );
+                    } else {
+                        assert!(key.is_none());
+                    }
+                    assert_eq!(e.document.read(0..e.document.len()).unwrap(), md);
+                });
+            }
+        });
+    }
+
     #[gpui::test]
     fn isolated_preedit(cx: &mut gpui::TestAppContext) {
         let cx = cx.add_empty_window();

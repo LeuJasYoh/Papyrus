@@ -104,7 +104,8 @@ impl Color {
         b.atan2(a).to_degrees().rem_euclid(360.0).round()
     }
 
-    pub(crate) fn svg(self) -> String {
+    /// Opaque CSS hex for SVG paint and Mermaid theme variables.
+    pub fn svg(self) -> String {
         format!(
             "#{:02x}{:02x}{:02x}",
             (self.r * 255.0).round() as u8,

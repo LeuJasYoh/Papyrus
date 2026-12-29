@@ -982,7 +982,15 @@ fn project_block(
     dialect: &papyrus_config::DialectOptions,
 ) -> io::Result<ProjectedBlock> {
     if block.kind == BlockKind::Container(TagEnd::HtmlBlock) {
+        if crate::html_block::is_svg_html_block(raw(source, &block.source)) {
+            return Ok(raw_block(block, source));
+        }
         return Ok(crate::html_block::project_html_block(block, source));
+    }
+    if block.kind == BlockKind::Container(TagEnd::Paragraph)
+        && crate::html_block::is_standalone_svg_block(raw(source, &block.source))
+    {
+        return Ok(raw_block(block, source));
     }
     let walkable = matches!(
         block.kind,
@@ -2287,6 +2295,13 @@ mod tests {
             block.display_to_source(block.display_len(), Affinity::Right),
             Some(block.source.end)
         );
+    }
+
+    #[test]
+    fn svg_source_survives_projection_on_every_line() {
+        let source = "<svg width=\"24\" height=\"12\">\n<g>\n<rect width=\"10\"/>\n</g>\n</svg>\n";
+        let projection = project_text(source);
+        assert_eq!(projection.blocks[0].display(), source);
     }
 
     #[test]
