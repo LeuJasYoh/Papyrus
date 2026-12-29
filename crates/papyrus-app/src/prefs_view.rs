@@ -1376,6 +1376,15 @@ impl Papyrus {
                 } else {
                     "A4"
                 };
+                let pdf_theme_is_classic = matches!(
+                    papyrus_media::pdf::PdfThemeId::from_name(&self.settings.export.pdf_theme),
+                    papyrus_media::pdf::PdfThemeId::Classic
+                );
+                let pdf_theme_label = if pdf_theme_is_classic {
+                    "书卷学术（衬线 + 三线表）"
+                } else {
+                    "技术文档（无衬线 + 网格表）"
+                };
                 [
                     make_section(
                         "导出格式",
@@ -1424,33 +1433,95 @@ impl Papyrus {
                         ],
                     ),
                     make_section(
-                        "PDF 页面大小",
-                        "pdf paper a4 letter 纸张 页面大小",
+                        "PDF 排版",
+                        "pdf paper a4 letter theme classic technical page number 纸张 页面大小 打印主题 页码",
                         None,
-                        vec![select_box(
-                            "dd-pdf-paper",
-                            paper_label,
-                            vec![
-                                (
-                                    "A4",
-                                    self.settings.export.pdf_paper.eq_ignore_ascii_case("A4"),
-                                    Box::new(|this, _, c| {
-                                        this.settings.export.pdf_paper = "A4".into();
-                                        this.persist_settings();
-                                        c.notify();
-                                    }),
-                                ),
-                                (
-                                    "US Letter",
-                                    self.settings.export.pdf_paper.eq_ignore_ascii_case("Letter"),
-                                    Box::new(|this, _, c| {
-                                        this.settings.export.pdf_paper = "Letter".into();
-                                        this.persist_settings();
-                                        c.notify();
-                                    }),
-                                ),
-                            ],
-                        )],
+                        vec![
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .w(px(72.))
+                                        .child("页面大小"),
+                                )
+                                .child(select_box(
+                                    "dd-pdf-paper",
+                                    paper_label,
+                                    vec![
+                                        (
+                                            "A4",
+                                            self.settings.export.pdf_paper.eq_ignore_ascii_case("A4"),
+                                            Box::new(|this, _, c| {
+                                                this.settings.export.pdf_paper = "A4".into();
+                                                this.persist_settings();
+                                                c.notify();
+                                            }),
+                                        ),
+                                        (
+                                            "US Letter",
+                                            self.settings.export.pdf_paper.eq_ignore_ascii_case("Letter"),
+                                            Box::new(|this, _, c| {
+                                                this.settings.export.pdf_paper = "Letter".into();
+                                                this.persist_settings();
+                                                c.notify();
+                                            }),
+                                        ),
+                                    ],
+                                ))
+                                .into_any_element(),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .w(px(72.))
+                                        .child("打印主题"),
+                                )
+                                .child(select_box(
+                                    "dd-pdf-theme",
+                                    pdf_theme_label,
+                                    vec![
+                                        (
+                                            "技术文档（无衬线 + 网格表）",
+                                            !pdf_theme_is_classic,
+                                            Box::new(|this, _, c| {
+                                                this.settings.export.pdf_theme = "technical".into();
+                                                this.persist_settings();
+                                                c.notify();
+                                            }),
+                                        ),
+                                        (
+                                            "书卷学术（衬线 + 三线表）",
+                                            pdf_theme_is_classic,
+                                            Box::new(|this, _, c| {
+                                                this.settings.export.pdf_theme = "classic".into();
+                                                this.persist_settings();
+                                                c.notify();
+                                            }),
+                                        ),
+                                    ],
+                                ))
+                                .into_any_element(),
+                            check_row(
+                                "pref-export-pdf-page-nums",
+                                "多页 PDF 在页脚显示页码",
+                                self.settings.export.pdf_show_page_numbers,
+                                false,
+                                Box::new(|this, _, c| {
+                                    this.settings.export.pdf_show_page_numbers =
+                                        !this.settings.export.pdf_show_page_numbers;
+                                    this.persist_settings();
+                                    c.notify();
+                                }),
+                            ),
+                        ],
                     ),
                     make_section(
                         "导出后",

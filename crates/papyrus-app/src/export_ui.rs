@@ -164,12 +164,12 @@ impl Papyrus {
                         }
                         exclusive_write(&path, html.as_bytes())
                     }
-                    Format::Pdf => papyrus_media::pdf::export_with_paper_cancellable(
+                    Format::Pdf => papyrus_media::pdf::export_with_pdf_options_cancellable(
                         &text,
                         document.as_deref(),
                         &path,
                         &dialect,
-                        papyrus_media::pdf::PageSize::from_name(&export_settings.pdf_paper),
+                        pdf_options_from_settings(&export_settings),
                         &worker_cancel,
                         |done, total| {
                             worker_done.store(done, Ordering::Release);
@@ -260,6 +260,16 @@ impl Papyrus {
         cx.notify();
     }
 }
+fn pdf_options_from_settings(
+    export: &papyrus_config::ExportSettings,
+) -> papyrus_media::pdf::PdfOptions {
+    papyrus_media::pdf::PdfOptions {
+        page_size: papyrus_media::pdf::PageSize::from_name(&export.pdf_paper),
+        theme: papyrus_media::pdf::PdfThemeId::from_name(&export.pdf_theme),
+        show_page_numbers: export.pdf_show_page_numbers,
+    }
+}
+
 fn exclusive_write(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
     papyrus_platform::atomic_write(path, false, |f| f.write_all(bytes), || Ok(()))
 }
@@ -285,5 +295,22 @@ mod tests {
         assert_eq!(std::fs::read(&source).unwrap(), b"source");
         assert_eq!(std::fs::read(&target).unwrap(), b"external");
         assert_eq!(std::fs::read_dir(dir).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn export_settings_wire_pdf_paper_theme_and_page_numbers() {
+        let mut settings = papyrus_config::ExportSettings::default();
+        let def = pdf_options_from_settings(&settings);
+        assert_eq!(def.page_size, papyrus_media::pdf::PageSize::A4);
+        assert_eq!(def.theme, papyrus_media::pdf::PdfThemeId::Technical);
+        assert!(def.show_page_numbers);
+
+        settings.pdf_paper = "Letter".into();
+        settings.pdf_theme = "classic".into();
+        settings.pdf_show_page_numbers = false;
+        let custom = pdf_options_from_settings(&settings);
+        assert_eq!(custom.page_size, papyrus_media::pdf::PageSize::LETTER);
+        assert_eq!(custom.theme, papyrus_media::pdf::PdfThemeId::Classic);
+        assert!(!custom.show_page_numbers);
     }
 }
