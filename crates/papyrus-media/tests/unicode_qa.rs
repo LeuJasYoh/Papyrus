@@ -1236,3 +1236,115 @@ fn pdf_blackbox_dump_extracted_lines() {
         }
     }
 }
+
+#[test]
+fn pdf_rtl_ligature_diacritic_inline_tab_and_kerning_regression() {
+    let md = "سلام\n\nب\u{064E}\n\n`A\tB`\n\nVA VVVVVV\n";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pdf_path = dir.path().join("rtl-lig-kern.pdf");
+    pdf::export(md, None, &pdf_path).expect("export rtl ligature / kerning pdf");
+    let bytes = fs::read(&pdf_path).expect("read pdf");
+    let lines: Vec<String> = extract_pdf_pages_text(&bytes)
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_exact_scalars(
+        "RTL Lam-Alef ligature",
+        "سلام",
+        lines.first().map(String::as_str).unwrap_or(""),
+    );
+    assert_exact_scalars(
+        "RTL base+diacritic",
+        "ب\u{064E}",
+        lines.get(1).map(String::as_str).unwrap_or(""),
+    );
+    assert_exact_scalars(
+        "Inline code tab",
+        "A\tB",
+        lines.get(2).map(String::as_str).unwrap_or(""),
+    );
+    assert_exact_scalars(
+        "Kerned Latin",
+        "VA VVVVVV",
+        lines.get(3).map(String::as_str).unwrap_or(""),
+    );
+}
+
+#[test]
+#[ignore = "Requires Pandoc on PATH and PAPYRUS_UNICODE_QA_EXPORT_DIR; generates real multi-format acceptance artifacts"]
+fn export_real_multi_format_acceptance_bundle() {
+    let out_dir = PathBuf::from(
+        std::env::var("PAPYRUS_UNICODE_QA_EXPORT_DIR").expect("set PAPYRUS_UNICODE_QA_EXPORT_DIR"),
+    );
+    fs::create_dir_all(&out_dir).expect("create export dir");
+
+    let showcase_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/showcase/中文排版综合示范.md");
+    let showcase_src = fs::read_to_string(&showcase_path).expect("read showcase");
+    let dialect = DialectOptions {
+        enable_inline_math: true,
+        enable_highlight: true,
+        enable_subscript: true,
+        enable_superscript: true,
+        enable_diagram: true,
+        ..DialectOptions::default()
+    };
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let timeout = std::time::Duration::from_secs(120);
+    let showcase_dir = showcase_path.parent();
+
+    // 1. Built-in HTML (styled + plain) & PDF for showcase
+    let styled_html = html_with_sidebar(&showcase_src, Some(&showcase_path), &dialect, true)
+        .expect("styled html");
+    fs::write(out_dir.join("showcase-styled.html"), &styled_html).expect("write styled html");
+    let plain_html =
+        html_without_styles(&showcase_src, Some(&showcase_path), &dialect).expect("plain html");
+    fs::write(out_dir.join("showcase-plain.html"), &plain_html).expect("write plain html");
+    let showcase_pdf = out_dir.join("showcase-a4.pdf");
+    let _ = fs::remove_file(&showcase_pdf);
+    pdf::export_with_options(&showcase_src, Some(&showcase_path), &showcase_pdf, &dialect)
+        .expect("showcase pdf");
+
+    // 2. Real Pandoc exports (DOCX, EPUB, ODT, LaTeX) for showcase
+    for ext in ["docx", "epub", "odt", "tex"] {
+        let target = out_dir.join(format!("showcase.{ext}"));
+        let _ = fs::remove_file(&target);
+        if ext == "tex" {
+            let _ = fs::remove_dir_all(out_dir.join("showcase_assets"));
+        }
+        papyrus_media::export::pandoc_with_options_cancellable(
+            &showcase_src,
+            &target,
+            showcase_dir,
+            None,
+            &dialect,
+            &cancel,
+            timeout,
+        )
+        .unwrap_or_else(|e| panic!("pandoc {ext} showcase export failed: {e}"));
+    }
+
+    // 3. Real multi-format Unicode probe exports (HTML, DOCX, EPUB, ODT, LaTeX)
+    let probe = build_probe_markdown();
+    fs::write(
+        out_dir.join("unicode-probe-styled.html"),
+        html_with_sidebar(&probe, None, &dialect, false).expect("probe styled html"),
+    )
+    .expect("write probe styled html");
+    fs::write(
+        out_dir.join("unicode-probe-plain.html"),
+        html_without_styles(&probe, None, &dialect).expect("probe plain html"),
+    )
+    .expect("write probe plain html");
+    for ext in ["docx", "epub", "odt", "tex"] {
+        let target = out_dir.join(format!("unicode-probe.{ext}"));
+        let _ = fs::remove_file(&target);
+        if ext == "tex" {
+            let _ = fs::remove_dir_all(out_dir.join("unicode-probe_assets"));
+        }
+        papyrus_media::export::pandoc_with_options_cancellable(
+            &probe, &target, None, None, &dialect, &cancel, timeout,
+        )
+        .unwrap_or_else(|e| panic!("pandoc {ext} probe export failed: {e}"));
+    }
+}

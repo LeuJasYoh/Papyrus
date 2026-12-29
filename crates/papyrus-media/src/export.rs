@@ -479,7 +479,7 @@ pub fn pandoc_with_options_cancellable(
     }
 
     if format == "docx" {
-        crate::docx_polish::polish_docx_in_place(&output_tmp)?;
+        crate::docx_polish::polish_docx_in_place(&output_tmp, &prepared.docx_equations)?;
     } else if format == "latex" {
         crate::pandoc::polish_latex_in_place(&output_tmp)?;
     }

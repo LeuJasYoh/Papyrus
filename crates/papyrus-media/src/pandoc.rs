@@ -22,6 +22,7 @@ use pulldown_cmark::{Alignment, BlockQuoteKind, CodeBlockKind, Event, Tag, TagEn
 pub(crate) struct PreparedPandoc {
     pub(crate) markdown: String,
     pub(crate) asset_dir: Option<tempfile::TempDir>,
+    pub(crate) docx_equations: Vec<crate::docx_polish::DocxEquationBlock>,
 }
 
 struct AssetSink<'a> {
@@ -118,6 +119,8 @@ pub(crate) fn prepare_markdown(
 
     let first_h1 = find_first_h1_text(&raw_events);
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    let mut docx_equations: Vec<crate::docx_polish::DocxEquationBlock> = Vec::new();
+    let eq_sentinel_prefix = unique_eq_sentinel_prefix(source);
     let mut assets = AssetSink::new(scratch_parent, asset_ref_prefix);
     let canonical_doc_dir = doc_dir.and_then(|d| fs::canonicalize(d).ok());
 
@@ -228,6 +231,8 @@ pub(crate) fn prepare_markdown(
                                 target_format,
                                 &prefix,
                                 &mut assets,
+                                &eq_sentinel_prefix,
+                                &mut docx_equations,
                             ) {
                                 edits.push((block_range, replacement));
                             }
@@ -254,9 +259,15 @@ pub(crate) fn prepare_markdown(
                     edits.push((range.clone(), String::new()));
                 } else {
                     let prefix = line_container_prefix(source, range.start);
-                    if let Some(replacement) =
-                        format_math_for_pandoc(expanded, true, target_format, &prefix, &mut assets)
-                    {
+                    if let Some(replacement) = format_math_for_pandoc(
+                        expanded,
+                        true,
+                        target_format,
+                        &prefix,
+                        &mut assets,
+                        &eq_sentinel_prefix,
+                        &mut docx_equations,
+                    ) {
                         edits.push((range.clone(), replacement));
                     }
                 }
@@ -264,8 +275,15 @@ pub(crate) fn prepare_markdown(
             }
             Event::InlineMath(expanded) if code_depth == 0 && metadata_depth == 0 => {
                 if dialect.enable_inline_math
-                    && let Some(replacement) =
-                        format_math_for_pandoc(expanded, false, target_format, "", &mut assets)
+                    && let Some(replacement) = format_math_for_pandoc(
+                        expanded,
+                        false,
+                        target_format,
+                        "",
+                        &mut assets,
+                        &eq_sentinel_prefix,
+                        &mut docx_equations,
+                    )
                 {
                     edits.push((range.clone(), replacement));
                 }
@@ -434,7 +452,16 @@ pub(crate) fn prepare_markdown(
     Ok(PreparedPandoc {
         markdown,
         asset_dir: assets.into_dir(),
+        docx_equations,
     })
+}
+
+fn unique_eq_sentinel_prefix(source: &str) -> String {
+    let mut prefix = String::from("PAPYRUSEQBLOCK");
+    while source.contains(&prefix) {
+        prefix.push('X');
+    }
+    prefix
 }
 
 fn find_matching_end(
@@ -562,15 +589,56 @@ fn rewrite_gfm_alert_header(
     Some((abs_start..abs_end, format!("**{label}**  ")))
 }
 
+/// Estimate approximate display width (in Word twips / dxa) of a LaTeX math fragment
+/// for initial `align` column proportioning (Word still lays out native OMML directly).
+fn estimate_latex_math_width_dxa(latex: &str) -> f32 {
+    let mut units = 0.0f32;
+    let bytes = latex.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            let cmd = &latex[start..i];
+            units += match cmd {
+                "quad" => 1.5,
+                "qquad" => 3.0,
+                "sum" | "int" | "prod" => 1.8,
+                "frac" | "dfrac" | "tfrac" => 0.5,
+                "left" | "right" | "text" | "mathrm" | "mathbf" | "mathbb" | "mathcal"
+                | "operatorname" | "displaystyle" | "limits" => 0.0,
+                _ => 1.0,
+            };
+        } else if matches!(bytes[i], b'{' | b'}' | b'^' | b'_' | b' ' | b'\n' | b'\r') {
+            i += 1;
+        } else {
+            let ch = latex[i..].chars().next().unwrap_or('x');
+            units += if papyrus_typeset::is_cjk_wide(ch) {
+                1.0
+            } else {
+                0.55
+            };
+            i += ch.len_utf8();
+        }
+    }
+    (units * 220.0).max(240.0)
+}
+
 /// Convert math expressions into Pandoc-native `$`/`$$` (preserving Word OMML and
 /// LaTeX editability), rewriting `\def` macro prefixes into `\providecommand` and
 /// falling back ONLY Pandoc-unsupported commands (e.g. mhchem `\ce`/`\pu`) to RaTeX PNG.
+#[allow(clippy::too_many_arguments)]
 fn format_math_for_pandoc(
     expanded: &str,
     display: bool,
     target_format: &str,
     prefix: &str,
     assets: &mut AssetSink<'_>,
+    eq_sentinel_prefix: &str,
+    docx_equations: &mut Vec<crate::docx_polish::DocxEquationBlock>,
 ) -> Option<String> {
     let cleaned = rewrite_def_macros_to_providecommand(expanded);
     let trimmed = cleaned.trim();
@@ -598,6 +666,73 @@ fn format_math_for_pandoc(
     }
 
     if display {
+        if target_format == "docx" && prefix.is_empty() {
+            let (macros, body) = split_leading_providecommand(trimmed);
+            if let Some(tagged) = papyrus_markdown::equations::split_tagged_display_equation(body) {
+                let idx = docx_equations.len();
+                let start_marker = format!("{eq_sentinel_prefix}{idx}START");
+                let end_marker = format!("{eq_sentinel_prefix}{idx}END");
+                let macro_prefix = if macros.is_empty() {
+                    String::new()
+                } else {
+                    format!("{macros}\n")
+                };
+                let mut md = format!("{start_marker}\n\n");
+                let mut rows_meta = Vec::with_capacity(tagged.rows.len());
+                for row in &tagged.rows {
+                    if tagged.is_aligned
+                        && let Some((lhs, rhs)) = &row.aligned_split
+                    {
+                        let has_lhs = !lhs.is_empty();
+                        let has_rhs = !rhs.is_empty();
+                        if has_lhs {
+                            md.push_str(&format!("$$\n{macro_prefix}{lhs}\n$$\n\n"));
+                        }
+                        if has_rhs {
+                            md.push_str(&format!("$$\n{macro_prefix}{rhs}\n$$\n\n"));
+                        }
+                        rows_meta.push(crate::docx_polish::DocxEquationRowMeta {
+                            has_lhs,
+                            has_rhs,
+                            tag: row.tag.clone(),
+                            est_lhs_dxa: if has_lhs {
+                                estimate_latex_math_width_dxa(lhs)
+                            } else {
+                                0.0
+                            },
+                            est_rhs_dxa: if has_rhs {
+                                estimate_latex_math_width_dxa(rhs)
+                            } else {
+                                0.0
+                            },
+                        });
+                    } else {
+                        let row_tex = if row.latex.contains('&') && !row.latex.contains(r"\begin{")
+                        {
+                            format!("\\begin{{aligned}}\n{}\n\\end{{aligned}}", row.latex)
+                        } else {
+                            row.latex.clone()
+                        };
+                        md.push_str(&format!("$$\n{macro_prefix}{row_tex}\n$$\n\n"));
+                        rows_meta.push(crate::docx_polish::DocxEquationRowMeta {
+                            has_lhs: false,
+                            has_rhs: true,
+                            tag: row.tag.clone(),
+                            est_lhs_dxa: 0.0,
+                            est_rhs_dxa: estimate_latex_math_width_dxa(&row.latex),
+                        });
+                    }
+                }
+                md.push_str(&end_marker);
+                docx_equations.push(crate::docx_polish::DocxEquationBlock {
+                    start_marker,
+                    end_marker,
+                    is_aligned: tagged.is_aligned,
+                    rows: rows_meta,
+                });
+                return Some(md);
+            }
+        }
         if target_format == "latex" {
             let clean_tex = prepare_display_math_for_latex(trimmed);
             if let Some(raw_env) = clean_tex.strip_prefix("RAW_ENV:") {

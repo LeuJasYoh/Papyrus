@@ -1282,6 +1282,242 @@ impl Equations {
     }
 }
 
+/// Structured display-equation row extracted from an already-expanded `DisplayMath`
+/// payload (with `\tag{...}` / `\tag*{...}` already injected by [`Equations`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaggedEquationRow {
+    /// Row LaTeX with `\tag{...}`, `\tag*{...}`, `\notag`, `\nonumber`, and any
+    /// immediately preceding `\qquad` stripped so Pandoc can convert it cleanly to OMML.
+    pub latex: String,
+    /// For `align`/`alignat` rows with a single top-level `&`, holds `(lhs, rhs)` split
+    /// outside braces and nested environments so Word can align `=` cleanly across rows.
+    pub aligned_split: Option<(String, String)>,
+    /// Display equation label to place flush-right (e.g. `"(1)"` for `\tag{1}` or `"*"` for `\tag*{*}`).
+    pub tag: Option<String>,
+}
+
+/// Structured representation of a tagged display equation block (single equation or
+/// multi-row AMS environment) for exporters whose native math model lacks `\tag{...}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaggedDisplayEquation {
+    pub rows: Vec<TaggedEquationRow>,
+    /// True when every row has an `aligned_split` (`align`/`alignat` with 1 top-level `&`).
+    pub is_aligned: bool,
+}
+
+/// Parse an expanded display-math body (after any leading `\providecommand` macros have
+/// been hoisted) into cleaned rows plus their exact right-aligned tag labels.
+/// Returns `None` when the block carries no `\tag`/`\tag*` on any row.
+pub fn split_tagged_display_equation(body: &str) -> Option<TaggedDisplayEquation> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Some((env_name, _kind, body_start, body_end)) = parse_outer_env(trimmed) {
+        let env_body = &trimmed[body_start..body_end];
+        let is_align_env = matches!(env_name, "align" | "align*" | "alignat" | "alignat*");
+        let raw_rows = split_top_level_rows(env_body);
+        let mut rows = Vec::new();
+        for range in raw_rows {
+            let slice = &env_body[range];
+            if slice.trim().is_empty() {
+                continue;
+            }
+            let (cleaned, tag) = strip_top_level_tag_and_notag(slice);
+            if cleaned.is_empty() && tag.is_none() {
+                continue;
+            }
+            let aligned_split = if is_align_env {
+                split_single_top_level_amp(&cleaned)
+            } else {
+                None
+            };
+            rows.push(TaggedEquationRow {
+                latex: cleaned,
+                aligned_split,
+                tag,
+            });
+        }
+        if rows.is_empty() || rows.iter().all(|r| r.tag.is_none()) {
+            return None;
+        }
+        let is_aligned = is_align_env && rows.iter().all(|r| r.aligned_split.is_some());
+        return Some(TaggedDisplayEquation { rows, is_aligned });
+    }
+
+    let (cleaned, tag) = strip_top_level_tag_and_notag(trimmed);
+    let tag = tag?;
+    if cleaned.is_empty() {
+        return None;
+    }
+    Some(TaggedDisplayEquation {
+        rows: vec![TaggedEquationRow {
+            latex: cleaned,
+            aligned_split: None,
+            tag: Some(tag),
+        }],
+        is_aligned: false,
+    })
+}
+
+fn strip_top_level_tag_and_notag(row: &str) -> (String, Option<String>) {
+    let bytes = row.as_bytes();
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    let mut env_depth = 0usize;
+    let mut spans_to_remove: Vec<Range<usize>> = Vec::new();
+    let mut found_tag: Option<String> = None;
+
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'{' {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'\\' {
+            if row[i..].starts_with(r"\begin{")
+                && let Some(close) = find_matching_brace(row, i + r"\begin".len())
+            {
+                env_depth += 1;
+                i = close + 1;
+                continue;
+            }
+            if row[i..].starts_with(r"\end{")
+                && let Some(close) = find_matching_brace(row, i + r"\end".len())
+            {
+                env_depth = env_depth.saturating_sub(1);
+                i = close + 1;
+                continue;
+            }
+            if brace_depth == 0
+                && env_depth == 0
+                && let Some((cmd, after_cmd)) = parse_cs_name(row, i)
+            {
+                if cmd == "notag" || cmd == "nonumber" {
+                    spans_to_remove.push(i..after_cmd);
+                    i = after_cmd;
+                    continue;
+                }
+                if cmd == "tag" {
+                    let mut p = after_cmd;
+                    let starred = bytes.get(p) == Some(&b'*');
+                    if starred {
+                        p += 1;
+                    }
+                    if bytes.get(p) == Some(&b'{')
+                        && let Some(close) = find_matching_brace(row, p)
+                    {
+                        let raw_tag = row[p + 1..close].trim();
+                        if !raw_tag.is_empty() && raw_tag.len() <= 128 && found_tag.is_none() {
+                            found_tag = Some(if starred {
+                                raw_tag.to_owned()
+                            } else {
+                                format!("({raw_tag})")
+                            });
+                        }
+                        // Also strip any `\qquad` injected directly before `\tag` by Papyrus.
+                        let mut span_start = i;
+                        let before = row[..i].trim_end();
+                        if let Some(stripped) = before.strip_suffix(r"\qquad") {
+                            span_start = stripped.len();
+                        }
+                        spans_to_remove.push(span_start..close + 1);
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+
+    if spans_to_remove.is_empty() {
+        return (row.trim().to_owned(), found_tag);
+    }
+    let mut out = String::with_capacity(row.len());
+    let mut cursor = 0usize;
+    for r in spans_to_remove {
+        if r.start >= cursor && r.end <= row.len() {
+            out.push_str(&row[cursor..r.start]);
+            cursor = r.end;
+        }
+    }
+    out.push_str(&row[cursor..]);
+    (out.trim().to_owned(), found_tag)
+}
+
+fn split_single_top_level_amp(row: &str) -> Option<(String, String)> {
+    let bytes = row.as_bytes();
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    let mut env_depth = 0usize;
+    let mut amp_pos: Option<usize> = None;
+
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'{' {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'\\' {
+            if row[i..].starts_with(r"\begin{")
+                && let Some(close) = find_matching_brace(row, i + r"\begin".len())
+            {
+                env_depth += 1;
+                i = close + 1;
+                continue;
+            }
+            if row[i..].starts_with(r"\end{")
+                && let Some(close) = find_matching_brace(row, i + r"\end".len())
+            {
+                env_depth = env_depth.saturating_sub(1);
+                i = close + 1;
+                continue;
+            }
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'&' && brace_depth == 0 && env_depth == 0 {
+            if amp_pos.is_some() {
+                return None; // >= 2 top-level `&`
+            }
+            amp_pos = Some(i);
+        }
+        i += 1;
+    }
+
+    let pos = amp_pos?;
+    Some((
+        row[..pos].trim().to_owned(),
+        row[pos + 1..].trim().to_owned(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1474,5 +1710,44 @@ $$\renewcommand{\R}{\mathbf{R}}$$
         let snap2 = doc.snapshot();
         let (p2, _, _) = prepare_preview(Some((&snap1, &p1, &proj1)), &snap2, &d, &cancel).unwrap();
         assert!(payloads(&p2)[1].starts_with(r"\providecommand{\R}{\mathcal{R}}"));
+    }
+
+    #[test]
+    fn split_tagged_display_equation_extracts_single_and_multiline_align_tags() {
+        let single = r"\text{系统总能量 } E = \sqrt{(mc^2)^2 + (pc)^2} \qquad\tag{1}";
+        let parsed = split_tagged_display_equation(single).expect("tagged single");
+        assert!(!parsed.is_aligned);
+        assert_eq!(parsed.rows.len(), 1);
+        assert_eq!(parsed.rows[0].tag.as_deref(), Some("(1)"));
+        assert!(!parsed.rows[0].latex.contains(r"\qquad"));
+        assert!(!parsed.rows[0].latex.contains(r"\tag"));
+
+        let align = r"\begin{align}
+f(x) &= x^2 + \begin{pmatrix}1 & 0 \\ 0 & 1\end{pmatrix} \tag{2} \\
+     &= g(x) \notag \\
+h(x) &= y \tag*{A.1}
+\end{align}";
+        let parsed_align = split_tagged_display_equation(align).expect("tagged align");
+        assert!(parsed_align.is_aligned);
+        assert_eq!(parsed_align.rows.len(), 3);
+        assert_eq!(parsed_align.rows[0].tag.as_deref(), Some("(2)"));
+        assert_eq!(
+            parsed_align.rows[0].aligned_split.as_ref().unwrap().0,
+            "f(x)"
+        );
+        assert!(
+            parsed_align.rows[0]
+                .aligned_split
+                .as_ref()
+                .unwrap()
+                .1
+                .contains(r"\begin{pmatrix}1 & 0 \\ 0 & 1\end{pmatrix}")
+        );
+        assert_eq!(parsed_align.rows[1].tag, None);
+        assert_eq!(parsed_align.rows[1].aligned_split.as_ref().unwrap().0, "");
+        assert_eq!(parsed_align.rows[2].tag.as_deref(), Some("A.1"));
+
+        // Untagged display math returns None so exporters keep standard centered OMML.
+        assert_eq!(split_tagged_display_equation("E = mc^2"), None);
     }
 }

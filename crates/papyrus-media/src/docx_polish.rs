@@ -42,9 +42,30 @@ struct ZipEntry {
     data: Vec<u8>,
 }
 
+/// Metadata for one row inside a tagged Word display equation block.
+#[derive(Clone, Debug)]
+pub(crate) struct DocxEquationRowMeta {
+    pub(crate) has_lhs: bool,
+    pub(crate) has_rhs: bool,
+    pub(crate) tag: Option<String>,
+    pub(crate) est_lhs_dxa: f32,
+    pub(crate) est_rhs_dxa: f32,
+}
+
+/// Sentinel-delimited Word display equation block whose Pandoc-generated native OMML
+/// `<m:oMathPara>` elements are assembled into a borderless fixed-layout equation table
+/// carrying flush-right equation numbers (e.g. `(1)`, `(2)`, `(3)`).
+#[derive(Clone, Debug)]
+pub(crate) struct DocxEquationBlock {
+    pub(crate) start_marker: String,
+    pub(crate) end_marker: String,
+    pub(crate) is_aligned: bool,
+    pub(crate) rows: Vec<DocxEquationRowMeta>,
+}
+
 /// Polish a Pandoc-generated `.docx` file in place. If the file is not a valid ZIP
 /// archive (e.g. a synthetic stub in tests), returns `Ok(())` without modifying it.
-pub(crate) fn polish_docx_in_place(path: &Path) -> io::Result<()> {
+pub(crate) fn polish_docx_in_place(path: &Path, equations: &[DocxEquationBlock]) -> io::Result<()> {
     let raw = fs::read(path)?;
     if raw.len() < 22 || !raw.starts_with(b"PK\x03\x04") {
         return Ok(());
@@ -57,7 +78,7 @@ pub(crate) fn polish_docx_in_place(path: &Path) -> io::Result<()> {
     for entry in &mut entries {
         if entry.name == b"word/document.xml" {
             if let Some(xml) = decompress_entry(entry) {
-                let polished = polish_document_xml(&xml);
+                let polished = polish_document_xml(&xml, equations);
                 if polished != xml {
                     recompress_entry(entry, polished.as_bytes())?;
                     changed = true;
@@ -96,16 +117,18 @@ const PAPYRUS_TBL_BORDERS: &str = concat!(
 const PAPYRUS_TBL_CELL_MAR: &str = concat!(
     "<w:tblCellMar>",
     "<w:top w:w=\"75\" w:type=\"dxa\"/>",
-    "<w:left w:w=\"105\" w:type=\"dxa\"/>",
+    "<w:left w:w=\"90\" w:type=\"dxa\"/>",
     "<w:bottom w:w=\"75\" w:type=\"dxa\"/>",
-    "<w:right w:w=\"105\" w:type=\"dxa\"/>",
+    "<w:right w:w=\"90\" w:type=\"dxa\"/>",
     "</w:tblCellMar>",
 );
 
+const PAPYRUS_EQ_TBL_CAPTION: &str = "<w:tblCaption w:val=\"papyrus-equation\"/>";
+
 /// Standard A4/Letter writing width inside 1-inch Word margins (6.25 in = 9000 twips).
 const DEFAULT_WORD_TEXT_WIDTH_DXA: f32 = 9000.0;
-/// Horizontal padding inside each table cell (left + right = 210 dxa) plus safety slack.
-const WORD_CELL_PAD_X_DXA: f32 = 240.0;
+/// Horizontal padding inside each table cell (left + right = 180 dxa) plus safety slack.
+const WORD_CELL_PAD_X_DXA: f32 = 205.0;
 const WORD_HEADER_SHD: &str = "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F3F5F8\"/>";
 const WORD_CELL_VALIGN: &str = "<w:vAlign w:val=\"center\"/>";
 const WORD_CELL_P_SPACING: &str =
@@ -113,8 +136,8 @@ const WORD_CELL_P_SPACING: &str =
 
 /// Patch `word/document.xml` to optimize table column widths from cell content,
 /// enforce `<w:cantSplit/>` on every row, add crisp subtle borders, header shading,
-/// vertical centering, and clean zero-after paragraph spacing inside cells.
-fn polish_document_xml(xml: &str) -> String {
+/// vertical centering, clean cell spacing, and borderless numbered OMML equation tables.
+fn polish_document_xml(xml: &str, equations: &[DocxEquationBlock]) -> String {
     let text_width_dxa = detect_page_text_width_dxa(xml).unwrap_or(DEFAULT_WORD_TEXT_WIDTH_DXA);
     let mut out = String::with_capacity(xml.len() + 2048);
     let mut rest = xml;
@@ -124,11 +147,15 @@ fn polish_document_xml(xml: &str) -> String {
         };
         out.push_str(&rest[..pos]);
         let table_xml = &rest[pos..pos + end_rel];
-        out.push_str(&polish_single_table(table_xml, text_width_dxa));
+        if table_xml.contains(PAPYRUS_EQ_TBL_CAPTION) {
+            out.push_str(table_xml);
+        } else {
+            out.push_str(&polish_single_table(table_xml, text_width_dxa));
+        }
         rest = &rest[pos + end_rel..];
     }
     out.push_str(rest);
-    out
+    replace_equation_blocks(&out, equations, text_width_dxa)
 }
 
 /// Detect usable writing width in twips (`pgSz/@w - pgMar/@left - pgMar/@right`) when present.
@@ -220,12 +247,14 @@ fn compute_table_col_widths_dxa(table_xml: &str, cols: usize, total_dxa: f32) ->
                 break;
             }
             let text = extract_cell_plain_text(tc);
-            // For compact slash-separated pairs like `#FFFFFF / #FAFAFA`, measure the wider
-            // side + slash so the column doesn't hoard space needed by prose columns.
-            let nat = estimate_word_column_natural_dxa(&text, is_header) + WORD_CELL_PAD_X_DXA;
+            let is_verbatim = tc.contains("VerbatimChar");
+            // Measure calibrated Word advance width (accounting for ` / ` natural wrap points
+            // and `VerbatimChar` Consolas monospace runs).
+            let nat = estimate_word_column_natural_dxa(&text, is_header, is_verbatim)
+                + WORD_CELL_PAD_X_DXA;
             if span == 1 {
                 natural[col] = natural[col].max(nat);
-                let min_w = estimate_word_min_width_dxa(&text, is_header, nat);
+                let min_w = estimate_word_min_width_dxa(&text, is_header, is_verbatim, nat);
                 minimum[col] = minimum[col].max(min_w);
                 weights[col] += nat;
             } else {
@@ -293,56 +322,95 @@ fn compute_table_col_widths_dxa(table_xml: &str, cols: usize, total_dxa: f32) ->
     widths
 }
 
-/// Approximate Microsoft YaHei + Calibri 10.5pt table advance width in twips (1 pt = 20 dxa).
-fn estimate_word_column_natural_dxa(text: &str, bold: bool) -> f32 {
-    // Pure non-CJK slash-separated pairs (e.g. `#FFFFFF / #FAFAFA`) naturally stack
-    // cleanly across two balanced lines without needing a giant single-line column.
-    if text.contains(" / ") && !text.chars().any(papyrus_typeset::is_cjk_wide) {
+/// Calibrated Microsoft YaHei + Calibri 10.5pt (+ Consolas 11pt for `VerbatimChar`)
+/// table advance width in twips (1 pt = 20 dxa).
+fn estimate_word_column_natural_dxa(text: &str, bold: bool, verbatim: bool) -> f32 {
+    let full = estimate_word_text_width_dxa(text, bold, verbatim);
+    // Pure non-CJK slash-separated pairs (e.g. `#FFFFFF / #FAFAFA`) and long mixed cells
+    // (> 12 CJK em) containing an explicit ` / ` separator wrap cleanly at ` / ` without
+    // hoarding space from neighboring single-line columns.
+    let split_slash = text.contains(" / ")
+        && (!text.chars().any(papyrus_typeset::is_cjk_wide) || full > 211.0 * 12.0);
+    if split_slash {
+        let parts: Vec<&str> = text.split(" / ").collect();
         let mut widest = 0.0f32;
-        for part in text.split(" / ") {
-            widest = widest.max(estimate_word_text_width_dxa(part.trim(), bold) + 180.0);
+        for (idx, part) in parts.iter().enumerate() {
+            let trimmed = part.trim();
+            let candidate = if idx + 1 < parts.len() {
+                format!("{trimmed} /")
+            } else {
+                trimmed.to_owned()
+            };
+            widest = widest.max(estimate_word_text_width_dxa(&candidate, bold, verbatim));
         }
         return widest;
     }
-    estimate_word_text_width_dxa(text, bold)
+    full
 }
 
-fn estimate_word_text_width_dxa(text: &str, bold: bool) -> f32 {
-    let scale = if bold { 1.07 } else { 1.0 };
+fn estimate_word_text_width_dxa(text: &str, bold: bool, verbatim: bool) -> f32 {
+    let mult = if bold { 1.06 } else { 1.03 };
     let mut best = 0.0f32;
     for line in text.split('\n') {
         let mut w = 0.0f32;
         for ch in line.chars() {
-            w += word_char_width_dxa(ch);
+            w += word_char_width_dxa(ch, verbatim);
         }
-        best = best.max(w * scale * 1.06);
+        best = best.max(w * mult);
     }
     best
 }
 
-fn word_char_width_dxa(ch: char) -> f32 {
+fn word_char_width_dxa(ch: char, verbatim: bool) -> f32 {
     if papyrus_typeset::is_cjk_wide(ch) {
-        215.0
+        211.0
     } else if ch.is_ascii_whitespace() {
-        65.0
+        48.0
+    } else if verbatim && ch.is_ascii() && ch != '/' {
+        121.0
+    } else if matches!(
+        ch,
+        'i' | 'l'
+            | 'I'
+            | 'j'
+            | 't'
+            | 'f'
+            | 'r'
+            | '.'
+            | ','
+            | ':'
+            | ';'
+            | '!'
+            | '|'
+            | '/'
+            | '('
+            | ')'
+            | '['
+            | ']'
+    ) {
+        64.0
+    } else if matches!(ch, 'M' | 'W') {
+        158.0
+    } else if matches!(ch, 'm' | 'w') {
+        142.0
     } else if ch.is_ascii_uppercase() {
-        130.0
+        122.0
     } else if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
-        106.0
+        102.0
     } else {
         100.0
     }
 }
 
-fn estimate_word_min_width_dxa(text: &str, is_header: bool, natural: f32) -> f32 {
-    let mut min_w = 215.0 * 2.2 + WORD_CELL_PAD_X_DXA;
-    // Compact labels / status badges / headers (<= 6.5 CJK em, e.g. `学术三线表`, `Pandoc 导出`)
-    // stay single-line unless they contain an explicit slash separator (`A / B`) meant to wrap.
+fn estimate_word_min_width_dxa(text: &str, is_header: bool, verbatim: bool, natural: f32) -> f32 {
+    let mut min_w = 211.0 * 2.2 + WORD_CELL_PAD_X_DXA;
+    // Compact labels / names / headers (<= 8.5 CJK em in body, <= 6.0 CJK em in headers)
+    // stay single-line so short mixed-script names never orphan a single trailing CJK char.
     let has_slash_sep = text.contains(" / ");
     let compact_cap = if is_header {
-        215.0 * 6.0 + WORD_CELL_PAD_X_DXA
+        211.0 * 6.0 + WORD_CELL_PAD_X_DXA
     } else {
-        215.0 * 6.5 + WORD_CELL_PAD_X_DXA
+        211.0 * 8.5 + WORD_CELL_PAD_X_DXA
     };
     if !has_slash_sep && natural <= compact_cap {
         min_w = min_w.max(natural);
@@ -351,7 +419,7 @@ fn estimate_word_min_width_dxa(text: &str, is_header: bool, natural: f32) -> f32
     for token in text.split(|c: char| c.is_whitespace() || c == '/') {
         let chars = token.chars().count();
         if chars > 0 && chars <= 14 && !token.chars().any(papyrus_typeset::is_cjk_wide) {
-            let tw = estimate_word_text_width_dxa(token, is_header) + WORD_CELL_PAD_X_DXA;
+            let tw = estimate_word_text_width_dxa(token, is_header, verbatim) + WORD_CELL_PAD_X_DXA;
             min_w = min_w.max(tw);
         }
     }
@@ -632,6 +700,11 @@ fn polish_single_cell(
             &after_pr[..close_pr],
             &after_pr[close_pr + "</w:tcPr>".len()..],
         )
+    } else if let Some(after_sc) = rest
+        .strip_prefix("<w:tcPr/>")
+        .or_else(|| rest.strip_prefix("<w:tcPr />"))
+    {
+        ("", after_sc)
     } else {
         ("", rest)
     };
@@ -693,14 +766,23 @@ fn polish_cell_paragraphs(body_xml: &str, keep_with_next: bool) -> String {
             && let Some(close_ppr) = after_ppr.find("</w:pPr>")
         {
             let inner = &after_ppr[..close_ppr];
+            // OOXML `CT_PPr` requires `<w:pStyle>` before `<w:keepNext>` / `<w:spacing>`.
+            let (pstyle_part, rest_inner) = if inner.starts_with("<w:pStyle")
+                && let Some(end_gt) = inner.find('>')
+            {
+                (&inner[..=end_gt], &inner[end_gt + 1..])
+            } else {
+                ("", inner)
+            };
             out.push_str("<w:pPr>");
+            out.push_str(pstyle_part);
             if keep_with_next && !inner.contains("<w:keepNext") {
                 out.push_str("<w:keepNext/>");
             }
             if !inner.contains("<w:spacing") {
                 out.push_str(WORD_CELL_P_SPACING);
             }
-            out.push_str(inner);
+            out.push_str(rest_inner);
             out.push_str("</w:pPr>");
             rest = &after_ppr[close_ppr + "</w:pPr>".len()..];
             continue;
@@ -767,11 +849,245 @@ fn ensure_table_style_font_size(xml: &str) -> String {
     if style_block.contains("<w:sz ") {
         return xml.to_owned();
     }
-    let insert_at = pos + end_rel;
+    // OOXML `CT_Style` requires `<w:rPr>` before `<w:tblPr>` and `<w:tblStylePr>`.
+    let rel_insert = style_block
+        .find("<w:tblPr")
+        .or_else(|| style_block.find("<w:tblStylePr"))
+        .unwrap_or(end_rel);
+    let insert_at = pos + rel_insert;
     let mut out = String::with_capacity(xml.len() + 64);
     out.push_str(&xml[..insert_at]);
     out.push_str("<w:rPr><w:sz w:val=\"21\"/><w:szCs w:val=\"21\"/></w:rPr>");
     out.push_str(&xml[insert_at..]);
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Borderless Fixed-Layout Numbered OMML Equation Tables
+// ---------------------------------------------------------------------------
+
+fn replace_equation_blocks(
+    xml: &str,
+    equations: &[DocxEquationBlock],
+    text_width_dxa: f32,
+) -> String {
+    if equations.is_empty() {
+        return xml.to_owned();
+    }
+    let mut cur = xml.to_owned();
+    for eq in equations {
+        let Some((start_p_begin, start_p_end)) = find_paragraph_containing(&cur, &eq.start_marker)
+        else {
+            continue;
+        };
+        let Some((end_p_begin_rel, end_p_end_rel)) =
+            find_paragraph_containing(&cur[start_p_end..], &eq.end_marker)
+        else {
+            continue;
+        };
+        let end_p_begin = start_p_end + end_p_begin_rel;
+        let end_p_end = start_p_end + end_p_end_rel;
+        let inner = &cur[start_p_end..end_p_begin];
+        let omaths = extract_omath_paras(inner);
+        let expected_slots: usize = eq
+            .rows
+            .iter()
+            .map(|r| usize::from(r.has_lhs) + usize::from(r.has_rhs))
+            .sum();
+        if omaths.len() != expected_slots || omaths.is_empty() {
+            continue;
+        }
+        let table = build_equation_table(eq, &omaths, text_width_dxa);
+        cur.replace_range(start_p_begin..end_p_end, &table);
+    }
+    cur
+}
+
+fn find_paragraph_containing(xml: &str, needle: &str) -> Option<(usize, usize)> {
+    let hit = xml.find(needle)?;
+    // Walk backwards to locate the enclosing `<w:p>` or `<w:p ...>`, skipping `<w:pPr>` / `<w:pStyle>`.
+    let mut search_end = hit;
+    let p_start = loop {
+        let pos = xml[..search_end].rfind("<w:p")?;
+        if matches!(xml.as_bytes().get(pos + 4), Some(b'>' | b' ')) {
+            break pos;
+        }
+        search_end = pos;
+    };
+    let end_rel = xml[hit..].find("</w:p>")?;
+    Some((p_start, hit + end_rel + "</w:p>".len()))
+}
+
+fn extract_omath_paras(xml: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(pos) = rest.find("<m:oMathPara") {
+        let Some(end_rel) = rest[pos..].find("</m:oMathPara>") else {
+            break;
+        };
+        let end = pos + end_rel + "</m:oMathPara>".len();
+        out.push(rest[pos..end].to_owned());
+        rest = &rest[end..];
+    }
+    out
+}
+
+fn with_omath_jc(omath_para: &str, jc: &str) -> String {
+    let jc_xml = format!("<m:oMathParaPr><m:jc m:val=\"{jc}\"/></m:oMathParaPr>");
+    if let Some(pr_start) = omath_para.find("<m:oMathParaPr>")
+        && let Some(pr_end_rel) = omath_para[pr_start..].find("</m:oMathParaPr>")
+    {
+        let mut out = String::with_capacity(omath_para.len() + 32);
+        out.push_str(&omath_para[..pr_start]);
+        out.push_str(&jc_xml);
+        out.push_str(&omath_para[pr_start + pr_end_rel + "</m:oMathParaPr>".len()..]);
+        return out;
+    }
+    if let Some(open_end) = omath_para.find('>') {
+        let mut out = String::with_capacity(omath_para.len() + jc_xml.len());
+        out.push_str(&omath_para[..=open_end]);
+        out.push_str(&jc_xml);
+        out.push_str(&omath_para[open_end + 1..]);
+        return out;
+    }
+    omath_para.to_owned()
+}
+
+fn escape_xml_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn build_equation_table(eq: &DocxEquationBlock, omaths: &[String], text_width_dxa: f32) -> String {
+    let total = text_width_dxa.round().max(4000.0) as u32;
+    let max_tag_w = eq
+        .rows
+        .iter()
+        .filter_map(|r| r.tag.as_deref())
+        .map(|t| estimate_word_text_width_dxa(t, false, false))
+        .fold(0.0f32, f32::max);
+    let w_tag = ((max_tag_w + 180.0).max(900.0).min(text_width_dxa * 0.22)).round() as u32;
+
+    let (w0, w1, w2) = if eq.is_aligned {
+        let usable = total.saturating_sub(w_tag);
+        let max_lhs = eq.rows.iter().map(|r| r.est_lhs_dxa).fold(0.0f32, f32::max);
+        let max_rhs = eq.rows.iter().map(|r| r.est_rhs_dxa).fold(0.0f32, f32::max);
+        let total_est = max_lhs + max_rhs;
+        let ideal_lhs = ((text_width_dxa - total_est) * 0.5).max(120.0) + max_lhs;
+        let min_lhs = (max_lhs + 180.0).min(usable as f32 * 0.48);
+        let max_allowed_lhs = (usable as f32 - max_rhs.min(usable as f32 * 0.58))
+            .max(min_lhs)
+            .min(usable as f32 * 0.65);
+        let w_lhs = ideal_lhs.clamp(min_lhs, max_allowed_lhs).round() as u32;
+        let w_rhs = usable.saturating_sub(w_lhs);
+        (w_lhs, w_rhs, w_tag)
+    } else {
+        let w_side = w_tag;
+        let w_mid = total.saturating_sub(w_side * 2);
+        (w_side, w_mid, w_side)
+    };
+
+    let mut out = String::with_capacity(2048);
+    out.push_str("<w:tbl><w:tblPr>");
+    out.push_str("<w:tblStyle w:val=\"TableNormal\"/>");
+    out.push_str(&format!("<w:tblW w:w=\"{total}\" w:type=\"dxa\"/>"));
+    out.push_str(concat!(
+        "<w:tblBorders>",
+        "<w:top w:val=\"nil\"/>",
+        "<w:left w:val=\"nil\"/>",
+        "<w:bottom w:val=\"nil\"/>",
+        "<w:right w:val=\"nil\"/>",
+        "<w:insideH w:val=\"nil\"/>",
+        "<w:insideV w:val=\"nil\"/>",
+        "</w:tblBorders>",
+        "<w:tblLayout w:type=\"fixed\"/>",
+        "<w:tblCellMar>",
+        "<w:top w:w=\"40\" w:type=\"dxa\"/>",
+        "<w:left w:w=\"0\" w:type=\"dxa\"/>",
+        "<w:bottom w:w=\"40\" w:type=\"dxa\"/>",
+        "<w:right w:w=\"0\" w:type=\"dxa\"/>",
+        "</w:tblCellMar>",
+        "<w:tblLook w:val=\"0000\" w:firstRow=\"0\" w:lastRow=\"0\" w:firstColumn=\"0\" w:lastColumn=\"0\" w:noHBand=\"1\" w:noVBand=\"1\"/>",
+    ));
+    out.push_str(PAPYRUS_EQ_TBL_CAPTION);
+    out.push_str("</w:tblPr>");
+    out.push_str(&format!(
+        "<w:tblGrid><w:gridCol w:w=\"{w0}\"/><w:gridCol w:w=\"{w1}\"/><w:gridCol w:w=\"{w2}\"/></w:tblGrid>"
+    ));
+
+    let mut slot = 0usize;
+    let row_count = eq.rows.len();
+    for (row_idx, row) in eq.rows.iter().enumerate() {
+        let keep_next = if row_idx + 1 < row_count {
+            "<w:keepNext/>"
+        } else {
+            ""
+        };
+        out.push_str("<w:tr><w:trPr><w:cantSplit/></w:trPr>");
+        if eq.is_aligned {
+            // Col 0: right-aligned LHS with slight right margin (`55 dxa`) matching `\thickmuskip`.
+            out.push_str(&format!(
+                "<w:tc><w:tcPr><w:tcW w:w=\"{w0}\" w:type=\"dxa\"/>\
+                 <w:tcMar><w:right w:w=\"55\" w:type=\"dxa\"/></w:tcMar>\
+                 <w:vAlign w:val=\"center\"/></w:tcPr>\
+                 <w:p><w:pPr>{keep_next}<w:spacing w:before=\"30\" w:after=\"30\"/><w:jc w:val=\"right\"/></w:pPr>"
+            ));
+            if row.has_lhs {
+                out.push_str(&with_omath_jc(&omaths[slot], "right"));
+                slot += 1;
+            }
+            out.push_str("</w:p></w:tc>");
+
+            // Col 1: left-aligned RHS.
+            out.push_str(&format!(
+                "<w:tc><w:tcPr><w:tcW w:w=\"{w1}\" w:type=\"dxa\"/>\
+                 <w:vAlign w:val=\"center\"/></w:tcPr>\
+                 <w:p><w:pPr>{keep_next}<w:spacing w:before=\"30\" w:after=\"30\"/><w:jc w:val=\"left\"/></w:pPr>"
+            ));
+            if row.has_rhs {
+                out.push_str(&with_omath_jc(&omaths[slot], "left"));
+                slot += 1;
+            }
+            out.push_str("</w:p></w:tc>");
+        } else {
+            // Col 0: empty balancing spacer so Col 1 stays centered on the page.
+            out.push_str(&format!(
+                "<w:tc><w:tcPr><w:tcW w:w=\"{w0}\" w:type=\"dxa\"/><w:vAlign w:val=\"center\"/></w:tcPr>\
+                 <w:p><w:pPr>{keep_next}<w:spacing w:before=\"30\" w:after=\"30\"/></w:pPr></w:p></w:tc>"
+            ));
+            // Col 1: centered native OMML display equation.
+            out.push_str(&format!(
+                "<w:tc><w:tcPr><w:tcW w:w=\"{w1}\" w:type=\"dxa\"/><w:vAlign w:val=\"center\"/></w:tcPr>\
+                 <w:p><w:pPr>{keep_next}<w:spacing w:before=\"30\" w:after=\"30\"/><w:jc w:val=\"center\"/></w:pPr>"
+            ));
+            if row.has_rhs {
+                out.push_str(&with_omath_jc(&omaths[slot], "center"));
+                slot += 1;
+            }
+            out.push_str("</w:p></w:tc>");
+        }
+
+        // Col 2: flush-right equation number `(1)` / `(2)` / `(3)` (or empty on `\notag`).
+        out.push_str(&format!(
+            "<w:tc><w:tcPr><w:tcW w:w=\"{w2}\" w:type=\"dxa\"/><w:vAlign w:val=\"center\"/></w:tcPr>\
+             <w:p><w:pPr>{keep_next}<w:spacing w:before=\"30\" w:after=\"30\"/><w:jc w:val=\"right\"/></w:pPr>"
+        ));
+        if let Some(tag) = &row.tag {
+            out.push_str(&format!("<w:r><w:t>{}</w:t></w:r>", escape_xml_text(tag)));
+        }
+        out.push_str("</w:p></w:tc></w:tr>");
+    }
+    out.push_str("</w:tbl>");
     out
 }
 
@@ -985,7 +1301,7 @@ mod tests {
             "<w:tc><w:p><w:r><w:t>现代无衬线（Segoe UI）</w:t></w:r></w:p></w:tc></w:tr>",
             "</w:tbl>",
         );
-        let out = polish_document_xml(doc);
+        let out = polish_document_xml(doc, &[]);
         assert_eq!(out.matches("<w:cantSplit/>").count(), 2);
         assert_eq!(out.matches("<w:tblBorders>").count(), 1);
         assert_eq!(out.matches("<w:tblCellMar>").count(), 1);
@@ -1004,18 +1320,140 @@ mod tests {
             "content-heavy column 3 should receive generous width: {cols:?}"
         );
         // Idempotent on second pass.
-        assert_eq!(polish_document_xml(&out), out);
+        assert_eq!(polish_document_xml(&out, &[]), out);
+
+        // Self-closing `<w:tcPr />` must never duplicate `<w:tcPr>`, and `<w:pStyle>` stays first.
+        let sc_doc = concat!(
+            "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"4500\"/><w:gridCol w:w=\"4500\"/></w:tblGrid>",
+            "<w:tr><w:tc><w:tcPr /><w:p><w:pPr><w:pStyle w:val=\"Compact\"/></w:pPr><w:r><w:t>A</w:t></w:r></w:p></w:tc>",
+            "<w:tc><w:tcPr/><w:p><w:r><w:t>B</w:t></w:r></w:p></w:tc></w:tr></w:tbl>",
+        );
+        let sc_out = polish_document_xml(sc_doc, &[]);
+        assert!(!sc_out.contains("<w:tcPr />") && !sc_out.contains("<w:tcPr/>"));
+        assert!(sc_out.contains("<w:pPr><w:pStyle w:val=\"Compact\"/>"));
 
         let styles = concat!(
             "<w:docDefaults><w:rPrDefault><w:rPr>",
             "<w:rFonts w:asciiTheme=\"minorHAnsi\" w:eastAsiaTheme=\"minorEastAsia\" w:hAnsiTheme=\"minorHAnsi\" />",
             "<w:lang w:val=\"en-US\" w:eastAsia=\"zh-CN\" />",
             "</w:rPr></w:rPrDefault></w:docDefaults>",
+            "<w:style w:type=\"table\" w:styleId=\"Table\"><w:tblPr/></w:style>",
         );
         let out_styles = polish_styles_xml(styles);
         assert!(out_styles.contains("<w:rFonts w:eastAsia=\"Microsoft YaHei\""));
         assert!(!out_styles.contains("w:eastAsiaTheme="));
         assert!(out_styles.contains("<w:lang w:val=\"en-US\" w:eastAsia=\"zh-CN\" />"));
+        assert!(
+            out_styles.find("<w:sz w:val=\"21\"/>").unwrap()
+                < out_styles.find("<w:tblPr/>").unwrap(),
+            "CT_Style requires <w:rPr> before <w:tblPr>"
+        );
         assert_eq!(polish_styles_xml(&out_styles), out_styles);
+    }
+
+    #[test]
+    fn equation_blocks_preserve_native_omml_and_right_aligned_tags() {
+        let doc = concat!(
+            "<w:body>",
+            "<w:p><w:r><w:t>PAPYRUSEQBLOCK0START</w:t></w:r></w:p>",
+            "<w:p><m:oMathPara><m:oMath><m:r><m:t>E=mc^2</m:t></m:r></m:oMath></m:oMathPara></w:p>",
+            "<w:p><w:r><w:t>PAPYRUSEQBLOCK0END</w:t></w:r></w:p>",
+            "<w:p><w:r><w:t>PAPYRUSEQBLOCK1START</w:t></w:r></w:p>",
+            "<w:p><m:oMathPara><m:oMath><m:r><m:t>f(x)</m:t></m:r></m:oMath></m:oMathPara></w:p>",
+            "<w:p><m:oMathPara><m:oMath><m:r><m:t>=x^2</m:t></m:r></m:oMath></m:oMathPara></w:p>",
+            "<w:p><m:oMathPara><m:oMath><m:r><m:t>=g(x)</m:t></m:r></m:oMath></m:oMathPara></w:p>",
+            "<w:p><w:r><w:t>PAPYRUSEQBLOCK1END</w:t></w:r></w:p>",
+            "</w:body>",
+        );
+        let eqs = vec![
+            DocxEquationBlock {
+                start_marker: "PAPYRUSEQBLOCK0START".to_owned(),
+                end_marker: "PAPYRUSEQBLOCK0END".to_owned(),
+                is_aligned: false,
+                rows: vec![DocxEquationRowMeta {
+                    has_lhs: false,
+                    has_rhs: true,
+                    tag: Some("(1)".to_owned()),
+                    est_lhs_dxa: 0.0,
+                    est_rhs_dxa: 1800.0,
+                }],
+            },
+            DocxEquationBlock {
+                start_marker: "PAPYRUSEQBLOCK1START".to_owned(),
+                end_marker: "PAPYRUSEQBLOCK1END".to_owned(),
+                is_aligned: true,
+                rows: vec![
+                    DocxEquationRowMeta {
+                        has_lhs: true,
+                        has_rhs: true,
+                        tag: Some("(2)".to_owned()),
+                        est_lhs_dxa: 600.0,
+                        est_rhs_dxa: 1200.0,
+                    },
+                    DocxEquationRowMeta {
+                        has_lhs: false,
+                        has_rhs: true,
+                        tag: None,
+                        est_lhs_dxa: 0.0,
+                        est_rhs_dxa: 1200.0,
+                    },
+                ],
+            },
+        ];
+        let out = polish_document_xml(doc, &eqs);
+        assert!(!out.contains("PAPYRUSEQBLOCK0START"));
+        assert!(!out.contains("PAPYRUSEQBLOCK1END"));
+        assert_eq!(out.matches("<m:oMath>").count(), 4);
+        assert!(out.contains("<w:t>(1)</w:t>"));
+        assert!(out.contains("<w:t>(2)</w:t>"));
+        assert!(out.contains(PAPYRUS_EQ_TBL_CAPTION));
+        // Second pass must leave equation tables untouched (no borders injected).
+        let pass2 = polish_document_xml(&out, &[]);
+        assert_eq!(pass2, out);
+        assert!(!pass2.contains("w:color=\"9AA5B4\""));
+    }
+
+    #[test]
+    fn calibrated_table_columns_prevent_cjk_orphan_and_mixed_paren_split() {
+        let doc = concat!(
+            "<w:tbl><w:tblPr/><w:tblGrid>",
+            "<w:gridCol w:w=\"1800\"/><w:gridCol w:w=\"1800\"/><w:gridCol w:w=\"1800\"/>",
+            "<w:gridCol w:w=\"1800\"/><w:gridCol w:w=\"1800\"/></w:tblGrid>",
+            "<w:tr><w:trPr><w:tblHeader w:val=\"on\"/></w:trPr>",
+            "<w:tc><w:p><w:r><w:t>主题名称</w:t></w:r></w:p></w:tc>",
+            "<w:tc><w:p><w:r><w:t>适用场景</w:t></w:r></w:p></w:tc>",
+            "<w:tc><w:p><w:r><w:t>纸面底色</w:t></w:r></w:p></w:tc>",
+            "<w:tc><w:p><w:r><w:t>表格样式</w:t></w:r></w:p></w:tc>",
+            "<w:tc><w:p><w:r><w:t>字体气质</w:t></w:r></w:p></w:tc></w:tr>",
+            "<w:tr>",
+            "<w:tc><w:p><w:r><w:t>Papyrus TeX 浅色</w:t></w:r></w:p></w:tc>",
+            "<w:tc><w:p><w:r><w:t>技术文档与日常笔记</w:t></w:r></w:p></w:tc>",
+            "<w:tc><w:p><w:r><w:rPr><w:rStyle w:val=\"VerbatimChar\"/></w:rPr><w:t>#FFFFFF</w:t></w:r><w:r><w:t> / </w:t></w:r><w:r><w:rPr><w:rStyle w:val=\"VerbatimChar\"/></w:rPr><w:t>#FAFAFA</w:t></w:r></w:p></w:tc>",
+            "<w:tc><w:p><w:r><w:t>学术三线表</w:t></w:r></w:p></w:tc>",
+            "<w:tc><w:p><w:r><w:t>现代无衬线（Segoe UI）</w:t></w:r></w:p></w:tc></w:tr>",
+            "<w:tr>",
+            "<w:tc><w:p><w:r><w:t>Papyrus TeX 浅灰</w:t></w:r></w:p></w:tc>",
+            "<w:tc><w:p><w:r><w:t>学术论文与长文</w:t></w:r></w:p></w:tc>",
+            "<w:tc><w:p><w:r><w:t>#F5F6F8 / #ECEEF2</w:t></w:r></w:p></w:tc>",
+            "<w:tc><w:p><w:r><w:t>学术三线表</w:t></w:r></w:p></w:tc>",
+            "<w:tc><w:p><w:r><w:t>书卷衬线（思源宋体 / Times）</w:t></w:r></w:p></w:tc></w:tr>",
+            "</w:tbl>",
+        );
+        let out = polish_document_xml(doc, &[]);
+        let cols: Vec<u32> = out
+            .split("<w:gridCol w:w=\"")
+            .skip(1)
+            .map(|s| s.split('"').next().unwrap().parse::<u32>().unwrap())
+            .collect();
+        assert_eq!(cols.len(), 5);
+        assert!(
+            cols[0] >= 1780,
+            "col 0 must fit 'Papyrus TeX 浅色' on 1 line without trailing CJK orphan: {cols:?}"
+        );
+        assert!(
+            cols[4] >= 2460,
+            "col 4 must fit '现代无衬线（Segoe UI）' on 1 line cleanly: {cols:?}"
+        );
+        assert_eq!(cols.iter().sum::<u32>(), 9000);
     }
 }
