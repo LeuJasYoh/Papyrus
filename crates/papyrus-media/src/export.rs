@@ -222,6 +222,26 @@ pub fn pandoc_cancellable_with_program(
     cancel: &AtomicBool,
     timeout: Duration,
 ) -> io::Result<()> {
+    pandoc_with_options_cancellable(
+        source,
+        target,
+        dir,
+        program,
+        &papyrus_config::DialectOptions::default(),
+        cancel,
+        timeout,
+    )
+}
+
+pub fn pandoc_with_options_cancellable(
+    source: &str,
+    target: &Path,
+    dir: Option<&Path>,
+    program: Option<&str>,
+    dialect: &papyrus_config::DialectOptions,
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> io::Result<()> {
     if cancel.load(Ordering::Acquire) {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
@@ -265,19 +285,15 @@ pub fn pandoc_cancellable_with_program(
     // Absolute paths keep temporary file arguments from looking like options.
     // On Windows, strip the `\\?\` verbatim prefix from standard drive paths so
     // external tools (including Pandoc and shell wrappers) accept the paths.
-    let parent = fs::canonicalize(parent)?;
-    #[cfg(windows)]
-    let parent = {
-        let s = parent.to_string_lossy();
-        if let Some(stripped) = s.strip_prefix(r"\\?\")
-            && !stripped.starts_with("UNC\\")
-            && stripped.len() < 240
-        {
-            std::path::PathBuf::from(stripped)
-        } else {
-            parent
-        }
-    };
+    let parent = crate::pandoc::strip_windows_verbatim(&fs::canonicalize(parent)?);
+
+    let prepared = crate::pandoc::prepare_markdown(source, format, dir, dialect, &parent)?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "export canceled",
+        ));
+    }
 
     let input_tmp = tempfile::Builder::new()
         .prefix(".papyrus-pandoc-in-")
@@ -289,7 +305,7 @@ pub fn pandoc_cancellable_with_program(
         .suffix(&format!(".{extension}"))
         .tempfile_in(&parent)?
         .into_temp_path();
-    fs::write(&input_tmp, source)?;
+    fs::write(&input_tmp, &prepared.markdown)?;
     let exe = program
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -300,11 +316,27 @@ pub fn pandoc_cancellable_with_program(
         .arg(format!("--to={format}"))
         .arg(format!("--output={}", output_tmp.display()))
         .arg(&*input_tmp);
-    if format == "html" {
+    if matches!(format, "html" | "latex" | "rtf") {
         command.arg("--standalone");
     }
+    let mut resource_paths = Vec::new();
+    if let Some(ref asset_dir) = prepared.asset_dir {
+        resource_paths.push(
+            crate::pandoc::strip_windows_verbatim(asset_dir.path())
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
     if let Some(dir) = dir {
+        let clean_dir = fs::canonicalize(dir)
+            .map(|p| crate::pandoc::strip_windows_verbatim(&p))
+            .unwrap_or_else(|_| dir.to_path_buf());
+        resource_paths.push(clean_dir.to_string_lossy().into_owned());
         command.current_dir(dir);
+    }
+    if !resource_paths.is_empty() {
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        command.arg(format!("--resource-path={}", resource_paths.join(sep)));
     }
     let mut child = command
         .stdin(Stdio::null())

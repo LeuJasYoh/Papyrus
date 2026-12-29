@@ -1,0 +1,1464 @@
+// Copyright (c) 2026 LeuJasYoh and Papyrus contributors
+// SPDX-License-Identifier: MIT
+
+//! Structured Markdown preprocessor for Pandoc exports (DOCX, EPUB, ODT, LaTeX, HTML, etc.).
+//!
+//! Uses `pulldown_cmark` UTF-8 byte offsets and Papyrus's own math/Mermaid/SVG/HTML-table
+//! pipelines rather than fragile global regexes so code spans, code blocks, and escaped
+//! text are never corrupted. Generated PNG assets live in an isolated RAII `TempDir`
+//! cleaned up automatically on success, error, cancellation, timeout, or panic.
+
+use std::collections::HashSet;
+use std::fs;
+use std::io::{self, Cursor, Read};
+use std::ops::Range;
+use std::path::{Component, Path, PathBuf};
+
+use image::ImageFormat;
+use pulldown_cmark::{Alignment, BlockQuoteKind, CodeBlockKind, Event, Tag, TagEnd};
+
+/// Preprocessed Markdown source plus an optional RAII temporary asset directory
+/// containing rasterized Mermaid diagrams, SVGs, and fallback math PNGs.
+pub(crate) struct PreparedPandoc {
+    pub(crate) markdown: String,
+    pub(crate) asset_dir: Option<tempfile::TempDir>,
+}
+
+struct AssetSink<'a> {
+    scratch_parent: &'a Path,
+    dir: Option<tempfile::TempDir>,
+    counter: usize,
+}
+
+impl<'a> AssetSink<'a> {
+    fn new(scratch_parent: &'a Path) -> Self {
+        Self {
+            scratch_parent,
+            dir: None,
+            counter: 0,
+        }
+    }
+
+    fn ensure_dir(&mut self) -> io::Result<&Path> {
+        if self.dir.is_none() {
+            let td = tempfile::Builder::new()
+                .prefix(".papyrus-pandoc-assets-")
+                .tempdir_in(self.scratch_parent)?;
+            self.dir = Some(td);
+        }
+        Ok(self.dir.as_ref().expect("tempdir initialized").path())
+    }
+
+    fn write_png(&mut self, prefix: &str, rgba: &image::RgbaImage) -> io::Result<String> {
+        self.counter += 1;
+        let name = format!("papyrus-{prefix}-{}.png", self.counter);
+        let dir = self.ensure_dir()?;
+        let mut buf = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(rgba.clone())
+            .write_to(&mut buf, ImageFormat::Png)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        fs::write(dir.join(&name), buf.into_inner())?;
+        Ok(name)
+    }
+
+    fn into_dir(self) -> Option<tempfile::TempDir> {
+        self.dir
+    }
+}
+
+/// Strip the Windows `\\?\` verbatim prefix from standard drive paths so
+/// Pandoc `--resource-path` and CLI arguments accept them cleanly.
+pub(crate) fn strip_windows_verbatim(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\")
+            && !stripped.starts_with("UNC\\")
+            && stripped.len() < 240
+        {
+            return PathBuf::from(stripped);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Preprocess `source` into Pandoc-ready Markdown and an isolated RAII asset directory.
+pub(crate) fn prepare_markdown(
+    source: &str,
+    target_format: &str,
+    doc_dir: Option<&Path>,
+    dialect: &papyrus_config::DialectOptions,
+    scratch_parent: &Path,
+) -> io::Result<PreparedPandoc> {
+    let options = papyrus_markdown::options_from_dialect(dialect);
+    let norm = papyrus_markdown::math_input::input(source, options, dialect);
+    let raw_events: Vec<(Event<'_>, Range<usize>)> =
+        papyrus_markdown::math_input::events_with_offsets(source, &norm, options, dialect)
+            .collect();
+
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    let mut assets = AssetSink::new(scratch_parent);
+    let canonical_doc_dir = doc_dir.and_then(|d| fs::canonicalize(d).ok());
+
+    let mut idx = 0usize;
+    let mut code_depth = 0usize;
+    let mut metadata_depth = 0usize;
+    let mut link_depth = 0usize;
+    let mut image_depth = 0usize;
+
+    while idx < raw_events.len() {
+        let (ref event, ref range) = raw_events[idx];
+        match event {
+            Event::Start(Tag::MetadataBlock(_)) => {
+                metadata_depth += 1;
+                idx += 1;
+            }
+            Event::End(TagEnd::MetadataBlock(_)) => {
+                metadata_depth = metadata_depth.saturating_sub(1);
+                idx += 1;
+            }
+            Event::Start(Tag::Link { .. }) => {
+                link_depth += 1;
+                idx += 1;
+            }
+            Event::End(TagEnd::Link) => {
+                link_depth = link_depth.saturating_sub(1);
+                idx += 1;
+            }
+            Event::Start(Tag::BlockQuote(Some(kind))) => {
+                if let Some(alert_edit) = rewrite_gfm_alert_header(source, range.clone(), *kind) {
+                    edits.push(alert_edit);
+                }
+                idx += 1;
+            }
+            Event::Start(Tag::Paragraph) => {
+                // CommonMark parses single-line `<svg>...</svg>` as a paragraph of inline HTML.
+                if let Some(raw_para) = source.get(range.clone())
+                    && crate::rich::has_standalone_svg_wrapper(raw_para)
+                {
+                    let end_idx = find_matching_end(&raw_events, idx, |e| {
+                        matches!(e, Event::End(TagEnd::Paragraph))
+                    });
+                    if crate::rich::is_standalone_svg(raw_para)
+                        && let Some((rgba, _)) =
+                            crate::rich::standalone_svg_at_density(raw_para, 2.0)
+                        && let Ok(name) = assets.write_png("svg", &rgba)
+                    {
+                        let prefix = line_container_prefix(source, range.start);
+                        edits.push((range.clone(), format!("{prefix}![SVG 图形]({name})")));
+                    } else {
+                        let fenced = fence_safe_text(raw_para);
+                        edits.push((range.clone(), fenced));
+                    }
+                    idx = end_idx + 1;
+                    continue;
+                }
+                idx += 1;
+            }
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
+                let block_range = range.clone();
+                let info_str = info.as_ref().to_owned();
+                let end_idx = find_matching_end(&raw_events, idx, |e| {
+                    matches!(e, Event::End(TagEnd::CodeBlock))
+                });
+                let mut body = String::new();
+                for (ev, _) in &raw_events[idx + 1..end_idx] {
+                    if let Event::Text(t) = ev {
+                        body.push_str(t);
+                    }
+                }
+                if let Some(rich_kind) = crate::rich::fenced(&info_str, dialect) {
+                    let prefix = line_container_prefix(source, block_range.start);
+                    match rich_kind {
+                        crate::rich::Kind::Mermaid => {
+                            if let Some((rgba, _)) =
+                                crate::rich::diagram_preview_at_density(&body, false, 2.0)
+                                && let Ok(name) = assets.write_png("mermaid", &rgba)
+                            {
+                                edits.push((
+                                    block_range,
+                                    format!("{prefix}![Mermaid 图表]({name})"),
+                                ));
+                            }
+                        }
+                        crate::rich::Kind::Svg => {
+                            if let Some((rgba, _)) =
+                                crate::rich::standalone_svg_at_density(&body, 2.0)
+                                && let Ok(name) = assets.write_png("svg", &rgba)
+                            {
+                                edits.push((block_range, format!("{prefix}![SVG 图形]({name})")));
+                            }
+                        }
+                        crate::rich::Kind::Display => {
+                            if papyrus_markdown::macro_only_names(&body).is_some() {
+                                edits.push((block_range, String::new()));
+                            } else if let Some(replacement) = format_math_for_pandoc(
+                                &body,
+                                true,
+                                target_format,
+                                &prefix,
+                                &mut assets,
+                            ) {
+                                edits.push((block_range, replacement));
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if let Some(norm_edit) =
+                    normalize_fenced_lang_header(source, block_range, &info_str)
+                {
+                    edits.push(norm_edit);
+                }
+                idx = end_idx + 1;
+            }
+            Event::Start(Tag::CodeBlock(_)) => {
+                code_depth += 1;
+                idx += 1;
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                code_depth = code_depth.saturating_sub(1);
+                idx += 1;
+            }
+            Event::DisplayMath(expanded) if code_depth == 0 && metadata_depth == 0 => {
+                if papyrus_markdown::macro_only_names(expanded).is_some() {
+                    edits.push((range.clone(), String::new()));
+                } else {
+                    let prefix = line_container_prefix(source, range.start);
+                    if let Some(replacement) =
+                        format_math_for_pandoc(expanded, true, target_format, &prefix, &mut assets)
+                    {
+                        edits.push((range.clone(), replacement));
+                    }
+                }
+                idx += 1;
+            }
+            Event::InlineMath(expanded) if code_depth == 0 && metadata_depth == 0 => {
+                if dialect.enable_inline_math
+                    && let Some(replacement) =
+                        format_math_for_pandoc(expanded, false, target_format, "", &mut assets)
+                {
+                    edits.push((range.clone(), replacement));
+                }
+                idx += 1;
+            }
+            Event::Start(Tag::HtmlBlock) if code_depth == 0 && metadata_depth == 0 => {
+                let block_range = range.clone();
+                let end_idx = find_matching_end(&raw_events, idx, |e| {
+                    matches!(e, Event::End(TagEnd::HtmlBlock))
+                });
+                let mut raw = String::new();
+                for (ev, _) in &raw_events[idx + 1..end_idx] {
+                    if let Event::Html(part) | Event::Text(part) = ev {
+                        raw.push_str(part);
+                    }
+                }
+                let prefix = line_container_prefix(source, block_range.start);
+                if crate::rich::is_standalone_svg(&raw) {
+                    if let Some((rgba, _)) = crate::rich::standalone_svg_at_density(&raw, 2.0)
+                        && let Ok(name) = assets.write_png("svg", &rgba)
+                    {
+                        edits.push((block_range, format!("{prefix}![SVG 图形]({name})\n")));
+                    }
+                } else if crate::rich::has_standalone_svg_wrapper(&raw)
+                    || papyrus_markdown::html_block::is_svg_html_block(&raw)
+                {
+                    edits.push((block_range, fence_safe_text(&raw)));
+                } else if target_format != "html"
+                    && let Some(html_table) =
+                        papyrus_markdown::html_block::parse_static_html_table(&raw)
+                    && let Some(grid_md) = html_table_to_pandoc_grid(&html_table, &prefix)
+                {
+                    edits.push((block_range, grid_md));
+                } else if contains_unsafe_active_html(&raw) {
+                    edits.push((block_range, String::new()));
+                }
+                idx = end_idx + 1;
+            }
+            Event::InlineHtml(raw) if code_depth == 0 && metadata_depth == 0 => {
+                if papyrus_markdown::html_block::is_svg_html_block(raw) {
+                    let start_byte = range.start;
+                    let mut end_byte = range.end;
+                    let mut svg_buf = raw.to_string();
+                    let trimmed_end = raw.trim_end();
+                    let mut closed = trimmed_end.ends_with("/>")
+                        || trimmed_end.len().checked_sub(6).is_some_and(|s| {
+                            trimmed_end.as_bytes()[s..].eq_ignore_ascii_case(b"</svg>")
+                        });
+                    let mut svg_depth = usize::from(!closed);
+                    let mut j = idx + 1;
+                    while svg_depth > 0 && j < raw_events.len() {
+                        match &raw_events[j].0 {
+                            Event::InlineHtml(part) | Event::Html(part) => {
+                                if svg_buf.len() + part.len() <= 65_536 {
+                                    svg_buf.push_str(part);
+                                    end_byte = raw_events[j].1.end;
+                                    if papyrus_markdown::html_block::is_svg_html_block(part)
+                                        && !part.trim_end().ends_with("/>")
+                                    {
+                                        svg_depth += 1;
+                                    } else if part.trim().eq_ignore_ascii_case("</svg>") {
+                                        svg_depth = svg_depth.saturating_sub(1);
+                                        if svg_depth == 0 {
+                                            closed = true;
+                                        }
+                                    }
+                                    j += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            Event::Text(part) if svg_buf.len() + part.len() <= 65_536 => {
+                                svg_buf.push_str(part);
+                                end_byte = raw_events[j].1.end;
+                                j += 1;
+                            }
+                            Event::SoftBreak if svg_buf.len() < 65_536 => {
+                                svg_buf.push('\n');
+                                end_byte = raw_events[j].1.end;
+                                j += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    if closed
+                        && crate::rich::is_standalone_svg(&svg_buf)
+                        && let Some((rgba, (_, h))) =
+                            crate::rich::standalone_svg_at_density(&svg_buf, 2.0)
+                        && let Ok(name) = assets.write_png("inlinesvg", &rgba)
+                    {
+                        let height_attr = if h <= 36.0 { "{height=1.2em}" } else { "" };
+                        edits.push((start_byte..end_byte, format!("![SVG]({name}){height_attr}")));
+                    } else if contains_unsafe_active_html(&svg_buf) {
+                        edits.push((start_byte..end_byte, String::new()));
+                    }
+                    idx = j;
+                    continue;
+                } else if contains_unsafe_active_html(raw) {
+                    edits.push((range.clone(), String::new()));
+                }
+                idx += 1;
+            }
+            Event::Start(Tag::Image { dest_url, .. }) if code_depth == 0 && metadata_depth == 0 => {
+                let img_range = range.clone();
+                let dest = dest_url.as_ref().to_owned();
+                let end_idx =
+                    find_matching_end(&raw_events, idx, |e| matches!(e, Event::End(TagEnd::Image)));
+                let mut alt = String::new();
+                for (ev, _) in &raw_events[idx + 1..end_idx] {
+                    if let Event::Text(t) | Event::Code(t) = ev {
+                        alt.push_str(t);
+                    }
+                }
+                if let Some(replacement) = rewrite_image_for_pandoc(
+                    &dest,
+                    &alt,
+                    doc_dir,
+                    canonical_doc_dir.as_deref(),
+                    &mut assets,
+                ) {
+                    edits.push((img_range, replacement));
+                }
+                image_depth += 1;
+                idx = end_idx + 1;
+                image_depth = image_depth.saturating_sub(1);
+            }
+            Event::Text(_) if code_depth == 0 && metadata_depth == 0 && image_depth == 0 => {
+                // Coalesce contiguous verbatim text events so `[[target|alias]]`,
+                // `==highlight==`, and `:emoji:` spanning multiple events are handled intact.
+                let mut run_end_idx = idx;
+                let run_start = range.start;
+                let mut run_end = range.end;
+                while run_end_idx + 1 < raw_events.len() {
+                    if let (Event::Text(_), next_r) = &raw_events[run_end_idx + 1]
+                        && next_r.start == run_end
+                    {
+                        run_end = next_r.end;
+                        run_end_idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(raw_slice) = source.get(run_start..run_end)
+                    && let Some(rewritten) =
+                        rewrite_prose_extensions(raw_slice, dialect, link_depth > 0)
+                {
+                    edits.push((run_start..run_end, rewritten));
+                }
+                idx = run_end_idx + 1;
+            }
+            _ => {
+                idx += 1;
+            }
+        }
+    }
+
+    let markdown = apply_non_overlapping_edits(source, edits);
+    Ok(PreparedPandoc {
+        markdown,
+        asset_dir: assets.into_dir(),
+    })
+}
+
+fn find_matching_end(
+    events: &[(Event<'_>, Range<usize>)],
+    start_idx: usize,
+    is_target_end: impl Fn(&Event<'_>) -> bool,
+) -> usize {
+    let mut depth = 1usize;
+    let mut i = start_idx + 1;
+    while i < events.len() {
+        match &events[i].0 {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && is_target_end(&events[i].0) {
+                    return i;
+                }
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    events.len().saturating_sub(1)
+}
+
+/// Apply sorted, non-overlapping byte-range edits onto `source`.
+fn apply_non_overlapping_edits(source: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
+    if edits.is_empty() {
+        return source.to_owned();
+    }
+    edits.sort_by(|a, b| a.0.start.cmp(&b.0.start).then(b.0.end.cmp(&a.0.end)));
+    let mut out = String::with_capacity(source.len() + 256);
+    let mut cursor = 0usize;
+    for (range, replacement) in edits {
+        if range.start < cursor
+            || range.end > source.len()
+            || !source.is_char_boundary(range.start)
+            || !source.is_char_boundary(range.end)
+        {
+            continue;
+        }
+        out.push_str(&source[cursor..range.start]);
+        out.push_str(&replacement);
+        cursor = range.end;
+    }
+    out.push_str(&source[cursor..]);
+    out
+}
+
+/// Extract leading blockquote/list indentation before `offset` on its line so
+/// replaced block elements stay properly nested inside quotes or lists.
+fn line_container_prefix(source: &str, offset: usize) -> String {
+    let line_start = source[..offset].rfind('\n').map_or(0, |i| i + 1);
+    let before = &source[line_start..offset];
+    if before.chars().all(|c| matches!(c, ' ' | '\t' | '>')) {
+        before.to_owned()
+    } else {
+        String::new()
+    }
+}
+
+/// Normalize fenced code block language aliases (`rs` -> `rust`, `ts` -> `typescript`,
+/// `py` -> `python`, `pwsh` -> `powershell`, `{.rust}` -> `rust`, etc.) so Pandoc's
+/// Skylighting highlights all Papyrus-supported languages.
+fn normalize_fenced_lang_header(
+    source: &str,
+    block_range: Range<usize>,
+    info: &str,
+) -> Option<(Range<usize>, String)> {
+    let lang = papyrus_typeset::highlight::Language::from_info(info);
+    let pandoc_name = lang.pandoc_name()?;
+    let block_slice = source.get(block_range.clone())?;
+    let first_line_end = block_slice.find('\n').unwrap_or(block_slice.len());
+    let first_line = &block_slice[..first_line_end];
+    let trimmed_line = first_line.trim_end_matches('\r');
+    let fence_start = trimmed_line.find(['`', '~'])?;
+    let fence_char = trimmed_line.as_bytes()[fence_start];
+    let mut fence_end = fence_start;
+    while fence_end < trimmed_line.len() && trimmed_line.as_bytes()[fence_end] == fence_char {
+        fence_end += 1;
+    }
+    let current_info = trimmed_line[fence_end..].trim();
+    if current_info.eq_ignore_ascii_case(pandoc_name) {
+        return None;
+    }
+    let cr = if first_line.ends_with('\r') { "\r" } else { "" };
+    let replacement = format!("{}{pandoc_name}{cr}", &trimmed_line[..fence_end]);
+    Some((
+        block_range.start..block_range.start + first_line_end,
+        replacement,
+    ))
+}
+
+/// Rewrite GFM alert markers (`> [!NOTE]`) into clean bold headings inside the
+/// blockquote so Pandoc 2.x and 3.x render alert labels cleanly across DOCX/ODT/EPUB/LaTeX.
+fn rewrite_gfm_alert_header(
+    source: &str,
+    range: Range<usize>,
+    kind: BlockQuoteKind,
+) -> Option<(Range<usize>, String)> {
+    let slice = source.get(range.clone())?;
+    let marker = match kind {
+        BlockQuoteKind::Note => "[!NOTE]",
+        BlockQuoteKind::Tip => "[!TIP]",
+        BlockQuoteKind::Important => "[!IMPORTANT]",
+        BlockQuoteKind::Warning => "[!WARNING]",
+        BlockQuoteKind::Caution => "[!CAUTION]",
+    };
+    let label = match kind {
+        BlockQuoteKind::Note => "Note",
+        BlockQuoteKind::Tip => "Tip",
+        BlockQuoteKind::Important => "Important",
+        BlockQuoteKind::Warning => "Warning",
+        BlockQuoteKind::Caution => "Caution",
+    };
+    let first_line_end = slice.find('\n').unwrap_or(slice.len());
+    let first_line = &slice[..first_line_end];
+    let upper = first_line.to_ascii_uppercase();
+    let rel = upper.find(marker)?;
+    let abs_start = range.start + rel;
+    let abs_end = abs_start + marker.len();
+    Some((abs_start..abs_end, format!("**{label}**  ")))
+}
+
+/// Convert math expressions into Pandoc-native `$`/`$$` (preserving Word OMML and
+/// LaTeX editability), rewriting `\def` macro prefixes into `\providecommand` and
+/// falling back ONLY Pandoc-unsupported commands (e.g. mhchem `\ce`/`\pu`) to RaTeX PNG.
+fn format_math_for_pandoc(
+    expanded: &str,
+    display: bool,
+    target_format: &str,
+    prefix: &str,
+    assets: &mut AssetSink<'_>,
+) -> Option<String> {
+    let cleaned = rewrite_def_macros_to_providecommand(expanded);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return Some(String::new());
+    }
+
+    if target_format != "latex" && needs_math_image_fallback(trimmed) {
+        let kind = if display {
+            crate::rich::Kind::Display
+        } else {
+            crate::rich::Kind::Inline
+        };
+        if let Some(rgba) = crate::rich::render(kind, expanded, [25; 3])
+            && let Ok(name) = assets.write_png("math", &rgba)
+        {
+            return if display {
+                Some(format!("{prefix}![公式]({name})"))
+            } else {
+                Some(format!("![公式]({name}){{height=1.2em}}"))
+            };
+        }
+    }
+
+    if display {
+        if prefix.is_empty() {
+            Some(format!("$$\n{trimmed}\n$$"))
+        } else {
+            let indented = trimmed
+                .lines()
+                .map(|l| format!("{prefix}{l}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            Some(format!("{prefix}$$\n{indented}\n{prefix}$$"))
+        }
+    } else {
+        // Inline `$...$` in Pandoc must not start/end with whitespace or contain blank lines.
+        let one_line = trimmed.replace('\r', "").replace('\n', " ");
+        Some(format!("${}$", one_line.trim()))
+    }
+}
+
+/// Returns `true` for commands that Pandoc's `texmath` reader cannot convert to OMML
+/// (such as mhchem `\ce`/`\pu` or cancel strokes), triggering selective RaTeX PNG fallback.
+fn needs_math_image_fallback(latex: &str) -> bool {
+    const UNSUPPORTED: &[&str] = &[
+        r"\ce{",
+        r"\ce ",
+        r"\pu{",
+        r"\pu ",
+        r"\cancel{",
+        r"\bcancel{",
+        r"\xcancel{",
+        r"\sout{",
+        r"\xlongequal",
+        r"\xrightleftharpoons",
+        r"\xleftrightharpoons",
+    ];
+    UNSUPPORTED.iter().any(|needle| latex.contains(needle))
+}
+
+/// Rewrite `\def\name#1#2{body}` / `\gdef\name{body}` prefixes into Pandoc-compatible
+/// `\providecommand{\name}[2]{body}` so Pandoc's `+latex_macros` expands them natively
+/// into editable Word OMML.
+pub(crate) fn rewrite_def_macros_to_providecommand(latex: &str) -> String {
+    if !latex.contains(r"\def\") && !latex.contains(r"\def ") && !latex.contains(r"\gdef") {
+        return latex.to_owned();
+    }
+    let bytes = latex.as_bytes();
+    let mut out = String::with_capacity(latex.len() + 32);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest = &latex[i..];
+        let after_kw = if let Some(r) = rest.strip_prefix(r"\gdef") {
+            Some((5usize, r))
+        } else {
+            rest.strip_prefix(r"\def").map(|r| (4usize, r))
+        };
+        if let Some((kw_len, after)) = after_kw
+            && after
+                .as_bytes()
+                .first()
+                .is_some_and(|b| !b.is_ascii_alphabetic())
+            && let Some((rewritten, consumed)) = parse_def_to_providecommand(&latex[i + kw_len..])
+        {
+            out.push_str(&rewritten);
+            i += kw_len + consumed;
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn parse_def_to_providecommand(s: &str) -> Option<(String, usize)> {
+    let bytes = s.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    if bytes.get(pos) != Some(&b'\\') {
+        return None;
+    }
+    pos += 1;
+    let name_start = pos;
+    while pos < bytes.len() && bytes[pos].is_ascii_alphabetic() {
+        pos += 1;
+    }
+    if pos == name_start {
+        return None;
+    }
+    let name = &s[name_start..pos];
+    let mut max_arg = 0u8;
+    while pos < bytes.len() && bytes[pos] != b'{' {
+        if bytes[pos] == b'#' && pos + 1 < bytes.len() && bytes[pos + 1].is_ascii_digit() {
+            let d = bytes[pos + 1] - b'0';
+            max_arg = max_arg.max(d);
+            pos += 2;
+        } else if bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        } else {
+            return None;
+        }
+    }
+    if bytes.get(pos) != Some(&b'{') {
+        return None;
+    }
+    let body_start = pos + 1;
+    let mut depth = 1usize;
+    pos += 1;
+    while pos < bytes.len() && depth > 0 {
+        if bytes[pos] == b'\\' && pos + 1 < bytes.len() {
+            pos += 2;
+            continue;
+        }
+        if bytes[pos] == b'{' {
+            depth += 1;
+        } else if bytes[pos] == b'}' {
+            depth -= 1;
+        }
+        pos += 1;
+    }
+    if depth != 0 {
+        return None;
+    }
+    let body = &s[body_start..pos - 1];
+    let nargs = if max_arg > 0 {
+        format!("[{max_arg}]")
+    } else {
+        String::new()
+    };
+    Some((format!(r"\providecommand{{\{name}}}{nargs}{{{body}}}"), pos))
+}
+
+fn rewrite_image_for_pandoc(
+    dest: &str,
+    alt: &str,
+    doc_dir: Option<&Path>,
+    canonical_doc_dir: Option<&Path>,
+    assets: &mut AssetSink<'_>,
+) -> Option<String> {
+    let cleaned = dest
+        .chars()
+        .filter(|c| !c.is_ascii_control())
+        .collect::<String>();
+    let cleaned = cleaned.trim();
+    let lower = cleaned.to_ascii_lowercase();
+
+    // Never allow remote fetches, data URLs, absolute host paths, or parent-dir traversal.
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || cleaned.starts_with("//")
+        || lower.starts_with("data:")
+        || lower.starts_with("javascript:")
+        || lower.starts_with("file:")
+        || cleaned.starts_with('/')
+        || cleaned.starts_with('\\')
+        || (cleaned.len() >= 2
+            && cleaned.as_bytes()[0].is_ascii_alphabetic()
+            && cleaned.as_bytes()[1] == b':')
+        || Path::new(cleaned).components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        let label = if alt.trim().is_empty() {
+            "图片"
+        } else {
+            alt.trim()
+        };
+        return Some(format!("[图片: {label}]"));
+    }
+
+    let doc_dir = doc_dir?;
+    let decoded = percent_decode_simple(cleaned);
+    for candidate in [cleaned, decoded.as_str()] {
+        if candidate.is_empty()
+            || Path::new(candidate).components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+        {
+            continue;
+        }
+        let full = doc_dir.join(candidate);
+        let Ok(canon) = fs::canonicalize(&full) else {
+            continue;
+        };
+        if let Some(cbase) = canonical_doc_dir
+            && !canon.starts_with(cbase)
+        {
+            let label = if alt.trim().is_empty() {
+                "图片"
+            } else {
+                alt.trim()
+            };
+            return Some(format!("[图片: {label}]"));
+        }
+        let Ok(meta) = fs::metadata(&canon) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > 8 * 1024 * 1024 {
+            continue;
+        }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        if fs::File::open(&canon)
+            .and_then(|f| f.take(8 * 1024 * 1024 + 1).read_to_end(&mut bytes))
+            .is_err()
+        {
+            continue;
+        }
+        if crate::export::looks_like_svg(candidate, &bytes) {
+            if let Ok(rgba) = crate::export::rasterize_svg(
+                &bytes,
+                crate::export::MAX_SVG_EXPORT_SIDE,
+                crate::export::MAX_SVG_EXPORT_PIXELS,
+            ) && let Ok(name) = assets.write_png("local-svg", &rgba)
+            {
+                let safe_alt = alt.replace(['[', ']'], "");
+                return Some(format!("![{safe_alt}]({name})"));
+            }
+            let label = if alt.trim().is_empty() {
+                "SVG"
+            } else {
+                alt.trim()
+            };
+            return Some(format!("[图片: {label}]"));
+        }
+        break;
+    }
+    None
+}
+
+fn percent_decode_simple(text: &str) -> String {
+    fn hex(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+        {
+            out.push(h * 16 + l);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn contains_unsafe_active_html(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    for needle in [
+        "<script",
+        "<iframe",
+        "<object",
+        "<embed",
+        "<applet",
+        "<form",
+        "<meta",
+        "<base",
+        "javascript:",
+        "vbscript:",
+        "onerror=",
+        "onload=",
+        "onclick=",
+        "onmouseover=",
+        "onfocus=",
+    ] {
+        if lower.contains(needle) {
+            return true;
+        }
+    }
+    false
+}
+
+fn fence_safe_text(raw: &str) -> String {
+    let trimmed = raw.trim_end();
+    format!("~~~~text\n{trimmed}\n~~~~\n")
+}
+
+/// Rewrite Papyrus prose extensions (`[[target|alias]]`, `==highlight==`, `:emoji:`)
+/// strictly on plain prose runs outside code, math, HTML, and images.
+fn rewrite_prose_extensions(
+    text: &str,
+    dialect: &papyrus_config::DialectOptions,
+    inside_link: bool,
+) -> Option<String> {
+    let mut current = text.to_owned();
+    let mut changed = false;
+
+    if current.contains("[[") {
+        let mut out = String::with_capacity(current.len());
+        let mut rest = current.as_str();
+        let mut local_changed = false;
+        while let Some(open) = rest.find("[[") {
+            if open > 0 && rest.as_bytes()[open - 1] == b'!' {
+                out.push_str(&rest[..open + 2]);
+                rest = &rest[open + 2..];
+                continue;
+            }
+            let after_open = &rest[open + 2..];
+            let Some(close) = after_open.find("]]") else {
+                break;
+            };
+            let inner = &after_open[..close];
+            if inner.is_empty() || inner.contains('\n') || inner.contains('[') {
+                out.push_str(&rest[..open + 2]);
+                rest = after_open;
+                continue;
+            }
+            out.push_str(&rest[..open]);
+            let display = match inner.split_once('|') {
+                Some((_, alias)) if !alias.trim().is_empty() => alias.trim(),
+                Some((target, _)) => target.trim(),
+                None => inner.trim(),
+            };
+            out.push_str(display);
+            rest = &after_open[close + 2..];
+            local_changed = true;
+        }
+        if local_changed {
+            out.push_str(rest);
+            current = out;
+            changed = true;
+        }
+    }
+
+    if (dialect.enable_highlight && current.contains("==")) || current.contains(':') {
+        use papyrus_markdown::dialect_scan::{InlineExtKind, scan_text_extensions};
+        let matches = scan_text_extensions(&current, dialect, inside_link);
+        if !matches.is_empty() {
+            let mut out = String::with_capacity(current.len() + 16);
+            let mut cursor = 0usize;
+            let mut local_changed = false;
+            for m in matches {
+                match m.kind {
+                    InlineExtKind::Highlight => {
+                        out.push_str(&current[cursor..m.full.start]);
+                        out.push('[');
+                        out.push_str(&current[m.inner]);
+                        out.push_str("]{.mark}");
+                        cursor = m.full.end;
+                        local_changed = true;
+                    }
+                    InlineExtKind::Emoji(glyph) => {
+                        out.push_str(&current[cursor..m.full.start]);
+                        out.push_str(glyph);
+                        cursor = m.full.end;
+                        local_changed = true;
+                    }
+                    _ => {}
+                }
+            }
+            if local_changed {
+                out.push_str(&current[cursor..]);
+                current = out;
+                changed = true;
+            }
+        }
+    }
+
+    changed.then_some(current)
+}
+
+// ---------------------------------------------------------------------------
+// Static HTML <table> -> Pandoc grid_tables (preserves true colspan & rowspan!)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct GridCell {
+    lines: Vec<String>,
+    colspan: usize,
+    rowspan: usize,
+    is_header: bool,
+    align: Alignment,
+}
+
+#[derive(Clone)]
+enum Slot {
+    Origin(GridCell),
+    Covered {
+        origin_row: usize,
+        origin_col: usize,
+    },
+}
+
+/// Convert a parsed static HTML table into a Pandoc `grid_tables` block so
+/// DOCX (`w:gridSpan`/`w:vMerge`), ODT, EPUB, and LaTeX preserve true merged cells.
+pub(crate) fn html_table_to_pandoc_grid(
+    table: &papyrus_markdown::html_block::HtmlTable,
+    prefix: &str,
+) -> Option<String> {
+    if table.rows.is_empty() || table.rows.len() > 256 {
+        return None;
+    }
+    let mut raw: Vec<Vec<Option<Slot>>> = Vec::new();
+    for (r_idx, row) in table.rows.iter().enumerate() {
+        while raw.len() <= r_idx {
+            raw.push(Vec::new());
+        }
+        let mut c_idx = 0usize;
+        for cell in row {
+            while c_idx < raw[r_idx].len() && raw[r_idx][c_idx].is_some() {
+                c_idx += 1;
+            }
+            let cspan = cell.colspan.clamp(1, 32);
+            let rspan = cell.rowspan.clamp(1, 32);
+            if c_idx + cspan > 32 {
+                return None;
+            }
+            let mut actual_rspan = 0usize;
+            for dr in 0..rspan {
+                let tr = r_idx + dr;
+                if tr >= 256 {
+                    return None;
+                }
+                while raw.len() <= tr {
+                    raw.push(Vec::new());
+                }
+                if raw[tr].len() < c_idx + cspan {
+                    raw[tr].resize(c_idx + cspan, None);
+                }
+                if (0..cspan).any(|dc| raw[tr][c_idx + dc].is_some()) {
+                    break;
+                }
+                actual_rspan += 1;
+            }
+            let actual_rspan = actual_rspan.max(1);
+            let mut actual_cspan = 0usize;
+            for dc in 0..cspan {
+                if raw[r_idx][c_idx + dc].is_none() {
+                    actual_cspan += 1;
+                } else {
+                    break;
+                }
+            }
+            if actual_cspan == 0 {
+                continue;
+            }
+            let clean_lines: Vec<String> = cell
+                .text
+                .split('\n')
+                .map(|l| l.trim().replace('|', "\\|"))
+                .filter(|l| !l.is_empty())
+                .collect();
+            raw[r_idx][c_idx] = Some(Slot::Origin(GridCell {
+                lines: if clean_lines.is_empty() {
+                    vec![String::new()]
+                } else {
+                    clean_lines
+                },
+                colspan: actual_cspan,
+                rowspan: actual_rspan,
+                is_header: cell.is_header,
+                align: cell.align,
+            }));
+            for dr in 0..actual_rspan {
+                for dc in 0..actual_cspan {
+                    if dr == 0 && dc == 0 {
+                        continue;
+                    }
+                    raw[r_idx + dr][c_idx + dc] = Some(Slot::Covered {
+                        origin_row: r_idx,
+                        origin_col: c_idx,
+                    });
+                }
+            }
+            c_idx += actual_cspan;
+        }
+    }
+
+    let ncols = raw.iter().map(Vec::len).max().unwrap_or(0);
+    let nrows = raw.len();
+    if ncols == 0 || nrows == 0 {
+        return None;
+    }
+    let mut grid: Vec<Vec<Slot>> = Vec::with_capacity(nrows);
+    for mut row in raw {
+        row.resize(ncols, None);
+        grid.push(
+            row.into_iter()
+                .map(|s| {
+                    s.unwrap_or(Slot::Origin(GridCell {
+                        lines: vec![String::new()],
+                        colspan: 1,
+                        rowspan: 1,
+                        is_header: false,
+                        align: Alignment::None,
+                    }))
+                })
+                .collect(),
+        );
+    }
+
+    // Determine contiguous leading header rows.
+    let mut header_rows = 0usize;
+    for (r, row) in grid.iter().enumerate() {
+        let all_hdr = row.iter().all(|slot| match slot {
+            Slot::Origin(c) => c.is_header,
+            Slot::Covered {
+                origin_row,
+                origin_col,
+            } => {
+                *origin_row <= r
+                    && matches!(
+                        grid.get(*origin_row).and_then(|gr| gr.get(*origin_col)),
+                        Some(Slot::Origin(c)) if c.is_header
+                    )
+            }
+        });
+        if all_hdr {
+            header_rows += 1;
+        } else {
+            break;
+        }
+    }
+    // Clamp header cell rowspan at header_rows so the `===` header separator is cleanly horizontal.
+    if header_rows > 0 && header_rows < nrows {
+        'check: for (r, row) in grid.iter().enumerate().take(header_rows) {
+            for slot in row.iter().take(ncols) {
+                if let Slot::Origin(cell) = slot
+                    && r + cell.rowspan > header_rows
+                {
+                    header_rows = 0;
+                    break 'check;
+                }
+            }
+        }
+    }
+
+    // Compute per-column display widths (minimum 6, capped at 32 so wide cells wrap cleanly).
+    let mut col_w = vec![6usize; ncols];
+    let mut col_align = vec![Alignment::None; ncols];
+    for row in &grid {
+        for (c, slot) in row.iter().enumerate() {
+            if let Slot::Origin(cell) = slot
+                && cell.colspan == 1
+            {
+                let max_w = cell
+                    .lines
+                    .iter()
+                    .map(|l| display_width(l))
+                    .max()
+                    .unwrap_or(0);
+                col_w[c] = col_w[c].max((max_w + 2).min(34));
+                if cell.align != Alignment::None && col_align[c] == Alignment::None {
+                    col_align[c] = cell.align;
+                }
+            }
+        }
+    }
+    for row in &grid {
+        for (c, slot) in row.iter().enumerate() {
+            if let Slot::Origin(cell) = slot
+                && cell.colspan > 1
+            {
+                let span_end = (c + cell.colspan).min(ncols);
+                let max_w = cell
+                    .lines
+                    .iter()
+                    .map(|l| display_width(l))
+                    .max()
+                    .unwrap_or(0);
+                let need = (max_w + 2).min(64);
+                let avail: usize =
+                    col_w[c..span_end].iter().sum::<usize>() + (span_end - c).saturating_sub(1);
+                if need > avail {
+                    let extra = (need - avail).div_ceil(span_end - c);
+                    for w in &mut col_w[c..span_end] {
+                        *w += extra;
+                    }
+                }
+            }
+        }
+    }
+
+    // Wrap each origin cell's text to its merged display width.
+    let mut wrapped: Vec<Vec<Option<Vec<String>>>> = vec![vec![None; ncols]; nrows];
+    for (r, row) in grid.iter().enumerate() {
+        for (c, slot) in row.iter().enumerate() {
+            if let Slot::Origin(cell) = slot {
+                let span_end = (c + cell.colspan).min(ncols);
+                let span_w: usize =
+                    col_w[c..span_end].iter().sum::<usize>() + (span_end - c).saturating_sub(1);
+                let inner_w = span_w.saturating_sub(2).max(2);
+                let mut lines = Vec::new();
+                for raw_line in &cell.lines {
+                    lines.extend(wrap_display_width(raw_line, inner_w));
+                }
+                if lines.is_empty() {
+                    lines.push(String::new());
+                }
+                wrapped[r][c] = Some(lines);
+            }
+        }
+    }
+
+    // Allocate visual line count per row.
+    let mut row_h = vec![1usize; nrows];
+    for (r, row) in grid.iter().enumerate() {
+        for (c, slot) in row.iter().enumerate() {
+            if let Slot::Origin(cell) = slot
+                && cell.rowspan == 1
+                && let Some(lines) = wrapped[r][c].as_deref()
+            {
+                row_h[r] = row_h[r].max(lines.len().max(1));
+            }
+        }
+    }
+    for (r, row) in grid.iter().enumerate() {
+        for (c, slot) in row.iter().enumerate() {
+            if let Slot::Origin(cell) = slot
+                && cell.rowspan > 1
+                && let Some(lines) = wrapped[r][c].as_deref()
+            {
+                let span_end = (r + cell.rowspan).min(nrows);
+                // Spanned rows also get 1 vertical slot per internal border line.
+                let avail: usize =
+                    row_h[r..span_end].iter().sum::<usize>() + (span_end - r).saturating_sub(1);
+                if lines.len() > avail {
+                    row_h[span_end - 1] += lines.len() - avail;
+                }
+            }
+        }
+    }
+
+    // Precompute vertical line offset for each logical row inside the grid body.
+    // Between row r and r+1 there is 1 border line.
+    let mut row_top = vec![0usize; nrows];
+    let mut cur_y = 0usize;
+    for r in 0..nrows {
+        row_top[r] = cur_y;
+        cur_y += row_h[r] + 1;
+    }
+
+    let mut out = String::new();
+    // Top border
+    out.push_str(prefix);
+    out.push_str(&draw_horizontal_border(&col_w, None, '-', None));
+    out.push('\n');
+
+    let mut drawn_origins: HashSet<(usize, usize)> = HashSet::new();
+    for r in 0..nrows {
+        for dy in 0..row_h[r] {
+            out.push_str(prefix);
+            let mut c = 0usize;
+            while c < ncols {
+                let (orig_r, orig_c) = origin_of(&grid, r, c);
+                let Slot::Origin(cell) = &grid[orig_r][orig_c] else {
+                    c += 1;
+                    continue;
+                };
+                let span_end = (orig_c + cell.colspan).min(ncols);
+                let span_w: usize =
+                    col_w[orig_c..span_end].iter().sum::<usize>() + (span_end - orig_c - 1);
+                let line_idx = (row_top[r] + dy).saturating_sub(row_top[orig_r]);
+                let text = wrapped[orig_r][orig_c]
+                    .as_deref()
+                    .and_then(|ls| ls.get(line_idx))
+                    .map(String::as_str)
+                    .unwrap_or("");
+                out.push('|');
+                out.push(' ');
+                out.push_str(text);
+                let used = 1 + display_width(text);
+                for _ in used..span_w {
+                    out.push(' ');
+                }
+                drawn_origins.insert((orig_r, orig_c));
+                c = span_end;
+            }
+            out.push('|');
+            out.push('\n');
+        }
+
+        // Border below row `r`.
+        let is_header_sep = header_rows > 0 && r + 1 == header_rows;
+        let fill = if is_header_sep { '=' } else { '-' };
+        let align_opt = if is_header_sep {
+            Some(col_align.as_slice())
+        } else {
+            None
+        };
+        out.push_str(prefix);
+        if r + 1 == nrows {
+            out.push_str(&draw_horizontal_border(&col_w, None, fill, align_opt));
+        } else {
+            // For each column, check if row r and row r+1 belong to the same rowspan origin.
+            let mut open_cols = vec![false; ncols];
+            for (c, open) in open_cols.iter_mut().enumerate() {
+                *open = origin_of(&grid, r, c) == origin_of(&grid, r + 1, c);
+            }
+            if open_cols.iter().all(|&o| !o) {
+                out.push_str(&draw_horizontal_border(&col_w, None, fill, align_opt));
+            } else {
+                // Draw partial border: spaces (or continued text) for rowspan-open columns, `---` for closed columns.
+                let border_y = row_top[r] + row_h[r];
+                let mut c = 0usize;
+                while c < ncols {
+                    if open_cols[c] {
+                        let (orig_r, orig_c) = origin_of(&grid, r, c);
+                        let Slot::Origin(cell) = &grid[orig_r][orig_c] else {
+                            c += 1;
+                            continue;
+                        };
+                        let span_end = (orig_c + cell.colspan).min(ncols);
+                        let span_w: usize =
+                            col_w[orig_c..span_end].iter().sum::<usize>() + (span_end - orig_c - 1);
+                        let left_closed = c > 0 && !open_cols[c - 1];
+                        out.push(if left_closed { '+' } else { '|' });
+                        let line_idx = border_y.saturating_sub(row_top[orig_r]);
+                        let text = wrapped[orig_r][orig_c]
+                            .as_deref()
+                            .and_then(|ls| ls.get(line_idx))
+                            .map(String::as_str)
+                            .unwrap_or("");
+                        out.push(' ');
+                        out.push_str(text);
+                        let used = 1 + display_width(text);
+                        for _ in used..span_w {
+                            out.push(' ');
+                        }
+                        c = span_end;
+                    } else {
+                        out.push('+');
+                        for _ in 0..col_w[c] {
+                            out.push(fill);
+                        }
+                        c += 1;
+                    }
+                }
+                out.push(if open_cols[ncols - 1] { '|' } else { '+' });
+            }
+        }
+        out.push('\n');
+    }
+    let _ = drawn_origins;
+    Some(out)
+}
+
+fn origin_of(grid: &[Vec<Slot>], r: usize, c: usize) -> (usize, usize) {
+    match grid[r][c] {
+        Slot::Origin(_) => (r, c),
+        Slot::Covered {
+            origin_row,
+            origin_col,
+        } => (origin_row, origin_col),
+    }
+}
+
+fn draw_horizontal_border(
+    col_w: &[usize],
+    _mask: Option<&[bool]>,
+    fill: char,
+    aligns: Option<&[Alignment]>,
+) -> String {
+    let mut s = String::new();
+    for (c, &w) in col_w.iter().enumerate() {
+        s.push('+');
+        let align = aligns
+            .and_then(|a| a.get(c).copied())
+            .unwrap_or(Alignment::None);
+        match align {
+            Alignment::Left if w >= 2 => {
+                s.push(':');
+                for _ in 1..w {
+                    s.push(fill);
+                }
+            }
+            Alignment::Right if w >= 2 => {
+                for _ in 0..w - 1 {
+                    s.push(fill);
+                }
+                s.push(':');
+            }
+            Alignment::Center if w >= 3 => {
+                s.push(':');
+                for _ in 1..w - 1 {
+                    s.push(fill);
+                }
+                s.push(':');
+            }
+            _ => {
+                for _ in 0..w {
+                    s.push(fill);
+                }
+            }
+        }
+    }
+    s.push('+');
+    s
+}
+
+fn char_display_width(c: char) -> usize {
+    let u = c as u32;
+    if (0x1100..=0x115F).contains(&u)
+        || (0x2E80..=0x9FFF).contains(&u)
+        || (0xAC00..=0xD7A3).contains(&u)
+        || (0xF900..=0xFAFF).contains(&u)
+        || (0xFE10..=0xFE6F).contains(&u)
+        || (0xFF00..=0xFF60).contains(&u)
+        || (0xFFE0..=0xFFE6).contains(&u)
+        || (0x20000..=0x2FA1F).contains(&u)
+    {
+        2
+    } else {
+        1
+    }
+}
+
+fn display_width(s: &str) -> usize {
+    s.chars().map(char_display_width).sum()
+}
+
+fn wrap_display_width(text: &str, max_w: usize) -> Vec<String> {
+    let max_w = max_w.max(2);
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0usize;
+    for ch in text.chars() {
+        let w = char_display_width(ch);
+        if cur_w > 0 && cur_w + w > max_w {
+            lines.push(std::mem::take(&mut cur));
+            cur_w = 0;
+        }
+        cur.push(ch);
+        cur_w += w;
+    }
+    if !cur.is_empty() || lines.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewrites_def_macros_into_pandoc_providecommand() {
+        let src = r"\def\R{\mathbb{R}}\def\vecb#1{\mathbf{#1}}\gdef\inner#1#2{\langle #1, #2 \rangle} x \in \R";
+        let got = rewrite_def_macros_to_providecommand(src);
+        assert!(got.contains(r"\providecommand{\R}{\mathbb{R}}"));
+        assert!(got.contains(r"\providecommand{\vecb}[1]{\mathbf{#1}}"));
+        assert!(got.contains(r"\providecommand{\inner}[2]{\langle #1, #2 \rangle}"));
+        assert!(!got.contains(r"\def"));
+        assert!(!got.contains(r"\gdef"));
+    }
+
+    #[test]
+    fn preprocessor_renders_mermaid_normalizes_lang_and_preserves_code() {
+        let temp = tempfile::tempdir().unwrap();
+        let md = "\
+# 标题
+
+```rs
+// Do not touch [[wiki]] or ==mark== or $x^2$ inside code!
+fn main() {}
+```
+
+```mermaid
+flowchart LR
+  A[起点] --> B[终点]
+```
+
+行内 [[guide/a|规范]] 与 ==高亮== 与 $x^2$ 与 $$\\ce{2H2 + O2 -> 2H2O}$$。
+";
+        let dialect = papyrus_config::DialectOptions {
+            enable_highlight: true,
+            enable_inline_math: true,
+            ..Default::default()
+        };
+        let prep = prepare_markdown(md, "docx", None, &dialect, temp.path()).unwrap();
+        assert!(prep.markdown.contains("```rust"));
+        assert!(
+            prep.markdown
+                .contains("// Do not touch [[wiki]] or ==mark== or $x^2$ inside code!")
+        );
+        assert!(
+            prep.markdown
+                .contains("![Mermaid 图表](papyrus-mermaid-1.png)")
+        );
+        assert!(!prep.markdown.contains("flowchart LR"));
+        assert!(prep.markdown.contains("规范") && !prep.markdown.contains("[[guide/a"));
+        assert!(prep.markdown.contains("[高亮]{.mark}"));
+        assert!(prep.markdown.contains("$x^2$"));
+        assert!(prep.markdown.contains("![公式](papyrus-math-2.png)"));
+        let asset_dir = prep.asset_dir.as_ref().expect("temp asset dir created");
+        assert!(asset_dir.path().join("papyrus-mermaid-1.png").is_file());
+        assert!(asset_dir.path().join("papyrus-math-2.png").is_file());
+    }
+}

@@ -18,12 +18,23 @@ impl Format {
             Self::Pandoc => "docx",
         }
     }
-    fn label(self) -> &'static str {
+    fn label_for_path(self, path: &std::path::Path) -> String {
         match self {
-            Self::Html => "HTML",
-            Self::PlainHtml => "无样式 HTML",
-            Self::Pdf => "PDF",
-            Self::Pandoc => "DOCX (Pandoc)",
+            Self::Html => "HTML".into(),
+            Self::PlainHtml => "无样式 HTML".into(),
+            Self::Pdf => "PDF".into(),
+            Self::Pandoc => {
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_uppercase())
+                    .filter(|e| !e.is_empty());
+                match ext.as_deref() {
+                    Some("TEX") | Some("LATEX") => "LaTeX (Pandoc)".into(),
+                    Some(other) => format!("{other} (Pandoc)"),
+                    None => "DOCX (Pandoc)".into(),
+                }
+            }
         }
     }
 }
@@ -87,6 +98,7 @@ impl Papyrus {
             let cancel = Arc::new(AtomicBool::new(false));
             let done_pages = Arc::new(AtomicUsize::new(0));
             let total_pages = Arc::new(AtomicUsize::new(0));
+            let format_label = format.label_for_path(&path);
             let installed = cx
                 .update(|_, cx| {
                     view.update(cx, |this, cx| {
@@ -94,7 +106,7 @@ impl Papyrus {
                         // in the background so the user can keep editing without interruption.
                         this.busy = false;
                         this.export_cancel = Some(cancel.clone());
-                        this.status = format!("正在导出 {}…", format.label());
+                        this.status = format!("正在导出 {format_label}…");
                         cx.notify();
                     })
                 })
@@ -164,11 +176,12 @@ impl Papyrus {
                             worker_total.store(total, Ordering::Release);
                         },
                     ),
-                    Format::Pandoc => papyrus_media::export::pandoc_cancellable_with_program(
+                    Format::Pandoc => papyrus_media::export::pandoc_with_options_cancellable(
                         &text,
                         &path,
                         document.as_deref().and_then(|p| p.parent()),
                         Some(export_settings.pandoc_path.as_str()),
+                        &dialect,
                         &worker_cancel,
                         Duration::from_secs(120),
                     ),
@@ -181,6 +194,7 @@ impl Papyrus {
             let poll_total = total_pages.clone();
             let poll_view = view.clone();
             let poll_bg = cx.background_executor().clone();
+            let poll_label = format_label.clone();
             cx.spawn(async move |cx| {
                 loop {
                     poll_bg.timer(Duration::from_millis(120)).await;
@@ -197,10 +211,8 @@ impl Papyrus {
                                 let total = poll_total.load(Ordering::Acquire);
                                 if total > 0 {
                                     let done = poll_done.load(Ordering::Acquire);
-                                    let next = format!(
-                                        "正在导出 {} · {done} / {total} 页…",
-                                        format.label()
-                                    );
+                                    let next =
+                                        format!("正在导出 {poll_label} · {done} / {total} 页…");
                                     if this.status != next {
                                         this.status = next;
                                         cx.notify();
@@ -235,7 +247,7 @@ impl Papyrus {
                                 let _ =
                                     papyrus_platform::trash::reveal_in_file_manager(&export_path);
                             }
-                            format!("已导出 {}（文档版本 {version}）", format.label())
+                            format!("已导出 {format_label}（文档版本 {version}）")
                         }
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => "已取消导出".into(),
                         Err(e) => format!("导出失败 · {e}"),
