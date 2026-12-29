@@ -59,15 +59,58 @@ fn showcase_document_renders_cleanly_across_preview_html_and_pdf() {
     );
 
     // PDF export succeeds and produces a valid multi-page document without errors.
-    let out_dir = std::env::temp_dir().join(format!("papyrus-showcase-pdf-{}", std::process::id()));
-    fs::create_dir_all(&out_dir).unwrap();
-    let pdf_path = out_dir.join("showcase.pdf");
-    pdf::export_with_options(&source, Some(&path), &pdf_path, &dialect).expect("pdf export");
+    let out_dir = match std::env::var("PAPYRUS_PDF_VISUAL_DIR") {
+        Ok(dir) if !dir.trim().is_empty() => {
+            let p = PathBuf::from(dir.trim());
+            fs::create_dir_all(&p).unwrap();
+            let _ = fs::remove_file(p.join("showcase-a4.pdf"));
+            let _ = fs::remove_file(p.join("showcase-classic-a4.pdf"));
+            p
+        }
+        _ => {
+            let p =
+                std::env::temp_dir().join(format!("papyrus-showcase-pdf-{}", std::process::id()));
+            fs::create_dir_all(&p).unwrap();
+            p
+        }
+    };
+    let cleanup = std::env::var("PAPYRUS_PDF_VISUAL_DIR").is_err();
+    let pdf_dialect = if cleanup {
+        dialect.clone()
+    } else {
+        DialectOptions {
+            enable_highlight: true,
+            enable_subscript: true,
+            enable_superscript: true,
+            ..dialect.clone()
+        }
+    };
+    let pdf_path = out_dir.join("showcase-a4.pdf");
+    pdf::export_with_options(&source, Some(&path), &pdf_path, &pdf_dialect).expect("pdf export");
     let pdf_bytes = fs::read(&pdf_path).unwrap();
     assert!(pdf_bytes.starts_with(b"%PDF-"));
     assert!(
         pdf_bytes.len() > 20_000,
         "PDF should contain rich embedded content"
     );
-    let _ = fs::remove_dir_all(&out_dir);
+    if !cleanup {
+        let classic_path = out_dir.join("showcase-classic-a4.pdf");
+        let never = AtomicBool::new(false);
+        pdf::export_with_pdf_options_cancellable(
+            &source,
+            Some(&path),
+            &classic_path,
+            &pdf_dialect,
+            pdf::PdfOptions {
+                page_size: pdf::PageSize::A4,
+                theme: pdf::PdfThemeId::Classic,
+                show_page_numbers: true,
+            },
+            &never,
+            |_, _| {},
+        )
+        .expect("classic pdf export");
+    } else {
+        let _ = fs::remove_dir_all(&out_dir);
+    }
 }

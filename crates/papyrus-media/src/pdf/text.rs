@@ -77,6 +77,7 @@ impl FontSpec {
 pub(super) struct Measurer {
     options: usvg::Options<'static>,
     cache: HashMap<(String, u32, u8), f32>,
+    mid_cache: HashMap<(u32, u8), f32>,
     parses: usize,
 }
 
@@ -90,8 +91,48 @@ impl Measurer {
         Self {
             options,
             cache: HashMap::new(),
+            mid_cache: HashMap::new(),
             parses: 0,
         }
+    }
+
+    /// Measure the exact optical midpoint above the baseline `(ink_ascent - ink_descent) / 2`
+    /// for `spec` by shaping a representative CJK + Latin cap probe through `usvg`.
+    /// Placing `baseline = center_y + optical_mid` centers rendered text ink symmetrically
+    /// inside a box regardless of font family, weight, or line-height leading.
+    pub(super) fn optical_mid_above_baseline(&mut self, spec: FontSpec) -> io::Result<f32> {
+        let key = (spec.size.to_bits(), spec.key_flags());
+        if let Some(&mid) = self.mid_cache.get(&key) {
+            return Ok(mid);
+        }
+        if self.parses >= MAX_MEASUREMENTS {
+            return Err(invalid_input("text measurement budget exceeded"));
+        }
+        self.parses += 1;
+        let svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1000\" height=\"200\">\
+             <text x=\"0\" y=\"100\" font-family=\"{}\" font-size=\"{}\" font-weight=\"{}\" \
+             font-style=\"{}\" xml:space=\"preserve\">中文Hg</text></svg>",
+            spec.families(),
+            spec.size,
+            if spec.bold { "bold" } else { "normal" },
+            if spec.italic { "italic" } else { "normal" },
+        );
+        let mid = match usvg::Tree::from_str(&svg, &self.options) {
+            Ok(tree) if !tree.root().children().is_empty() => {
+                let bbox = tree.root().abs_bounding_box();
+                let ink_ascent = (100.0 - bbox.top()).max(0.0);
+                let ink_descent = (bbox.bottom() - 100.0).max(0.0);
+                if ink_ascent > 0.0 {
+                    (ink_ascent - ink_descent) * 0.5
+                } else {
+                    spec.size * 0.34
+                }
+            }
+            _ => spec.size * 0.34,
+        };
+        self.mid_cache.insert(key, mid);
+        Ok(mid)
     }
 
     pub(super) fn options(&self) -> &usvg::Options<'static> {
@@ -686,13 +727,20 @@ fn rebalance_widow_tail(
         return Ok(());
     }
     let prev = &lines[len - 2];
-    if !prev.formulas.is_empty() || prev.pieces.len() < 4 || prev.content_char_count() < 6 {
+    let min_safe_idx = prev
+        .formulas
+        .iter()
+        .map(|(idx, _, _)| idx + 1)
+        .max()
+        .unwrap_or(1);
+    if prev.pieces.len() < 4 || prev.content_char_count() < 6 || prev.pieces.len() <= min_safe_idx {
         return Ok(());
     }
     // Find the last index in `prev.pieces` we can cleanly detach without leaving
-    // an `is_no_end` char at the end of `prev` or starting `last` with `is_no_start`.
+    // an `is_no_end` char at the end of `prev`, starting `last` with `is_no_start`,
+    // or crossing an inline formula index.
     let mut split_at = prev.pieces.len() - 1;
-    while split_at > 1 {
+    while split_at > min_safe_idx {
         let moving_first = prev.pieces[split_at].0.chars().next();
         let stayed_last = prev.pieces[split_at - 1]
             .0
@@ -706,7 +754,7 @@ fn rebalance_widow_tail(
         }
         split_at -= 1;
     }
-    if split_at <= 1 || prev.pieces.len() - split_at > 3 {
+    if split_at <= min_safe_idx || prev.pieces.len() - split_at > 3 {
         return Ok(());
     }
     let mut moved_w = 0.0f32;

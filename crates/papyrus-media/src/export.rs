@@ -1874,7 +1874,7 @@ pre code { background: none; padding: 0; font-size: 0.85em; }
 .hl-tag { color: #116329; }
 .hl-var { color: #953800; }
 table { border-collapse: collapse; margin: 1em 0; max-width: 100%; display: block; overflow-x: auto; }
-th, td { border: 1px solid #d0d7de; padding: 6px 12px; }
+th, td { border: 1px solid #d0d7de; padding: 6px 12px; vertical-align: middle; }
 th { background: #f6f8fa; font-weight: 600; }
 table:not(:has([rowspan])) tbody tr:nth-child(2n) td { background: #fafbfc; }
 hr { border: none; border-top: 1px solid #d0d7de; margin: 2em 0; }

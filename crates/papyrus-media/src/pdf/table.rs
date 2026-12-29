@@ -3,10 +3,10 @@ use std::ops::Range;
 
 use pulldown_cmark::Alignment;
 
+use super::WIDTH_SAFETY;
 use super::layout::{Flow, LayoutCtx, Paginator, tokenize_with_inline_math};
 use super::parse::{GridSlot, TableCell};
 use super::text::{FontSpec, Line, Measurer, Piece, wrap_pieces};
-use super::{BASELINE_FACTOR, WIDTH_SAFETY};
 
 /// Measure natural single-line width, readable minimum width, and content wrapping
 /// weight for every column, then run `papyrus_typeset::optimize_table_columns`
@@ -202,6 +202,9 @@ pub(super) fn layout_table(
     });
     let three_line = theme.three_line_simple_tables && !has_merged_cells && header_rows == 1;
 
+    let body_mid = ctx.measurer.optical_mid_above_baseline(base)?;
+    let header_mid = ctx.measurer.optical_mid_above_baseline(header_base)?;
+
     let table_ctx = TableRenderCtx {
         grid,
         wrapped: &wrapped,
@@ -210,6 +213,8 @@ pub(super) fn layout_table(
         aligns,
         base,
         header_base,
+        body_mid,
+        header_mid,
         pad_x,
         pad_y,
         table_lh,
@@ -229,6 +234,21 @@ pub(super) fn layout_table(
     let repeat_header =
         header_rows > 0 && header_height + table_lh + 2.0 * pad_y <= paginator.content_height();
     let body_groups = partition_rowspan_groups(grid, header_rows..total_rows);
+    let total_table_h = header_height
+        + body_groups
+            .iter()
+            .map(|g| table_ctx.group_height(g.clone()))
+            .sum::<f32>();
+
+    // Small-table keep-together: if the entire table fits within 45% of the page height
+    // and would otherwise split across the page boundary, move the whole table cleanly
+    // to the next page instead of stranding 1–2 trailing rows under a repeated header.
+    if total_table_h <= paginator.content_height() * 0.45
+        && paginator.y + total_table_h > paginator.content_bottom() + 0.01
+        && paginator.y > paginator.content_top() + 0.01
+    {
+        paginator.new_page()?;
+    }
 
     // Keep the table header attached to at least the first body row (or one slice line
     // of an oversized body row) so a table header is never orphaned at the bottom of a page.
@@ -261,7 +281,46 @@ pub(super) fn layout_table(
     }
 
     let group_count = body_groups.len();
-    for (g_idx, group) in body_groups.into_iter().enumerate() {
+    let available_after_header = if repeat_header {
+        paginator.content_height() - header_height
+    } else {
+        paginator.content_height()
+    };
+    let mut g_idx = 0usize;
+    while g_idx < group_count {
+        let group = body_groups[g_idx].clone();
+        // Tail/summary row protection: when one final body group remains right after this
+        // group, avoid stranding that single trailing row (often a footer note or total row)
+        // alone on the next page under a repeated header — keep the last two groups together.
+        if g_idx > 0 && g_idx + 2 == group_count {
+            let cur_h = table_ctx.group_height(group.clone());
+            let last_h = table_ctx.group_height(body_groups[g_idx + 1].clone());
+            let pair_h = cur_h + last_h;
+            let cur_fits = paginator.y + cur_h <= paginator.content_bottom() + 0.01;
+            let pair_overflows = paginator.y + pair_h > paginator.content_bottom() + 0.01;
+            if cur_fits
+                && pair_overflows
+                && pair_h <= available_after_header
+                && paginator.y > paginator.content_top() + 0.01
+            {
+                paginator.new_page()?;
+                if repeat_header {
+                    paginator.ensure_space(header_height)?;
+                    let header_lines: usize =
+                        table_ctx.row_lines[header_range.clone()].iter().sum();
+                    draw_group_slice(
+                        paginator,
+                        &table_ctx,
+                        header_range.clone(),
+                        0,
+                        header_lines,
+                        true,
+                        false,
+                    )?;
+                    paginator.y += header_height;
+                }
+            }
+        }
         draw_row_group(
             paginator,
             &table_ctx,
@@ -272,6 +331,7 @@ pub(super) fn layout_table(
             header_rows == 0 && g_idx == 0,
             g_idx + 1 == group_count,
         )?;
+        g_idx += 1;
     }
     paginator.y += 10.0;
     Ok(())
@@ -285,6 +345,8 @@ struct TableRenderCtx<'a> {
     aligns: &'a [Alignment],
     base: FontSpec,
     header_base: FontSpec,
+    body_mid: f32,
+    header_mid: f32,
     pad_x: f32,
     pad_y: f32,
     table_lh: f32,
@@ -821,13 +883,19 @@ fn draw_group_slice(
             if let Some(lines) = tctx.wrapped[r][c].as_deref() {
                 let start_idx = vis_start.saturating_sub(cell_start_line);
                 let drawn_count = lines.len().saturating_sub(start_idx).min(vis_capacity);
-                let content_h = drawn_count as f32 * tctx.table_lh;
-                // Vertically center cell text comfortably inside its cell box on intact rows
-                // (keeps single-line cells aligned nicely beside taller multi-line neighbors).
-                let top_offset = if is_full_group && ch > content_h {
-                    (ch - content_h) * 0.5
+                let optical_mid = if cell.is_header {
+                    tctx.header_mid
                 } else {
-                    tctx.pad_y
+                    tctx.body_mid
+                };
+                // Place the optical midpoint of the drawn line stack symmetrically at the
+                // vertical center of the cell box using real shaped font metrics (splits
+                // extra line-height leading equally above and below instead of top-anchoring).
+                let first_baseline = if is_full_group && drawn_count > 0 {
+                    let stack_span = (drawn_count.saturating_sub(1)) as f32 * tctx.table_lh;
+                    cy + (ch - stack_span) * 0.5 + optical_mid
+                } else {
+                    cy + tctx.pad_y + tctx.table_lh * 0.5 + optical_mid
                 };
                 for dy in 0..drawn_count {
                     let line_idx = start_idx + dy;
@@ -837,10 +905,7 @@ fn draw_group_slice(
                             Some(Alignment::Center) => ((inner - line.width) / 2.0).max(0.0),
                             _ => 0.0,
                         };
-                        let baseline = cy
-                            + top_offset
-                            + dy as f32 * tctx.table_lh
-                            + font.size * BASELINE_FACTOR;
+                        let baseline = first_baseline + dy as f32 * tctx.table_lh;
                         paginator.text_line(
                             line,
                             cx + tctx.pad_x + shift,
@@ -1118,5 +1183,153 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn table_cell_text_is_optically_vertically_centered_at_144dpi() {
+        use super::super::theme::PdfTheme;
+        use super::super::{PdfOptions, PdfThemeId, RENDER_SCALE, layout_page_svgs_with_options};
+        use resvg::{tiny_skia, usvg};
+
+        let source = "\
+| 主题名称 | 适用场景 | 字体气质 |
+| :--- | :--- | :--- |
+| 甲行 | 技术文档与日常笔记 | 现代无衬线 |
+| 乙行 | 这是一段用于触发自动换行从而形成两行单元格的中文说明文字 | 纸面与侧栏轻度分层 |
+";
+        let dialect = papyrus_config::DialectOptions::default();
+        let measurer_ref = Measurer::new(system_fontdb());
+        let opts = measurer_ref.options();
+
+        // Check both Technical (sans + full grid) and Classic (serif + three-line).
+        for theme_id in [PdfThemeId::Technical, PdfThemeId::Classic] {
+            let pages = layout_page_svgs_with_options(
+                source,
+                None,
+                &dialect,
+                PdfOptions {
+                    page_size: PageSize::A4,
+                    theme: theme_id,
+                    show_page_numbers: false,
+                },
+            )
+            .expect("layout table");
+            assert_eq!(pages.len(), 1);
+            let page_w = PageSize::A4.width;
+            let page_h = PageSize::A4.height;
+            let full_svg = format!(
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{page_w:.2}\" height=\"{page_h:.2}\" \
+                 viewBox=\"0 0 {page_w:.2} {page_h:.2}\">\
+                 <rect x=\"0\" y=\"0\" width=\"{page_w:.2}\" height=\"{page_h:.2}\" fill=\"white\"/>{}</svg>",
+                pages[0]
+            );
+            let tree = usvg::Tree::from_str(&full_svg, &opts).expect("parse svg");
+            let w = (page_w * RENDER_SCALE).ceil() as u32;
+            let h = (page_h * RENDER_SCALE).ceil() as u32;
+            let mut pixmap = tiny_skia::Pixmap::new(w, h).unwrap();
+            pixmap.fill(tiny_skia::Color::WHITE);
+            resvg::render(
+                &tree,
+                tiny_skia::Transform::from_scale(RENDER_SCALE, RENDER_SCALE),
+                &mut pixmap.as_mut(),
+            );
+            let data = pixmap.data();
+            let theme = PdfTheme::resolve(theme_id, false);
+            let table_top_px = (theme.margin_top * RENDER_SCALE).round() as usize;
+            let row0_h =
+                ((theme.table_lh + 2.0 * theme.table_pad_y) * RENDER_SCALE).round() as usize;
+            let x0 = ((theme.margin_x + 4.0) * RENDER_SCALE).round() as usize;
+            let x1 = ((theme.margin_x + 120.0) * RENDER_SCALE).round() as usize;
+
+            // Measure header row (row 0) and first data row (row 1) ink bounds inside cell box.
+            for (row_idx, (y_start, y_end)) in [
+                (0usize, (table_top_px + 2, table_top_px + row0_h - 2)),
+                (
+                    1usize,
+                    (table_top_px + row0_h + 2, table_top_px + row0_h * 2 - 2),
+                ),
+            ] {
+                let mut ink_top = None;
+                let mut ink_bot = None;
+                for y in y_start..=y_end {
+                    let mut has_ink = false;
+                    for x in x0..=x1 {
+                        let idx = (y * w as usize + x) * 4;
+                        let lum =
+                            (data[idx] as u32 + data[idx + 1] as u32 + data[idx + 2] as u32) / 3;
+                        if lum < 170 {
+                            has_ink = true;
+                            break;
+                        }
+                    }
+                    if has_ink {
+                        if ink_top.is_none() {
+                            ink_top = Some(y);
+                        }
+                        ink_bot = Some(y);
+                    }
+                }
+                let (it, ib) = (ink_top.expect("row ink top"), ink_bot.expect("row ink bot"));
+                let top_pad = it.saturating_sub(y_start - 2) as isize;
+                let bot_pad = (y_end + 2).saturating_sub(ib) as isize;
+                assert!(
+                    (top_pad - bot_pad).abs() <= 2,
+                    "{theme_id:?} row {row_idx} vertical centering off: top={top_pad}px bot={bot_pad}px"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn small_table_moves_intact_and_large_table_keeps_last_data_row_with_footer_note() {
+        // 1. Small merged table near bottom of page 1 must move completely intact to page 2
+        //    instead of repeating its 2-row header on page 2 just for a 1-row footer note.
+        let mut small_doc = String::from("# 小表格整体跨页测试\n\n");
+        for i in 0..27 {
+            small_doc.push_str(&format!("填充正文行 {i}，占用第一页约四分之三高度。\n\n"));
+        }
+        small_doc.push_str(
+            "<table><thead><tr><th rowspan=\"2\">管线</th><th colspan=\"2\">能力</th></tr><tr><th>公式</th><th>表格</th></tr></thead>\
+             <tbody><tr><td>内置导出</td><td>矢量</td><td>合并</td></tr>\
+             <tr><td colspan=\"3\">说明：表尾注记不应独自跨页。</td></tr></tbody></table>\n",
+        );
+        let blocks = parse_document(&small_doc).unwrap();
+        let mut measurer = Measurer::new(system_fontdb());
+        let pages = paginate(&blocks, &mut measurer, None, PageSize::A4).unwrap();
+        assert_eq!(pages.len(), 2, "small table should move intact to page 2");
+        assert!(
+            !pages[0].contains("内置导出"),
+            "small table should not split across pages"
+        );
+        assert!(
+            pages[1].contains("管线")
+                && pages[1].contains("内置导出")
+                && pages[1].contains("说明：表尾注记不应独自跨页。"),
+            "page 2 should contain the entire intact small table"
+        );
+
+        // 2. Multi-page table (> 45% page height) must keep its last data row together with
+        //    its trailing summary/footer row instead of stranding the footer alone on page 2.
+        let mut large_rows = String::new();
+        for i in 1..=26 {
+            large_rows.push_str(&format!(
+                "<tr><td>数据行{i}</td><td>内容甲{i}</td><td>内容乙{i}</td></tr>\n"
+            ));
+        }
+        large_rows.push_str("<tr><td colspan=\"3\">表尾总计说明：不应单独跨页。</td></tr>\n");
+        let large_doc = format!(
+            "# 跨页表尾同行测试\n\n{}\n<table><thead><tr><th>编号</th><th>甲</th><th>乙</th></tr></thead><tbody>{}</tbody></table>\n",
+            "前置说明段落。\n\n".repeat(4),
+            large_rows
+        );
+        let blocks2 = parse_document(&large_doc).unwrap();
+        let pages2 = paginate(&blocks2, &mut measurer, None, PageSize::A4).unwrap();
+        assert!(pages2.len() >= 2, "large table should span >= 2 pages");
+        let last_page = pages2.last().unwrap();
+        assert!(last_page.contains("表尾总计说明：不应单独跨页。"));
+        assert!(
+            last_page.contains("数据行26"),
+            "trailing footer row was stranded alone on the last page without the final data row"
+        );
     }
 }

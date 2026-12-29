@@ -308,6 +308,188 @@ pub fn render(kind: Kind, source: &str, ink: [u8; 3]) -> Option<RgbaImage> {
     crate::vector::generated_pixels(&svg, density)
 }
 
+/// Render a display math equation for PDF layout with any top-level `\tag{...}`
+/// labels separated out alongside their exact vertical center fraction (`0.0..=1.0`)
+/// within the rendered image so PDF can center the pure formula and place equation
+/// numbers flush-right at the page margin.
+pub(crate) fn render_display_math_with_split_tags(
+    source: &str,
+    ink: [u8; 3],
+) -> Option<(RgbaImage, Vec<(String, f32)>)> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() || trimmed.len() > 65536 || !trimmed.contains(r"\tag{") {
+        return None;
+    }
+    let (stripped, tag_labels) = strip_equation_tags_with_sentinels(trimmed)?;
+    if tag_labels.is_empty() {
+        return None;
+    }
+    crate::math::check_source(&stripped).ok()?;
+    let prepared = crate::math::katex_ext::preprocess(&stripped).ok()?;
+    let nodes = ratex_parser::parse(&prepared.source).ok()?;
+    let [r, g, b] = ink.map(|v| f32::from(v) / 255.);
+    let options = ratex_layout::LayoutOptions {
+        style: MathStyle::Display,
+        color: Color { r, g, b, a: 1. },
+        ..Default::default()
+    };
+    let fallback = fallback_metrics_for(&stripped);
+    let root = if let Some(ref fb) = fallback {
+        ratex_layout::layout_with_fallback_metrics(&nodes, &options, Arc::clone(fb))
+    } else {
+        ratex_layout::layout(&nodes, &options)
+    };
+    ratex_layout::validate_layout(&root).ok()?;
+    let mut list = ratex_layout::to_display_list(&root);
+    // Extract our tag sentinel y-coordinates (distinct 0.0017em thickness) before removing them.
+    let mut tag_ys: Vec<f64> = Vec::with_capacity(tag_labels.len());
+    list.items.retain(|item| match item {
+        ratex_types::DisplayItem::Line {
+            x,
+            y,
+            width,
+            thickness,
+            ..
+        } if *width <= 0.005 && (*thickness - 0.0017).abs() < 0.0005 && x.is_finite() => {
+            tag_ys.push(*y);
+            false
+        }
+        ratex_types::DisplayItem::Rect {
+            y, width, height, ..
+        } if *width <= 0.005 && (*height - 0.0017).abs() < 0.0005 => {
+            tag_ys.push(*y);
+            false
+        }
+        _ => true,
+    });
+    if tag_ys.len() != tag_labels.len() {
+        return None;
+    }
+    let anchors = crate::math::katex_ext::extract_anchors(&mut list, prepared.reflect_boxes.len());
+    if !list.width.is_finite()
+        || !list.height.is_finite()
+        || !list.depth.is_finite()
+        || list.width.abs() > 4096.0
+        || list.height.abs() > 4096.0
+        || list.depth.abs() > 4096.0
+        || (list.items.is_empty() && anchors.is_empty())
+        || list.items.len() > crate::math::MAX_ITEMS
+    {
+        return None;
+    }
+    let font_size = 48.0f64;
+    let padding = 3.0f64;
+    let total_px_h = ((list.height + list.depth) * font_size + 2.0 * padding).max(1.0);
+    let mut positioned = Vec::with_capacity(tag_labels.len());
+    for (label, y_em) in tag_labels.into_iter().zip(tag_ys) {
+        // In RaTeX's display list, `y_em` is measured downward from the top of the box
+        // (`0.0` at top, `list.height` at baseline, `list.height + list.depth` at bottom).
+        // Subtract ~0.25em to align with the math axis center.
+        let y_px = (y_em - 0.25) * font_size + padding;
+        let frac = (y_px / total_px_h).clamp(0.05, 0.95) as f32;
+        positioned.push((label, frac));
+    }
+    let opts = SvgOptions {
+        embed_glyphs: true,
+        font_size,
+        padding,
+        ..Default::default()
+    };
+    let outer_svg = render_to_svg_with_color_syntax(&list, &opts, SvgColorSyntax::Rgb);
+    let svg = crate::math::katex_ext::splice_reflected_svgs(
+        outer_svg,
+        &prepared.reflect_boxes,
+        &anchors,
+        &options,
+        fallback.as_ref(),
+        font_size,
+        padding,
+    )?;
+    let img = crate::vector::generated_pixels(&svg, 72. / 96.)?;
+    Some((img, positioned))
+}
+
+/// Replace each `\tag{...}` (and any immediately preceding `\qquad`) in a display formula
+/// with a tiny zero-width vertical sentinel `\rule{0.001em}{0.0017em}` so RaTeX lays out
+/// the pure equation while recording the exact vertical coordinate of every tagged row.
+fn strip_equation_tags_with_sentinels(source: &str) -> Option<(String, Vec<String>)> {
+    let mut out = String::with_capacity(source.len());
+    let mut labels = Vec::new();
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if source[i..].starts_with(r"\tag*{") || source[i..].starts_with(r"\tag{") {
+            let starred = source[i..].starts_with(r"\tag*{");
+            let open_brace = i + if starred { 5 } else { 4 };
+            let mut depth = 0usize;
+            let mut j = open_brace;
+            let mut close = None;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'\\' if j + 1 < bytes.len() => j += 2,
+                    b'{' => {
+                        depth += 1;
+                        j += 1;
+                    }
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(j);
+                            break;
+                        }
+                        j += 1;
+                    }
+                    _ => j += 1,
+                }
+            }
+            let close = close?;
+            let raw_label = source[open_brace + 1..close].trim();
+            if raw_label.is_empty() || raw_label.contains('\\') {
+                return None;
+            }
+            // Trim trailing `\qquad` spacer that `equations.rs` inserts before `\tag{...}`.
+            let trimmed_end = out.trim_end();
+            if let Some(before_qquad) = trimmed_end.strip_suffix(r"\qquad") {
+                out.truncate(before_qquad.len());
+            }
+            let formatted = if starred {
+                raw_label.to_owned()
+            } else {
+                format!("({raw_label})")
+            };
+            labels.push(formatted);
+            out.push_str(r"\rule{0.001em}{0.0017em}");
+            i = close + 1;
+            continue;
+        }
+        let ch = source[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    if labels.is_empty() {
+        return None;
+    }
+    // Star unstarred numbered AMS outer environments (`align` -> `align*`, etc.) so
+    // RaTeX does not synthesize duplicate `(1)`, `(2)` auto-numbers after `\tag{...}`
+    // has been extracted for flush-right PDF margin placement.
+    let starred = star_numbered_math_envs(&out);
+    Some((starred, labels))
+}
+
+fn star_numbered_math_envs(src: &str) -> String {
+    let mut out = src.to_owned();
+    for env in ["align", "gather", "equation", "multline", "eqnarray"] {
+        let begin = format!("\\begin{{{env}}}");
+        let end = format!("\\end{{{env}}}");
+        if out.contains(&begin) && out.contains(&end) {
+            out = out
+                .replace(&begin, &format!("\\begin{{{env}*}}"))
+                .replace(&end, &format!("\\end{{{env}*}}"));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

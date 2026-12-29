@@ -916,6 +916,23 @@ fn layout_paragraph(
             Inline::Rich(crate::rich::Kind::Inline | crate::rich::Kind::InlineSvg, _) => {
                 run.push(inline.clone())
             }
+            Inline::Rich(crate::rich::Kind::Display, src) => {
+                if let Some((rgba, tags)) =
+                    crate::rich::render_display_math_with_split_tags(src, [25; 3])
+                {
+                    flush_paragraph_run(paginator, ctx, flow, &run, base)?;
+                    run.clear();
+                    place_display_math_with_tags(paginator, ctx, flow, &rgba, &tags)?;
+                } else if let Some(image) =
+                    resolve_rich(ctx.images, crate::rich::Kind::Display, src)?
+                {
+                    flush_paragraph_run(paginator, ctx, flow, &run, base)?;
+                    run.clear();
+                    place_resolved(paginator, ctx, flow, image, "", src)?;
+                } else {
+                    run.push(inline.clone());
+                }
+            }
             Inline::Rich(kind, src) => {
                 if let Some(image) = resolve_rich(ctx.images, *kind, src)? {
                     flush_paragraph_run(paginator, ctx, flow, &run, base)?;
@@ -1120,4 +1137,69 @@ fn place_resolved(
             Ok(())
         }
     }
+}
+
+/// Place a numbered display equation with the formula centered on the writing column
+/// and its equation number(s) `(1)`, `(2)`, … aligned flush-right at the right margin.
+fn place_display_math_with_tags(
+    paginator: &mut Paginator,
+    ctx: &mut LayoutCtx<'_>,
+    flow: Flow,
+    rgba: &image::RgbaImage,
+    tags: &[(String, f32)],
+) -> io::Result<()> {
+    ctx.images += 1;
+    if ctx.images > MAX_IMAGES {
+        return Err(invalid_input("rendered image count exceeds the limit"));
+    }
+    let theme = paginator.theme();
+    let tag_font = FontSpec {
+        size: theme.body_size * flow.font_scale,
+        bold: false,
+        italic: false,
+        mono: false,
+        serif: theme.serif_body,
+    };
+    let mut max_tag_w = 0.0f32;
+    for (label, _) in tags {
+        max_tag_w = max_tag_w.max(ctx.measurer.width(label, tag_font)?);
+    }
+    let tag_mid = ctx.measurer.optical_mid_above_baseline(tag_font)?;
+    let tag_reserve = max_tag_w + 14.0;
+    let scale = crate::rich::Kind::Display.export_scale();
+    let scaled_w = (rgba.width() as f32 * scale).ceil().max(1.0) as u32;
+    let scaled_h = (rgba.height() as f32 * scale).ceil().max(1.0) as u32;
+    let max_formula_w = (flow.width - tag_reserve).max(40.0);
+    let (draw_w, draw_h) = image_size(
+        max_formula_w,
+        paginator.content_height(),
+        scaled_w,
+        scaled_h,
+    );
+    paginator.ensure_space(draw_h)?;
+
+    let img_y = paginator.y;
+    let centered_x = flow.x + ((flow.width - draw_w) * 0.5).max(0.0);
+    let max_x = (flow.x + flow.width - tag_reserve - draw_w).max(flow.x);
+    let x = centered_x.min(max_x);
+    let png_base64 = base64_encode(&encode_flattened_png(rgba)?);
+    paginator.emit(format!(
+        "<image x=\"{x:.2}\" y=\"{img_y:.2}\" width=\"{draw_w:.2}\" height=\"{draw_h:.2}\" \
+         preserveAspectRatio=\"none\" href=\"data:image/png;base64,{png_base64}\"/>"
+    ))?;
+
+    let tag_x = flow.x + flow.width;
+    for (label, y_frac) in tags {
+        let baseline = img_y + draw_h * y_frac + tag_mid;
+        paginator.emit(format!(
+            "<text x=\"{tag_x:.2}\" y=\"{baseline:.2}\" text-anchor=\"end\" \
+             font-family=\"{}\" font-size=\"{:.2}\" fill=\"{}\">{}</text>",
+            tag_font.families(),
+            tag_font.size,
+            theme.body_color,
+            escape_xml(label),
+        ))?;
+    }
+    paginator.y += draw_h + 10.0;
+    Ok(())
 }
