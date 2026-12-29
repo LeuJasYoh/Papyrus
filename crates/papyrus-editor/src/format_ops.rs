@@ -341,21 +341,28 @@ pub fn toggle_inline_wrap(
     }
 
     // Case 2: Surrounding bytes immediately outside selection are delimiters -> unwrap.
-    if range.start >= open_len && range.end + close_len <= doc.len() {
-        let before = doc.read(range.start - open_len..range.start).ok()?;
-        let after = doc.read(range.end..range.end + close_len).ok()?;
-        if before == open && after == close {
-            let new_start = range.start - open_len;
-            let new_end = new_start + selected.len() as u64;
-            return Some(EditPlan {
-                base_version: doc.version(),
-                edits: vec![Edit {
-                    range: new_start..range.end + close_len,
-                    text: selected,
-                }],
-                selection_after: Some((BytePos(new_start), BytePos(new_end))),
-            });
-        }
+    // Note: probing `range.start - open_len` or `range.end + close_len` may land inside a
+    // neighboring multi-byte UTF-8 character; treat non-boundary errors as "not surrounded"
+    // rather than aborting the wrap operation.
+    if range.start >= open_len
+        && range.end + close_len <= doc.len()
+        && let (Ok(before), Ok(after)) = (
+            doc.read(range.start - open_len..range.start),
+            doc.read(range.end..range.end + close_len),
+        )
+        && before == open
+        && after == close
+    {
+        let new_start = range.start - open_len;
+        let new_end = new_start + selected.len() as u64;
+        return Some(EditPlan {
+            base_version: doc.version(),
+            edits: vec![Edit {
+                range: new_start..range.end + close_len,
+                text: selected,
+            }],
+            selection_after: Some((BytePos(new_start), BytePos(new_end))),
+        });
     }
 
     // Case 3: Wrap selection.
@@ -972,59 +979,77 @@ pub fn select_line_range(doc: &Document, caret: u64) -> Option<Range<u64>> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CharClass {
     Space,
-    WordAscii,
+    Word,
     Cjk,
     Punct,
 }
 
-fn char_class(ch: char) -> CharClass {
+fn is_cjk_ideograph_or_kana(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3040..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2FA1F
+    )
+}
+
+fn grapheme_class(g: &str) -> CharClass {
+    let Some(ch) = g.chars().next() else {
+        return CharClass::Punct;
+    };
     if ch.is_whitespace() {
         CharClass::Space
-    } else if ch.is_ascii_alphanumeric() || ch == '_' {
-        CharClass::WordAscii
-    } else if matches!(
-        ch as u32,
-        0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF | 0x3040..=0x30FF | 0xAC00..=0xD7AF
-    ) {
+    } else if g.contains('\u{20E3}') || g.contains('\u{200D}') {
+        // Keycap sequences (e.g. `1️⃣`) and ZWJ emoji clusters are standalone symbols.
+        CharClass::Punct
+    } else if is_cjk_ideograph_or_kana(ch) {
         CharClass::Cjk
+    } else if ch.is_alphanumeric() || ch == '_' {
+        CharClass::Word
     } else {
         CharClass::Punct
     }
 }
 
 /// Returns the word range around `caret` for double-click selection, respecting
-/// ASCII identifier runs, CJK runs, punctuation runs, and UTF-8 / Emoji boundaries.
+/// extended grapheme clusters, Unicode words, BMP/supplementary CJK runs, and Emoji.
 pub fn word_range_at(doc: &Document, caret: u64) -> Option<Range<u64>> {
+    use unicode_segmentation::UnicodeSegmentation;
     let (start, _end, line) = line_bounds(doc, caret)?;
     if line.is_empty() {
         return Some(start..start);
     }
     let rel = (caret.saturating_sub(start) as usize).min(line.len());
-    let chars: Vec<(usize, usize, char)> = line
-        .char_indices()
-        .map(|(i, c)| (i, i + c.len_utf8(), c))
+    let clusters: Vec<(usize, usize, CharClass)> = line
+        .grapheme_indices(true)
+        .map(|(i, g)| (i, i + g.len(), grapheme_class(g)))
         .collect();
-    if chars.is_empty() {
+    if clusters.is_empty() {
         return Some(start..start);
     }
-    let idx = chars
+    let idx = clusters
         .iter()
         .position(|&(s, e, _)| rel >= s && rel < e)
-        .unwrap_or(chars.len() - 1);
-    let cls = char_class(chars[idx].2);
+        .unwrap_or(clusters.len() - 1);
+    let cls = clusters[idx].2;
     let mut lo = idx;
-    while lo > 0 && char_class(chars[lo - 1].2) == cls {
+    while lo > 0 && clusters[lo - 1].2 == cls {
         lo -= 1;
     }
     let mut hi = idx;
-    while hi + 1 < chars.len() && char_class(chars[hi + 1].2) == cls {
+    while hi + 1 < clusters.len() && clusters[hi + 1].2 == cls {
         hi += 1;
     }
-    Some(start + chars[lo].0 as u64..start + chars[hi].1 as u64)
+    Some(start + clusters[lo].0 as u64..start + clusters[hi].1 as u64)
 }
 
-/// Computes the next or previous word boundary from `caret` (`Ctrl+Left` / `Ctrl+Right`).
+/// Computes the next or previous word boundary from `caret` (`Ctrl+Left` / `Ctrl+Right`),
+/// preserving extended grapheme clusters across combining marks and multi-scalar emoji.
 pub fn word_step(doc: &Document, caret: u64, forward: bool) -> u64 {
+    use unicode_segmentation::UnicodeSegmentation;
     let len = doc.len();
     let clamped = caret.min(len);
     if forward {
@@ -1037,37 +1062,40 @@ pub fn word_step(doc: &Document, caret: u64, forward: bool) -> u64 {
         };
         let rel = (clamped - actual.start) as usize;
         let slice = &text[rel..];
-        let mut iter = slice.char_indices().peekable();
-        let Some((_, first_ch)) = iter.next() else {
+        let mut iter = slice.grapheme_indices(true).peekable();
+        let Some((_, first_g)) = iter.next() else {
             return clamped;
         };
-        if first_ch == '\r' || first_ch == '\n' {
+        if first_g.starts_with('\r') || first_g.starts_with('\n') {
             return doc.next_grapheme(clamped).unwrap_or(clamped);
         }
-        let mut cur_class = char_class(first_ch);
-        let mut offset = first_ch.len_utf8();
+        let mut cur_class = grapheme_class(first_g);
+        let mut offset = first_g.len();
         if cur_class == CharClass::Space {
-            while let Some(&(_, ch)) = iter.peek() {
-                if ch == '\r' || ch == '\n' || char_class(ch) != CharClass::Space {
+            while let Some(&(_, g)) = iter.peek() {
+                if g.starts_with('\r')
+                    || g.starts_with('\n')
+                    || grapheme_class(g) != CharClass::Space
+                {
                     break;
                 }
-                offset += ch.len_utf8();
+                offset += g.len();
                 iter.next();
             }
-            if let Some(&(_, ch)) = iter.peek()
-                && ch != '\r'
-                && ch != '\n'
+            if let Some(&(_, g)) = iter.peek()
+                && !g.starts_with('\r')
+                && !g.starts_with('\n')
             {
-                cur_class = char_class(ch);
+                cur_class = grapheme_class(g);
             } else {
                 return clamped + offset as u64;
             }
         }
-        while let Some(&(_, ch)) = iter.peek() {
-            if ch == '\r' || ch == '\n' || char_class(ch) != cur_class {
+        while let Some(&(_, g)) = iter.peek() {
+            if g.starts_with('\r') || g.starts_with('\n') || grapheme_class(g) != cur_class {
                 break;
             }
-            offset += ch.len_utf8();
+            offset += g.len();
             iter.next();
         }
         (clamped + offset as u64).min(len)
@@ -1081,38 +1109,41 @@ pub fn word_step(doc: &Document, caret: u64, forward: bool) -> u64 {
         };
         let rel_end = (clamped - actual.start) as usize;
         let slice = &text[..rel_end];
-        let mut chars = slice.char_indices().rev().peekable();
-        let Some((pos, first_ch)) = chars.next() else {
+        let mut clusters = slice.grapheme_indices(true).rev().peekable();
+        let Some((pos, first_g)) = clusters.next() else {
             return clamped;
         };
-        if first_ch == '\n' || first_ch == '\r' {
+        if first_g.starts_with('\n') || first_g.starts_with('\r') {
             return doc.previous_grapheme(clamped).unwrap_or(clamped);
         }
         let mut target = pos;
-        let mut cur_class = char_class(first_ch);
+        let mut cur_class = grapheme_class(first_g);
         if cur_class == CharClass::Space {
-            while let Some(&(p, ch)) = chars.peek() {
-                if ch == '\n' || ch == '\r' || char_class(ch) != CharClass::Space {
+            while let Some(&(p, g)) = clusters.peek() {
+                if g.starts_with('\n')
+                    || g.starts_with('\r')
+                    || grapheme_class(g) != CharClass::Space
+                {
                     break;
                 }
                 target = p;
-                chars.next();
+                clusters.next();
             }
-            if let Some(&(_, ch)) = chars.peek()
-                && ch != '\n'
-                && ch != '\r'
+            if let Some(&(_, g)) = clusters.peek()
+                && !g.starts_with('\n')
+                && !g.starts_with('\r')
             {
-                cur_class = char_class(ch);
+                cur_class = grapheme_class(g);
             } else {
                 return actual.start + target as u64;
             }
         }
-        while let Some(&(p, ch)) = chars.peek() {
-            if ch == '\n' || ch == '\r' || char_class(ch) != cur_class {
+        while let Some(&(p, g)) = clusters.peek() {
+            if g.starts_with('\n') || g.starts_with('\r') || grapheme_class(g) != cur_class {
                 break;
             }
             target = p;
-            chars.next();
+            clusters.next();
         }
         actual.start + target as u64
     }
@@ -1284,5 +1315,79 @@ mod tests {
         assert_eq!(doc.read(s1..s2).unwrap(), " 中文测试");
         let back = word_step(&doc, doc.len(), false);
         assert_eq!(doc.read(back..doc.len()).unwrap(), "world_123");
+    }
+
+    #[test]
+    fn inline_wrap_succeeds_adjacent_to_multibyte_and_supplementary_chars() {
+        let mut doc = Document::new("𠮷hello𠮷 中文world🥰");
+        let start = "𠮷".len() as u64;
+        let end = start + "hello".len() as u64;
+        let plan = toggle_inline_wrap(&doc, start..end, "**", "**").expect("must wrap next to 𠮷");
+        let (_, sel) = doc.apply_plan(plan).unwrap();
+        assert_eq!(doc.read(0..doc.len()).unwrap(), "𠮷**hello**𠮷 中文world🥰");
+        let (a, b) = sel.unwrap();
+        assert_eq!(doc.read(a.0..b.0).unwrap(), "hello");
+
+        // Unwrap surrounding `**` still works next to 𠮷.
+        let unwrap = toggle_inline_wrap(&doc, a.0..b.0, "**", "**").expect("must unwrap");
+        doc.apply_plan(unwrap).unwrap();
+        assert_eq!(doc.read(0..doc.len()).unwrap(), "𠮷hello𠮷 中文world🥰");
+
+        // Multi-byte tag delimiters `<u>...</u>` next to CJK and emoji.
+        let w_start = "𠮷hello𠮷 中文".len() as u64;
+        let w_end = w_start + "world".len() as u64;
+        let u_plan = toggle_inline_wrap(&doc, w_start..w_end, "<u>", "</u>")
+            .expect("must wrap <u> next to CJK/emoji");
+        doc.apply_plan(u_plan).unwrap();
+        assert_eq!(
+            doc.read(0..doc.len()).unwrap(),
+            "𠮷hello𠮷 中文<u>world</u>🥰"
+        );
+    }
+
+    #[test]
+    fn word_ops_respect_grapheme_clusters_and_supplementary_cjk() {
+        // Combining marks must never be split by word_step or word_range_at.
+        let comb = Document::new("café cafe\u{301} a\u{308}\u{301} 1️⃣");
+        let s1 = word_step(&comb, 0, true);
+        assert_eq!(comb.read(0..s1).unwrap(), "café");
+        let s2 = word_step(&comb, s1, true);
+        assert_eq!(comb.read(s1..s2).unwrap(), " cafe\u{301}");
+        let s3 = word_step(&comb, s2, true);
+        assert_eq!(comb.read(s2..s3).unwrap(), " a\u{308}\u{301}");
+        let s4 = word_step(&comb, s3, true);
+        assert_eq!(comb.read(s3..s4).unwrap(), " 1️⃣");
+
+        // Backward word_step also respects grapheme clusters.
+        let b1 = word_step(&comb, comb.len(), false);
+        assert_eq!(comb.read(b1..comb.len()).unwrap(), "1️⃣");
+        let b2 = word_step(&comb, b1, false);
+        assert_eq!(comb.read(b2..b1).unwrap(), "a\u{308}\u{301} ");
+
+        // Double-click word_range_at never splits combining marks or keycaps.
+        let nfd_pos = "café ".len() as u64 + 2;
+        assert_eq!(
+            comb.read(word_range_at(&comb, nfd_pos).unwrap()).unwrap(),
+            "cafe\u{301}"
+        );
+        let keycap_pos = comb.len() - "1️⃣".len() as u64;
+        assert_eq!(
+            comb.read(word_range_at(&comb, keycap_pos).unwrap())
+                .unwrap(),
+            "1️⃣"
+        );
+
+        // Supplementary CJK Extension B (`𠮷`, `𠀀`, `𪚥`) belongs to Cjk class with BMP CJK.
+        let cjk = Document::new("姓名 𠮷野 𠀀𪚥 🥰 👨‍👩‍👧‍👦");
+        let yoshino = "姓名 ".len() as u64;
+        assert_eq!(
+            cjk.read(word_range_at(&cjk, yoshino).unwrap()).unwrap(),
+            "𠮷野"
+        );
+        let ext_b = "姓名 𠮷野 ".len() as u64;
+        assert_eq!(
+            cjk.read(word_range_at(&cjk, ext_b).unwrap()).unwrap(),
+            "𠀀𪚥"
+        );
     }
 }

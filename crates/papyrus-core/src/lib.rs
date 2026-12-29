@@ -955,6 +955,11 @@ impl Snapshot {
                 scanned = 0;
             }
         }
+        // Align byte-wise prefix and suffix back to valid UTF-8 scalar boundaries so
+        // multi-byte characters sharing leading/trailing bytes (e.g. `𠮷` vs `𠀀`) are never split.
+        while prefix > 0 && !other_text.is_char_boundary(prefix) {
+            prefix -= 1;
+        }
         let max_suffix = limit - prefix;
         let mut suffix = 0usize;
         scanned = 0;
@@ -982,6 +987,12 @@ impl Snapshot {
                 check_cancel(cancel)?;
                 scanned = 0;
             }
+        }
+        while suffix > 0
+            && (!other_text.is_char_boundary(b.len() - suffix)
+                || !self.content.is_boundary((a_len - suffix) as u64)?)
+        {
+            suffix -= 1;
         }
         check_cancel(cancel)?;
         Ok(Some((
@@ -1628,11 +1639,25 @@ impl Document {
     ) -> io::Result<(Change, Option<(BytePos, BytePos)>)> {
         self.break_undo_group();
         let change = self.transact(plan.base_version, plan.edits)?;
-        let len = self.len();
-        let selection = plan
-            .selection_after
-            .map(|(a, b)| (BytePos(a.0.min(len)), BytePos(b.0.min(len))));
+        let selection = match plan.selection_after {
+            Some((a, b)) => Some((
+                BytePos(self.clamp_edit_boundary(a.0)?),
+                BytePos(self.clamp_edit_boundary(b.0)?),
+            )),
+            None => None,
+        };
         Ok((change, selection))
+    }
+
+    fn clamp_edit_boundary(&self, pos: u64) -> io::Result<u64> {
+        let clamped = pos.min(self.len());
+        let mut aligned = self.current.content.aligned_floor(clamped)?;
+        if aligned > 0 && !self.current.content.edit_boundary(aligned)? {
+            // `aligned` is already a UTF-8 char boundary, so failing `edit_boundary`
+            // means it landed on `\n` inside a `\r\n` pair; step back to `\r`.
+            aligned -= 1;
+        }
+        Ok(aligned)
     }
 
     fn change(&self, map: PositionMap) -> Change {

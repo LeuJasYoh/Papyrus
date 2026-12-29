@@ -841,7 +841,20 @@ fn local_grapheme_back(text: &str, boundary: usize, count: usize) -> usize {
     }
     let mut window = 256usize;
     loop {
-        let low = text.floor_char_boundary(boundary.saturating_sub(window));
+        let mut low = text.floor_char_boundary(boundary.saturating_sub(window));
+        // Anchor `low` outside Regional Indicator runs (`\u{1F1E6}..=\u{1F1FF}`), ZWJ,
+        // variation selectors, skin-tone modifiers, and combining marks so grapheme
+        // pairing parity (e.g. repeated flags `🇨🇳🇨🇳...`) is never inverted.
+        while low > 0 {
+            let prev_char = text[..low].chars().next_back();
+            let curr_char = text[low..].chars().next();
+            let unsafe_seam = prev_char.is_some_and(is_grapheme_extender_or_ri)
+                || curr_char.is_some_and(is_grapheme_extender_or_ri);
+            if !unsafe_seam {
+                break;
+            }
+            low = text.floor_char_boundary(low.saturating_sub(1));
+        }
         // Grapheme clusters can span code points; only count boundaries once we reach BOF or have enough margin.
         let starts: Vec<usize> = UnicodeSegmentation::grapheme_indices(&text[low..boundary], true)
             .map(|(offset, _)| low + offset)
@@ -854,6 +867,23 @@ fn local_grapheme_back(text: &str, boundary: usize, count: usize) -> usize {
         }
         window = window.saturating_mul(2);
     }
+}
+
+fn is_grapheme_extender_or_ri(c: char) -> bool {
+    matches!(
+        c,
+        '\u{1F1E6}'..='\u{1F1FF}'
+            | '\u{200D}'
+            | '\u{FE0E}'
+            | '\u{FE0F}'
+            | '\u{20E3}'
+            | '\u{1F3FB}'..='\u{1F3FF}'
+            | '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
 }
 
 fn local_grapheme_forward(text: &str, boundary: usize, count: usize) -> usize {
@@ -1170,5 +1200,159 @@ mod tests {
         let results = index.quick_open("中文", 10);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].title, "Real Title");
+    }
+
+    #[test]
+    fn snippet_never_splits_repeated_regional_indicator_flags() {
+        let mut index = SearchIndex::new();
+        // Offset 407 - 256 = 151 -> floor_char_boundary = 149, which lands on the
+        // second regional indicator `🇳` of a `🇨🇳` flag if parity context is ignored.
+        let text = format!("a{}中中target", "🇨🇳".repeat(50));
+        index.upsert("flags.md", text.clone());
+        let hit = &index.search("target", 5)[0].matches[0];
+        assert!(
+            hit.snippet.starts_with("🇨🇳"),
+            "snippet split flag grapheme cluster: {:?}",
+            hit.snippet.chars().take(4).collect::<Vec<_>>()
+        );
+        let graphemes: Vec<&str> =
+            UnicodeSegmentation::graphemes(hit.snippet.as_str(), true).collect();
+        assert!(
+            !graphemes.contains(&"🇳🇨"),
+            "snippet mis-paired regional indicators: {graphemes:?}"
+        );
+        assert_eq!(
+            &text[hit.snippet_byte_start as usize
+                ..hit.snippet_byte_start as usize + hit.snippet.len()],
+            hit.snippet.as_str()
+        );
+        assert_eq!(
+            hit.snippet_start as usize,
+            text[..hit.snippet_byte_start as usize]
+                .encode_utf16()
+                .count()
+        );
+    }
+
+    #[test]
+    fn case_folding_length_changes_adjacent_multiline_and_exact_scalar_semantics() {
+        let mut index = SearchIndex::new();
+        // Case-folding UTF-8 / UTF-16 length changes:
+        // İ (2B, 1 u16) <-> i\u{307} (3B, 2 u16), Ⱥ (2B) <-> ⱥ (3B), K (1B) <-> K (3B), ẞ (3B) <-> ß (2B)
+        let text =
+            "İi\u{307}İ ȺⱥȺ KKk ẞß SS\né|e\u{301}|a\u{308}\u{301}\n姓名 𠮷野 🥰\n👨‍👩‍👧‍👦 👍🏽 🇨🇳 ✈︎ ✈️ 1️⃣";
+        index.upsert("unicode.md", text);
+
+        // İ matches both İ (2B, 1 u16) and i\u{307} (3B, 2 u16) with exact byte & UTF-16 spans.
+        let dotted = &index.search("İ", 10)[0];
+        assert_eq!(dotted.count, 3);
+        let slices: Vec<&str> = dotted
+            .matches
+            .iter()
+            .map(|m| &text[m.byte_start as usize..(m.byte_start + m.byte_length) as usize])
+            .collect();
+        assert_eq!(slices, vec!["İ", "i\u{307}", "İ"]);
+        for m in &dotted.matches {
+            assert_eq!(
+                m.start as usize,
+                text[..m.byte_start as usize].encode_utf16().count()
+            );
+            assert_eq!(
+                m.length as usize,
+                text[m.byte_start as usize..(m.byte_start + m.byte_length) as usize]
+                    .encode_utf16()
+                    .count()
+            );
+        }
+
+        // Adjacent Ⱥ <-> ⱥ (2B <-> 3B)
+        let a_stroke = &index.search("ⱥ", 10)[0];
+        assert_eq!(a_stroke.count, 3);
+        assert_eq!(
+            a_stroke
+                .matches
+                .iter()
+                .map(|m| &text[m.byte_start as usize..(m.byte_start + m.byte_length) as usize])
+                .collect::<Vec<_>>(),
+            vec!["Ⱥ", "ⱥ", "Ⱥ"]
+        );
+
+        // Adjacent K <-> K (1B <-> 3B)
+        let kelvin = &index.search("k", 10)[0];
+        assert_eq!(kelvin.count, 3);
+        assert_eq!(
+            kelvin
+                .matches
+                .iter()
+                .map(|m| &text[m.byte_start as usize..(m.byte_start + m.byte_length) as usize])
+                .collect::<Vec<_>>(),
+            vec!["K", "K", "k"]
+        );
+
+        // ẞ <-> ß (3B <-> 2B); ß does not fold to SS under char::to_lowercase
+        let eszett = &index.search("ß", 10)[0];
+        assert_eq!(eszett.count, 2);
+        assert_eq!(
+            eszett
+                .matches
+                .iter()
+                .map(|m| &text[m.byte_start as usize..(m.byte_start + m.byte_length) as usize])
+                .collect::<Vec<_>>(),
+            vec!["ẞ", "ß"]
+        );
+        assert_eq!(index.search("ss", 10)[0].count, 1);
+
+        // Exact scalar comparison: never normalize NFC ("é") <-> NFD ("e\u{301}"),
+        // and searching "e" must not widen to consume "\u{301}".
+        let nfc = &index.search("é", 10)[0];
+        assert_eq!(nfc.count, 1);
+        assert_eq!(
+            &text[nfc.matches[0].byte_start as usize
+                ..(nfc.matches[0].byte_start + nfc.matches[0].byte_length) as usize],
+            "é"
+        );
+        let nfd = &index.search("e\u{301}", 10)[0];
+        assert_eq!(nfd.count, 1);
+        assert_eq!(
+            &text[nfd.matches[0].byte_start as usize
+                ..(nfd.matches[0].byte_start + nfd.matches[0].byte_length) as usize],
+            "e\u{301}"
+        );
+        let plain_e = &index.search("e", 10)[0];
+        assert_eq!(plain_e.count, 1);
+        assert_eq!(
+            &text[plain_e.matches[0].byte_start as usize
+                ..(plain_e.matches[0].byte_start + plain_e.matches[0].byte_length) as usize],
+            "e"
+        );
+
+        // Multiline hit across supplementary plane and emoji
+        let multi = &index.search("🥰\n👨‍👩‍👧‍👦", 10)[0];
+        assert_eq!(multi.count, 1);
+        let m = &multi.matches[0];
+        assert_eq!(m.line, 3);
+        assert_eq!(
+            &text[m.byte_start as usize..(m.byte_start + m.byte_length) as usize],
+            "🥰\n👨‍👩‍👧‍👦"
+        );
+        assert_eq!(
+            m.start as usize,
+            text[..m.byte_start as usize].encode_utf16().count()
+        );
+        assert_eq!(m.length as usize, "🥰\n👨‍👩‍👧‍👦".encode_utf16().count());
+
+        // Quick-open highlight ranges map UTF-16 back to valid UTF-8 byte spans across non-BMP & İ
+        let mut qo = SearchIndex::new();
+        let title = "𠮷野 İstanbul 👨‍👩‍👧‍👦";
+        qo.upsert("dir/𠮷野.md", format!("# {title}\n"));
+        let res = &qo.quick_open("𠮷i👨‍", 5)[0];
+        let byte_ranges = utf16_ranges_to_byte_ranges(&res.title, &res.title_matches);
+        for r in &byte_ranges {
+            assert!(res.title.is_char_boundary(r.start));
+            assert!(res.title.is_char_boundary(r.end));
+            assert!(r.start < r.end);
+        }
+        assert_eq!(&res.title[byte_ranges[0].clone()], "𠮷");
+        assert_eq!(&res.title[byte_ranges[1].clone()], "İ");
     }
 }

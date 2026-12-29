@@ -667,11 +667,26 @@ fn decode(bytes: &[u8]) -> (String, Encoding, bool) {
     }
     let (text, _, errors) = GBK.decode(bytes);
     let (encoded, _, encode_errors) = GBK.encode(&text);
-    let cjk = text
-        .chars()
-        .filter(|ch| ('\u{3400}'..='\u{9fff}').contains(ch))
-        .count();
-    if !errors && !encode_errors && encoded.as_ref() == bytes && cjk >= 2 {
+    // Require >= 2 standard GB2312 common Hanzi byte pairs (`0xB0..=0xF7`, `0xA1..=0xFE`)
+    // in addition to lossless GBK roundtrip so Shift_JIS (`0x81..=0x9F`) files are not
+    // misclassified as writable GBK.
+    let mut gb2312_hanzi = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        if b0 < 0x80 {
+            i += 1;
+        } else if i + 1 < bytes.len() {
+            let b1 = bytes[i + 1];
+            if (0xB0..=0xF7).contains(&b0) && (0xA1..=0xFE).contains(&b1) {
+                gb2312_hanzi += 1;
+            }
+            i += 2;
+        } else {
+            break;
+        }
+    }
+    if !errors && !encode_errors && encoded.as_ref() == bytes && gb2312_hanzi >= 2 {
         return (text.into_owned(), Encoding::Gbk, false);
     }
     (

@@ -561,3 +561,655 @@ fn over_budget_transaction_remains_undoable() {
     assert!(doc.undo().unwrap().is_some());
     assert_eq!(doc.read(0..doc.len()).unwrap(), "seed");
 }
+
+fn format_scalars_window(scalars: &[char], center: usize) -> String {
+    let lo = center.saturating_sub(6);
+    let hi = (center + 7).min(scalars.len());
+    let mut out = String::new();
+    if lo > 0 {
+        out.push_str("... ");
+    }
+    for (idx, ch) in scalars[lo..hi].iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        out.push_str(&format!("U+{:04X}", *ch as u32));
+    }
+    if hi < scalars.len() {
+        out.push_str(" ...");
+    }
+    out
+}
+
+fn assert_exact_scalars(actual: &str, expected: &str, context: &str) {
+    let actual_chars: Vec<char> = actual.chars().collect();
+    let expected_chars: Vec<char> = expected.chars().collect();
+    if actual_chars != expected_chars || actual.as_bytes() != expected.as_bytes() {
+        let diff_idx = actual_chars
+            .iter()
+            .zip(expected_chars.iter())
+            .position(|(a, b)| a != b)
+            .unwrap_or_else(|| actual_chars.len().min(expected_chars.len()));
+        let actual_cp = actual_chars
+            .get(diff_idx)
+            .map(|c| format!("U+{:04X}", *c as u32))
+            .unwrap_or_else(|| "<EOF>".to_string());
+        let expected_cp = expected_chars
+            .get(diff_idx)
+            .map(|c| format!("U+{:04X}", *c as u32))
+            .unwrap_or_else(|| "<EOF>".to_string());
+        panic!(
+            "{context}: exact scalar mismatch at scalar index {diff_idx}: actual={actual_cp} vs expected={expected_cp} (lens: actual={} scalars/{} bytes, expected={} scalars/{} bytes)\n  actual window:   [{}]\n  expected window: [{}]",
+            actual_chars.len(),
+            actual.len(),
+            expected_chars.len(),
+            expected.len(),
+            format_scalars_window(&actual_chars, diff_idx),
+            format_scalars_window(&expected_chars, diff_idx),
+        );
+    }
+}
+
+const UNICODE_GROUPS: &[(&str, &str)] = &[
+    ("supplementary", "姓名 𠮷野 🥰|𠀀𪚥"),
+    ("combining_nfc_nfd", "é|e\u{301}|a\u{308}\u{301}"),
+    ("complex_emoji", "👨‍👩‍👧‍👦 👍🏽 🇨🇳 ✈︎ ✈️ 1️⃣"),
+    (
+        "multilingual_rtl_indic_thai",
+        "中文 Ελληνικά Кириллица العربية 123 (ABC) עברית 42 किताब ภาษาไทย",
+    ),
+    ("whitespace_controls", "a\r\nb\u{00A0}c\u{200B}d\te   \r\n"),
+];
+
+fn is_reference_edit_boundary(text: &str, pos: usize) -> bool {
+    if pos > text.len() || !text.is_char_boundary(pos) {
+        return false;
+    }
+    if pos > 0 && pos < text.len() {
+        let bytes = text.as_bytes();
+        if bytes[pos - 1] == b'\r' && bytes[pos] == b'\n' {
+            return false;
+        }
+    }
+    true
+}
+
+fn verify_snapshot_unicode_window(
+    snap: &Snapshot,
+    reference: &str,
+    window: Range<usize>,
+    label: &str,
+) {
+    assert_eq!(snap.len(), reference.len() as u64, "{label}: length");
+    let got_window = snap.read(window.start as u64..window.end as u64).unwrap();
+    assert_exact_scalars(&got_window, &reference[window.clone()], label);
+
+    let full_graphemes: Vec<usize> = reference
+        .grapheme_indices(true)
+        .map(|(i, _)| i)
+        .chain(std::iter::once(reference.len()))
+        .collect();
+
+    // Check every byte offset in the window: continuation bytes, CRLF interiors,
+    // valid scalar boundaries (representable coordinates), surrogate interiors,
+    // and enclosing grapheme boundaries.
+    for byte_pos in window.start..=window.end {
+        let pos = byte_pos as u64;
+        if !reference.is_char_boundary(byte_pos) {
+            assert_eq!(
+                snap.byte_to_utf16(pos).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{label}: byte_to_utf16 must reject UTF-8 continuation byte {byte_pos}"
+            );
+            assert_eq!(
+                snap.next_grapheme(pos).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{label}: next_grapheme must reject UTF-8 continuation byte {byte_pos}"
+            );
+            assert_eq!(
+                snap.previous_grapheme(pos).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{label}: previous_grapheme must reject UTF-8 continuation byte {byte_pos}"
+            );
+            assert_eq!(
+                snap.read(pos..pos).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{label}: read must reject UTF-8 continuation byte {byte_pos}"
+            );
+            let (clamped, slice) = snap.read_window(pos..pos).unwrap();
+            assert_eq!(clamped.start, clamped.end);
+            assert!(reference.is_char_boundary(clamped.start as usize));
+            assert_eq!(slice, "");
+            continue;
+        }
+
+        if !is_reference_edit_boundary(reference, byte_pos) {
+            // CRLF interior (\r|\n)
+            assert_eq!(
+                snap.byte_to_utf16(pos).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{label}: byte_to_utf16 must reject CRLF interior {byte_pos}"
+            );
+            assert_eq!(
+                snap.next_grapheme(pos).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{label}: next_grapheme must reject CRLF interior {byte_pos}"
+            );
+            assert_eq!(
+                snap.previous_grapheme(pos).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{label}: previous_grapheme must reject CRLF interior {byte_pos}"
+            );
+            let crlf_units = ref_units(reference, pos);
+            assert_eq!(
+                snap.utf16_to_byte(crlf_units).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{label}: utf16_to_byte must reject CRLF interior units={crlf_units}"
+            );
+            continue;
+        }
+
+        // Valid edit_boundary (representable UTF-8 & UTF-16 coordinate).
+        let expected_u16 = ref_units(reference, pos);
+        let actual_u16 = snap.byte_to_utf16(pos).unwrap();
+        assert_eq!(
+            actual_u16, expected_u16,
+            "{label}: byte_to_utf16 mismatch at byte {byte_pos}"
+        );
+        assert_eq!(
+            snap.utf16_to_byte(actual_u16).unwrap(),
+            pos,
+            "{label}: utf16_to_byte roundtrip failed at byte {byte_pos} (u16={actual_u16})"
+        );
+
+        // If this scalar encodes to a UTF-16 surrogate pair, its interior unit must fail.
+        if let Some(ch) = reference[byte_pos..].chars().next()
+            && ch.len_utf16() == 2
+        {
+            assert_eq!(
+                snap.utf16_to_byte(actual_u16 + 1).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{label}: utf16_to_byte must reject surrogate interior of U+{:04X} at u16={}",
+                ch as u32,
+                actual_u16 + 1
+            );
+        }
+
+        // Verify grapheme stepping for both grapheme boundaries AND interior
+        // scalar coordinates inside multi-scalar grapheme clusters.
+        match full_graphemes.binary_search(&byte_pos) {
+            Ok(g_idx) => {
+                let expected_next = if g_idx + 1 < full_graphemes.len() {
+                    full_graphemes[g_idx + 1] as u64
+                } else {
+                    reference.len() as u64
+                };
+                let expected_prev = if g_idx > 0 {
+                    full_graphemes[g_idx - 1] as u64
+                } else {
+                    0
+                };
+                assert_eq!(
+                    snap.next_grapheme(pos).unwrap(),
+                    expected_next,
+                    "{label}: next_grapheme at grapheme boundary {byte_pos}"
+                );
+                assert_eq!(
+                    snap.previous_grapheme(pos).unwrap(),
+                    expected_prev,
+                    "{label}: previous_grapheme at grapheme boundary {byte_pos}"
+                );
+            }
+            Err(insert_idx) => {
+                // Interior scalar boundary of a multi-scalar grapheme cluster:
+                // representable for UTF-16 coordinates, snaps to enclosing grapheme edges.
+                let expected_prev = full_graphemes[insert_idx - 1] as u64;
+                let expected_next = full_graphemes[insert_idx] as u64;
+                assert_eq!(
+                    snap.next_grapheme(pos).unwrap(),
+                    expected_next,
+                    "{label}: next_grapheme at interior scalar {byte_pos}"
+                );
+                assert_eq!(
+                    snap.previous_grapheme(pos).unwrap(),
+                    expected_prev,
+                    "{label}: previous_grapheme at interior scalar {byte_pos}"
+                );
+            }
+        }
+    }
+
+    // Out-of-bounds checks: zero panics, clean InvalidInput errors.
+    let total_u16 = ref_units(reference, reference.len() as u64);
+    for oob_byte in [reference.len() as u64 + 1, u64::MAX] {
+        assert_eq!(
+            snap.byte_to_utf16(oob_byte).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            snap.next_grapheme(oob_byte).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            snap.previous_grapheme(oob_byte).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+    for oob_u16 in [total_u16 + 1, u64::MAX] {
+        assert_eq!(
+            snap.utf16_to_byte(oob_u16).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+}
+
+#[test]
+fn unicode_groups_cross_chunk_boundaries_on_both_backends() {
+    // Test across Rope chunk boundaries (1 KiB), BytesSource read boundaries (4 KiB),
+    // Utf16Index checkpoint stride (8 KiB), and LargeText BLOCK boundary (256 KiB).
+    let combined_payload: String = UNICODE_GROUPS
+        .iter()
+        .map(|(_, s)| *s)
+        .collect::<Vec<_>>()
+        .join(" | ");
+
+    for &(boundary_name, target_boundary) in &[
+        ("rope_chunk_1k", 1024usize),
+        ("read_chunk_4k", 4096usize),
+        ("utf16_stride_8k", UTF16_CHECKPOINT_STRIDE),
+        ("large_block_256k", BLOCK as usize),
+    ] {
+        for &(group_name, group) in UNICODE_GROUPS {
+            // Place the group so different interior bytes land right on `target_boundary`.
+            for shift in [0usize, 1, 2, 3, group.len() / 2] {
+                let prefix_len = target_boundary.saturating_sub(shift);
+                let mut text = String::with_capacity(prefix_len + group.len() + 64);
+                text.push_str(&"a".repeat(prefix_len));
+                let start = text.len();
+                text.push_str(group);
+                let end = text.len();
+                text.push_str("Z\r\n");
+
+                let window = start.saturating_sub(4)..(end + 3).min(text.len());
+                let label = format!("{boundary_name}/{group_name}/shift={shift}");
+
+                // 1. Rope backend
+                let rope_doc = Document::new(&text);
+                verify_snapshot_unicode_window(
+                    &rope_doc.snapshot(),
+                    &text,
+                    window.clone(),
+                    &format!("rope:{label}"),
+                );
+
+                // 2. LargeText unindexed (slow path)
+                let unindexed = Document::from_large(Arc::new(BytesSource {
+                    bytes: text.as_bytes().to_owned(),
+                    changed: AtomicBool::new(false),
+                }))
+                .unwrap();
+                verify_snapshot_unicode_window(
+                    &unindexed.snapshot(),
+                    &text,
+                    window.clone(),
+                    &format!("large_unindexed:{label}"),
+                );
+
+                // 3. LargeText indexed pristine (checkpoint path, utf16_offset == None)
+                let (mut large_doc, _) = indexed_large(&text);
+                verify_snapshot_unicode_window(
+                    &large_doc.snapshot(),
+                    &text,
+                    window.clone(),
+                    &format!("large_indexed:{label}"),
+                );
+
+                // 4. LargeText indexed + edited at start (populates utf16_offset on all pieces)
+                let insert = "𠮷";
+                large_doc.replace(0..0, insert).unwrap();
+                let mut edited = String::with_capacity(insert.len() + text.len());
+                edited.push_str(insert);
+                edited.push_str(&text);
+                let shifted_window = (window.start + insert.len())..(window.end + insert.len());
+                verify_snapshot_unicode_window(
+                    &large_doc.snapshot(),
+                    &edited,
+                    shifted_window,
+                    &format!("large_edited:{label}"),
+                );
+            }
+        }
+    }
+
+    // Also verify all groups placed consecutively right across BLOCK (256 KiB).
+    let mut big = "b".repeat(BLOCK as usize - 10);
+    let win_start = big.len();
+    big.push_str(&combined_payload);
+    let win_end = big.len();
+    big.push_str(&"c".repeat(64));
+    for (name, doc) in [
+        ("rope_combined", Document::new(&big)),
+        ("large_combined", indexed_large(&big).0),
+    ] {
+        verify_snapshot_unicode_window(&doc.snapshot(), &big, win_start..win_end, name);
+        let mut streamed = Vec::new();
+        doc.snapshot().write_to(&mut streamed).unwrap();
+        let streamed_str = std::str::from_utf8(&streamed).unwrap();
+        assert_exact_scalars(streamed_str, &big, &format!("{name}:write_to"));
+    }
+}
+
+#[test]
+fn unicode_invalid_edits_and_cross_chunk_mutations_undo_redo_savepoint() {
+    let mut base = "x".repeat(BLOCK as usize - 6);
+    let pivot = base.len() as u64;
+    // Place 4-byte char, combining NFD, ZWJ emoji, RTL, and CRLF right across BLOCK.
+    let mid = "𠮷é|e\u{301}|a\u{308}\u{301}👨‍👩‍👧‍👦👍🏽🇨🇳✈︎✈️1️⃣العربية\r\nकिताबภาษาไทย\u{00A0}\u{200B}\t ";
+    base.push_str(mid);
+    base.push_str(&"y".repeat(64));
+
+    for (backend, mut doc) in [
+        ("rope", Document::new(&base)),
+        ("large", indexed_large(&base).0),
+    ] {
+        let initial_id = doc.content_id();
+        let initial_version = doc.version();
+
+        // 1. Reject UTF-8 continuation bytes inside 𠮷 (pivot..pivot+4) without mutating.
+        for interior in [pivot + 1, pivot + 2, pivot + 3] {
+            assert_eq!(
+                doc.replace(interior..interior, "Z").unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{backend}: insert at UTF-8 continuation byte {interior} must fail"
+            );
+            assert_eq!(
+                doc.replace(pivot..interior, "").unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{backend}: delete ending at UTF-8 continuation byte {interior} must fail"
+            );
+            assert_eq!(
+                doc.replace(interior..pivot + 4, "").unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{backend}: delete starting at UTF-8 continuation byte {interior} must fail"
+            );
+        }
+
+        // 2. Reject CRLF interior edits without accidentally deleting \r or \n.
+        let crlf_pos = base.find("\r\n").unwrap() as u64;
+        let crlf_mid = crlf_pos + 1;
+        assert_eq!(
+            doc.replace(crlf_mid..crlf_mid, "Z").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            doc.replace(crlf_pos..crlf_mid, "").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            doc.replace(crlf_mid..crlf_pos + 2, "").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // Confirm zero mutation after all rejected edits.
+        assert_eq!(doc.version(), initial_version);
+        assert_eq!(doc.content_id(), initial_id);
+        assert!(!doc.is_dirty());
+        assert_exact_scalars(
+            &doc.read(0..doc.len()).unwrap(),
+            &base,
+            &format!("{backend}:after_rejected_edits"),
+        );
+
+        // 3. Cross-chunk replace spanning BLOCK boundary: replace `𠮷é|e\u{301}` with `𠀀𪚥 🥰|e\u{301}`.
+        let del_end = pivot + "𠮷é|e\u{301}".len() as u64;
+        let replacement = "𠀀𪚥 🥰|e\u{301}";
+        let c1 = doc.replace(pivot..del_end, replacement).unwrap();
+        let mut stage1 = base.clone();
+        stage1.replace_range(pivot as usize..del_end as usize, replacement);
+        assert_exact_scalars(
+            &doc.read(0..doc.len()).unwrap(),
+            &stage1,
+            &format!("{backend}:stage1"),
+        );
+        assert!(doc.is_dirty());
+        assert_eq!(c1.map.map(pivot, Affinity::Left), pivot);
+        assert_eq!(
+            c1.map.map(pivot, Affinity::Right),
+            pivot + replacement.len() as u64
+        );
+        assert_eq!(
+            c1.map.map(del_end, Affinity::Left),
+            pivot + replacement.len() as u64
+        );
+
+        // Mark stage1 as saved savepoint.
+        let saved_snap = doc.snapshot();
+        doc.mark_saved(saved_snap.content_id());
+        assert!(!doc.is_dirty());
+
+        // 4. Multi-edit transaction: insert > MAX_MERGED_ADDED_BYTES + RTL/emoji + delete CRLF cleanly.
+        let big_insert = format!("{}עברית 42 🇨🇳", "𠮷".repeat(1200)); // > 4096 bytes
+        let stage1_crlf = stage1.find("\r\n").unwrap() as u64;
+        let c2 = doc
+            .transact(
+                doc.version(),
+                vec![
+                    Edit {
+                        range: pivot..pivot,
+                        text: big_insert.clone(),
+                    },
+                    Edit {
+                        range: stage1_crlf..stage1_crlf + 2,
+                        text: "\n".into(),
+                    },
+                ],
+            )
+            .unwrap();
+        let mut stage2 = stage1.clone();
+        stage2.replace_range(stage1_crlf as usize..stage1_crlf as usize + 2, "\n");
+        stage2.insert_str(pivot as usize, &big_insert);
+        assert_exact_scalars(
+            &doc.read(0..doc.len()).unwrap(),
+            &stage2,
+            &format!("{backend}:stage2"),
+        );
+        assert!(doc.is_dirty());
+        assert_eq!(c2.map.map(pivot, Affinity::Left), pivot);
+        assert_eq!(
+            c2.map.map(pivot, Affinity::Right),
+            pivot + big_insert.len() as u64
+        );
+
+        // Verify UTF-16 roundtrips across piece boundaries after edits.
+        let probe_start = pivot as usize;
+        let probe_end = (pivot as usize + big_insert.len() + 64).min(stage2.len());
+        let probe_end = char_boundary_near(&stage2, probe_end as u64) as usize;
+        verify_snapshot_unicode_window(
+            &doc.snapshot(),
+            &stage2,
+            probe_start..probe_end,
+            &format!("{backend}:stage2_window"),
+        );
+
+        // 5. Undo -> stage1 (clean savepoint), undo -> base (dirty), redo -> stage1 (clean), redo -> stage2 (dirty).
+        let u1 = doc.undo().unwrap().unwrap();
+        assert_exact_scalars(
+            &doc.read(0..doc.len()).unwrap(),
+            &stage1,
+            &format!("{backend}:undo_to_stage1"),
+        );
+        assert!(!doc.is_dirty());
+        assert_eq!(
+            u1.map.map(pivot + big_insert.len() as u64, Affinity::Left),
+            pivot
+        );
+
+        doc.undo().unwrap().unwrap();
+        assert_exact_scalars(
+            &doc.read(0..doc.len()).unwrap(),
+            &base,
+            &format!("{backend}:undo_to_base"),
+        );
+        assert!(doc.is_dirty());
+
+        doc.redo().unwrap().unwrap();
+        assert_exact_scalars(
+            &doc.read(0..doc.len()).unwrap(),
+            &stage1,
+            &format!("{backend}:redo_to_stage1"),
+        );
+        assert!(!doc.is_dirty());
+
+        doc.redo().unwrap().unwrap();
+        assert_exact_scalars(
+            &doc.read(0..doc.len()).unwrap(),
+            &stage2,
+            &format!("{backend}:redo_to_stage2"),
+        );
+        assert!(doc.is_dirty());
+
+        // Streamed write_to matches exact UTF-8 bytes without normalization.
+        let mut bytes = Vec::new();
+        doc.snapshot().write_to(&mut bytes).unwrap();
+        assert_exact_scalars(
+            std::str::from_utf8(&bytes).unwrap(),
+            &stage2,
+            &format!("{backend}:stage2_write_to"),
+        );
+        let mut saved_bytes = Vec::new();
+        saved_snap.write_to(&mut saved_bytes).unwrap();
+        assert_exact_scalars(
+            std::str::from_utf8(&saved_bytes).unwrap(),
+            &stage1,
+            &format!("{backend}:saved_snap_write_to"),
+        );
+    }
+}
+
+#[test]
+fn line_index_handles_crlf_and_standalone_cr_across_block_boundary() {
+    // Place \r at BLOCK - 1 and \n at BLOCK so CRLF splits across BLOCK.
+    let mut text = "a".repeat(BLOCK as usize - 1);
+    text.push_str("\r\n𠮷\r");
+    // Also place standalone \r at 2*BLOCK - 1 followed by 4-byte char at 2*BLOCK.
+    let pad = (2 * BLOCK as usize - 1) - text.len();
+    text.push_str(&"b".repeat(pad));
+    text.push_str("\r🥰\n末\r");
+
+    for (name, doc) in [
+        ("rope", Document::new(&text)),
+        ("large", indexed_large(&text).0),
+    ] {
+        let index = doc.index(&AtomicBool::new(false)).unwrap();
+        let snap = doc.snapshot();
+        assert_eq!(index.line_count(), 6, "{name}: line_count");
+        let expected_starts = [
+            0u64,
+            BLOCK + 1,
+            BLOCK + 1 + "𠮷\r".len() as u64,
+            2 * BLOCK,
+            2 * BLOCK + "🥰\n".len() as u64,
+            text.len() as u64,
+        ];
+        for (line, expected) in expected_starts.iter().enumerate() {
+            assert_eq!(
+                index.line_start(&snap, line as u64).unwrap(),
+                *expected,
+                "{name}: line {line}"
+            );
+        }
+    }
+}
+
+#[test]
+fn diff_with_str_aligns_multibyte_boundaries() {
+    let cases = [
+        ("supplementary_shared_prefix", "𠮷", "𠀀"),
+        ("emoji_shared_prefix_and_suffix", "😀", "🚀"),
+        ("cjk_shared_prefix", "中", "串"),
+        ("latin_nfc_shared_prefix", "é", "è"),
+        ("combining_mark_shared_prefix", "a\u{301}", "a\u{302}"),
+        ("zwj_emoji_change", "prefix 👨‍👩‍👧‍👦 suffix", "prefix 👩‍👩‍👧‍👦 suffix"),
+        (
+            "across_rope_chunk",
+            &format!("{}𠮷{}", "a".repeat(2048), "b".repeat(2048)),
+            &format!("{}𠀀{}", "a".repeat(2048), "b".repeat(2048)),
+        ),
+    ];
+    let cancel = AtomicBool::new(false);
+    for (name, before, after) in cases {
+        let doc = Document::new(before);
+        let snap = doc.snapshot();
+        let (start, before_end, after_end) = snap.diff_with_str(after, &cancel).unwrap().unwrap();
+        assert!(
+            before.is_char_boundary(start as usize),
+            "{name}: start={start} is not a char boundary in before"
+        );
+        assert!(
+            before.is_char_boundary(before_end as usize),
+            "{name}: before_end={before_end} is not a char boundary in before"
+        );
+        assert!(
+            after.is_char_boundary(start as usize),
+            "{name}: start={start} is not a char boundary in after"
+        );
+        assert!(
+            after.is_char_boundary(after_end as usize),
+            "{name}: after_end={after_end} is not a char boundary in after"
+        );
+        // Slicing both texts with the returned ranges must succeed without error/panic
+        // and reconstruct the exact diff.
+        let _ = snap.read(start..before_end).unwrap();
+        let reconstructed = format!(
+            "{}{}{}",
+            &before[..start as usize],
+            &after[start as usize..after_end as usize],
+            &before[before_end as usize..],
+        );
+        assert_exact_scalars(&reconstructed, after, name);
+    }
+}
+
+#[test]
+fn apply_plan_clamps_selection_to_valid_edit_boundary() {
+    let text = "𠮷\r\n中";
+    // Byte layout: 𠮷 = 0..4, \r = 4, \n = 5, 中 = 6..9
+    for (backend, mut doc) in [
+        ("rope", Document::new(text)),
+        ("large", indexed_large(text).0),
+    ] {
+        // Selection landing inside 4-byte 𠮷 (byte 2) and inside \r\n (byte 5).
+        let plan = EditPlan {
+            base_version: doc.version(),
+            edits: vec![],
+            selection_after: Some((BytePos(2), BytePos(5))),
+        };
+        let (_, sel) = doc.apply_plan(plan).unwrap();
+        let (a, b) = sel.unwrap();
+        assert_eq!(
+            a,
+            BytePos(0),
+            "{backend}: mid-char must clamp to char start"
+        );
+        assert_eq!(b, BytePos(4), "{backend}: CRLF interior must clamp to CR");
+        assert!(doc.byte_to_utf16(a.0).is_ok());
+        assert!(doc.byte_to_utf16(b.0).is_ok());
+
+        // Selection landing inside 3-byte 中 (byte 7) and past EOF (byte 999).
+        let plan2 = EditPlan {
+            base_version: doc.version(),
+            edits: vec![],
+            selection_after: Some((BytePos(7), BytePos(999))),
+        };
+        let (_, sel2) = doc.apply_plan(plan2).unwrap();
+        let (a2, b2) = sel2.unwrap();
+        assert_eq!(
+            a2,
+            BytePos(6),
+            "{backend}: mid-CJK must clamp to char start"
+        );
+        assert_eq!(b2, BytePos(9), "{backend}: past EOF must clamp to len");
+        assert!(doc.byte_to_utf16(a2.0).is_ok());
+        assert!(doc.byte_to_utf16(b2.0).is_ok());
+    }
+}

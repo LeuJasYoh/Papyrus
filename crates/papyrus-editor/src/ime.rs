@@ -287,21 +287,27 @@ impl EntityInputHandler for Editor {
         cx: &mut Context<Self>,
     ) {
         self.top = self.source_offset(self.top);
+        let explicit_disp = match range {
+            Some(r) => match self.bytes_for_utf16_range(r) {
+                Some(r) => Some(r),
+                None => return,
+            },
+            None => None,
+        };
         if let Some(c) = self.composition.take() {
-            if text.is_empty() {
+            let (doc_range, replacement) = if let Some(disp) = explicit_disp {
+                resolve_display_range_against_composition(disp, &c, text)
+            } else {
+                (c.original, text.to_owned())
+            };
+            if replacement.is_empty() && doc_range.is_empty() {
                 self.changed(window, cx);
                 return;
             }
-            self.update_text(c.original, text, window, cx);
+            self.update_text(doc_range, &replacement, window, cx);
             return;
         }
-        let range = match range {
-            Some(r) => match self.bytes_for_utf16_range(r) {
-                Some(r) => r,
-                None => return,
-            },
-            None => self.range(),
-        };
+        let range = explicit_disp.unwrap_or_else(|| self.range());
         if !self.single_line
             && !self.read_only
             && self.document.is_writable()
@@ -332,15 +338,33 @@ impl EntityInputHandler for Editor {
         }
         // Keep the existing mark until range validation succeeds. A rejected
         // update must not discard the IME's still-active replacement range.
-        let original = if let Some(c) = &self.composition {
-            c.original.clone()
-        } else if let Some(r) = range {
-            let Some(r) = self.bytes_for_utf16_range(r) else {
-                return;
-            };
-            r
+        let explicit_disp = match range {
+            Some(r) => {
+                let Some(r) = self.bytes_for_utf16_range(r) else {
+                    return;
+                };
+                Some(r)
+            }
+            None => None,
+        };
+        let (original, merged_text, prefix_bytes) = if let Some(c) = &self.composition {
+            if let Some(disp) = explicit_disp {
+                let a = c.original.start;
+                let b = a + c.text.len() as u64;
+                let keep_pre = if disp.start > a && disp.start < b {
+                    &c.text[..(disp.start - a) as usize]
+                } else {
+                    ""
+                };
+                let (doc_range, merged) = resolve_display_range_against_composition(disp, c, text);
+                (doc_range, merged, keep_pre.len() as u64)
+            } else {
+                (c.original.clone(), text.to_owned(), 0)
+            }
+        } else if let Some(r) = explicit_disp {
+            (r, text.to_owned(), 0)
         } else {
-            self.range()
+            (self.range(), text.to_owned(), 0)
         };
         if !self.check_edit_range(&original, cx) {
             self.changed(window, cx);
@@ -348,11 +372,16 @@ impl EntityInputHandler for Editor {
         }
         let selection = selected
             .filter(|r| r.start <= r.end)
-            .and_then(|r| Some(utf16_byte(text, r.start)?..utf16_byte(text, r.end)?))
-            .unwrap_or(text.len() as u64..text.len() as u64);
+            .and_then(|r| {
+                Some(
+                    prefix_bytes + utf16_byte(text, r.start)?
+                        ..prefix_bytes + utf16_byte(text, r.end)?,
+                )
+            })
+            .unwrap_or(merged_text.len() as u64..merged_text.len() as u64);
         self.composition = Some(Composition {
             original,
-            text: text.to_owned(),
+            text: merged_text,
             selection,
         });
         self.link_target = None;
@@ -402,6 +431,46 @@ impl EntityInputHandler for Editor {
     }
 }
 
+/// Maps a display-space byte range (which includes active preedit text) back to a
+/// document-space byte range and merged replacement text when an IME composition is active.
+fn resolve_display_range_against_composition(
+    disp: Range<u64>,
+    c: &Composition,
+    text: &str,
+) -> (Range<u64>, String) {
+    let a = c.original.start;
+    let b = a + c.text.len() as u64;
+    if disp.end <= a {
+        return (disp, text.to_owned());
+    }
+    if disp.start >= b {
+        let start = c.original.end + (disp.start - b);
+        let end = c.original.end + (disp.end - b);
+        return (start..end, text.to_owned());
+    }
+    let doc_start = if disp.start <= a {
+        disp.start
+    } else {
+        c.original.start
+    };
+    let doc_end = if disp.end >= b {
+        c.original.end + (disp.end - b)
+    } else {
+        c.original.end
+    };
+    let keep_pre = if disp.start > a && disp.start < b {
+        c.text.get(..(disp.start - a) as usize).unwrap_or("")
+    } else {
+        ""
+    };
+    let keep_suf = if disp.end > a && disp.end < b {
+        c.text.get((disp.end - a) as usize..).unwrap_or("")
+    } else {
+        ""
+    };
+    (doc_start..doc_end, format!("{keep_pre}{text}{keep_suf}"))
+}
+
 fn lookup_emoji_shortcode(code: &str) -> Option<&'static str> {
     match code.to_ascii_lowercase().as_str() {
         "smile" | "grinning" => Some("😄"),
@@ -442,5 +511,282 @@ fn lookup_emoji_shortcode(code: &str) -> Option<&'static str> {
         "coffee" => Some("☕"),
         "eyes" => Some("👀"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod unicode_tests {
+    use crate::{Document, Editor};
+    use gpui::{AppContext, Bounds, EntityInputHandler, point, px, size};
+    use unicode_segmentation::UnicodeSegmentation;
+
+    #[gpui::test]
+    fn editing_respects_grapheme_clusters_across_combining_supplementary_and_emoji(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        cx.update(|w, cx| {
+            let samples = [
+                "é|e\u{301}|a\u{308}\u{301}",
+                "姓名 𠮷野 🥰 𠀀𪚥",
+                "👨‍👩‍👧‍👦 👍🏽 🇨🇳 ✈︎ ✈️ 1️⃣",
+            ];
+            for sample in samples {
+                let expected_boundaries: Vec<u64> = sample
+                    .grapheme_indices(true)
+                    .map(|(i, _)| i as u64)
+                    .chain(std::iter::once(sample.len() as u64))
+                    .collect();
+                let editor = cx.new(|cx| Editor::new(Document::new(sample), cx));
+                editor.update(cx, |e, cx| {
+                    e.set_preview(false, cx);
+                    // Right arrow steps strictly through extended grapheme boundaries.
+                    let mut forward = vec![e.caret];
+                    while e.caret < e.document.len() {
+                        e.move_horizontal(true, false, w, cx);
+                        forward.push(e.caret);
+                    }
+                    assert_eq!(forward, expected_boundaries, "Right steps for {sample:?}");
+
+                    // Left arrow reverses through the exact same grapheme boundaries.
+                    let mut backward = vec![e.caret];
+                    while e.caret > 0 {
+                        e.move_horizontal(false, false, w, cx);
+                        backward.push(e.caret);
+                    }
+                    backward.reverse();
+                    assert_eq!(backward, expected_boundaries, "Left steps for {sample:?}");
+
+                    // Shift+Right selection selects one full grapheme at a time, Copy/Paste roundtrips.
+                    e.move_horizontal(true, true, w, cx);
+                    let first_grapheme = sample.graphemes(true).next().unwrap();
+                    assert_eq!(e.document.read(e.range()).unwrap(), first_grapheme);
+                    let copied = e.document.read(e.range()).unwrap();
+                    e.move_to(e.document.len(), false, w, cx);
+                    e.insert_line(false, w, cx);
+                    e.update_text(e.range(), &copied, w, cx);
+                    assert_eq!(
+                        e.document.read(0..e.document.len()).unwrap(),
+                        format!("{sample}\n{first_grapheme}")
+                    );
+                    e.undo(w, cx);
+                    e.undo(w, cx);
+                    assert_eq!(e.document.read(0..e.document.len()).unwrap(), sample);
+                    e.redo(w, cx);
+                    e.redo(w, cx);
+                    assert_eq!(
+                        e.document.read(0..e.document.len()).unwrap(),
+                        format!("{sample}\n{first_grapheme}")
+                    );
+                    e.undo(w, cx);
+                    e.undo(w, cx);
+
+                    // Backspace from end deletes one complete grapheme cluster per press.
+                    e.move_to(e.document.len(), false, w, cx);
+                    let mut remaining_graphemes: Vec<&str> = sample.graphemes(true).collect();
+                    while !remaining_graphemes.is_empty() {
+                        remaining_graphemes.pop();
+                        e.delete_direction(false, w, cx);
+                        assert_eq!(
+                            e.document.read(0..e.document.len()).unwrap(),
+                            remaining_graphemes.concat(),
+                            "Backspace for {sample:?}"
+                        );
+                    }
+                    // Undo restores back to original text cleanly (grouped or step-by-step).
+                    while e.document.can_undo() {
+                        e.undo(w, cx);
+                    }
+                    assert_eq!(e.document.read(0..e.document.len()).unwrap(), sample);
+
+                    // Delete from start deletes one complete grapheme cluster per press.
+                    e.move_to(0, false, w, cx);
+                    let mut forward_graphemes: std::collections::VecDeque<&str> =
+                        sample.graphemes(true).collect();
+                    while !forward_graphemes.is_empty() {
+                        forward_graphemes.pop_front();
+                        e.delete_direction(true, w, cx);
+                        let expected: String = forward_graphemes.iter().copied().collect();
+                        assert_eq!(
+                            e.document.read(0..e.document.len()).unwrap(),
+                            expected,
+                            "Delete for {sample:?}"
+                        );
+                    }
+                });
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn ime_preedit_update_cancel_blur_commit_undo_and_exact_platform_range_with_non_bmp(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        cx.update(|w, cx| {
+            let prefix = "𠮷野 🥰 👨‍👩‍👧‍👦 ";
+            let prefix_u16 = prefix.encode_utf16().count();
+            let editor = cx.new(|cx| Editor::new(Document::new(prefix), cx));
+            editor.update(cx, |e, cx| {
+                let bounds = Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)));
+                e.move_to(prefix.len() as u64, false, w, cx);
+                e.request_parse(w, cx);
+                e.layout_surface(bounds, w, cx);
+
+                // 1. Preedit start + update after non-BMP & ZWJ emoji.
+                let base_ver = e.document.version();
+                e.replace_and_mark_text_in_range(None, "ni", Some(2..2), w, cx);
+                assert_eq!(e.marked_text_range(w, cx), Some(prefix_u16..prefix_u16 + 2));
+                assert_eq!(
+                    e.selected_text_range(false, w, cx).unwrap().range,
+                    prefix_u16 + 2..prefix_u16 + 2
+                );
+                assert_eq!(e.text_length_utf16(w, cx), Some(prefix_u16 + 2));
+                let mut adj = None;
+                assert_eq!(
+                    e.text_for_range(0..prefix_u16 + 2, &mut adj, w, cx)
+                        .as_deref(),
+                    Some("𠮷野 🥰 👨‍👩‍👧‍👦 ni")
+                );
+
+                // Update preedit with non-BMP emoji inside preedit.
+                e.replace_and_mark_text_in_range(None, "ni🥰hao", Some(4..4), w, cx);
+                let pre_u16 = "ni🥰hao".encode_utf16().count(); // 2 + 2 + 3 = 7
+                assert_eq!(
+                    e.marked_text_range(w, cx),
+                    Some(prefix_u16..prefix_u16 + pre_u16)
+                );
+                assert_eq!(
+                    e.selected_text_range(false, w, cx).unwrap().range,
+                    prefix_u16 + 4..prefix_u16 + 4
+                );
+                assert_eq!(e.document.version(), base_ver);
+
+                // Simulate transient blur (focus_out clears selecting/editing_line, keeps composition).
+                e.selecting = false;
+                e.editing_line = None;
+                e.changed(w, cx);
+                assert!(e.is_composing());
+                assert_eq!(
+                    e.marked_text_range(w, cx),
+                    Some(prefix_u16..prefix_u16 + pre_u16)
+                );
+
+                // Cancel composition leaves durable document untouched.
+                e.unmark_text(w, cx);
+                assert!(!e.is_composing());
+                assert_eq!(e.document.version(), base_ver);
+                assert_eq!(e.document.read(0..e.document.len()).unwrap(), prefix);
+
+                // Commit and undo.
+                e.replace_and_mark_text_in_range(None, "nihao", Some(5..5), w, cx);
+                e.replace_text_in_range(None, "你好𠮷", w, cx);
+                assert!(!e.is_composing());
+                assert_eq!(
+                    e.document.read(0..e.document.len()).unwrap(),
+                    format!("{prefix}你好𠮷")
+                );
+                assert_eq!(
+                    e.selected_text_range(false, w, cx).unwrap().range,
+                    prefix_u16 + 4..prefix_u16 + 4
+                );
+                e.undo(w, cx);
+                assert_eq!(e.document.read(0..e.document.len()).unwrap(), prefix);
+                assert_eq!(e.caret, prefix.len() as u64);
+            });
+
+            // 2. IME must obey platform-supplied replacement range strictly without widening
+            //    to an entire grapheme cluster (e.g. replacing only U+0301 in "e\u{301}").
+            let comb_ed = cx.new(|cx| Editor::new(Document::new("e\u{301}x"), cx));
+            comb_ed.update(cx, |e, cx| {
+                // UTF-16: 'e' = 0..1, '\u{301}' = 1..2, 'x' = 2..3.
+                e.replace_and_mark_text_in_range(Some(1..2), "\u{308}", Some(1..1), w, cx);
+                assert_eq!(e.marked_text_range(w, cx), Some(1..2));
+                e.replace_text_in_range(None, "\u{308}", w, cx);
+                assert_eq!(e.document.read(0..e.document.len()).unwrap(), "e\u{308}x");
+            });
+
+            // 3. Explicit platform replacement range during active composition must be obeyed
+            //    (e.g. reconversion/expansion covering preceding non-BMP emoji).
+            let reconv_ed = cx.new(|cx| Editor::new(Document::new("𠮷野 🥰"), cx));
+            reconv_ed.update(cx, |e, cx| {
+                // UTF-16: '𠮷'(0..2) '野'(2..3) ' '(3..4) '🥰'(4..6)
+                e.move_to(e.document.len(), false, w, cx);
+                e.replace_and_mark_text_in_range(None, "wo", Some(2..2), w, cx);
+                // Platform replaces UTF-16 4..8 ('🥰' + "wo") with "我".
+                e.replace_text_in_range(Some(4..8), "我", w, cx);
+                assert_eq!(e.document.read(0..e.document.len()).unwrap(), "𠮷野 我");
+
+                // Same for replace_and_mark_text_in_range expanding over preceding '野' (2..3) + ' '(3..4) + '我'(4..5).
+                e.replace_and_mark_text_in_range(None, "a", Some(1..1), w, cx);
+                // Display is "𠮷野 我a": '𠮷'(0..2) '野'(2..3) ' '(3..4) '我'(4..5) 'a'(5..6)
+                e.replace_and_mark_text_in_range(Some(4..6), "们", Some(1..1), w, cx);
+                e.replace_text_in_range(None, "们", w, cx);
+                assert_eq!(e.document.read(0..e.document.len()).unwrap(), "𠮷野 们");
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn source_preview_toggle_cursor_mapping_with_supplementary_and_combining_marks(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        cx.update(|w, cx| {
+            let md = "# **𠮷野 🥰**\n\n- é|e\u{301}|a\u{308}\u{301}\n- [👨‍👩‍👧‍👦 👍🏽 🇨🇳 ✈︎ ✈️ 1️⃣](https://example.com) 𠀀𪚥\n";
+            let editor = cx.new(|cx| Editor::new(Document::new(md), cx));
+            editor.update(cx, |e, cx| {
+                let bounds = Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)));
+                let probe_offsets = [
+                    md.find("𠮷").unwrap() as u64,
+                    md.find("野").unwrap() as u64,
+                    md.find("🥰").unwrap() as u64,
+                    md.find("e\u{301}").unwrap() as u64,
+                    md.find("a\u{308}\u{301}").unwrap() as u64,
+                    md.find("👨‍👩‍👧‍👦").unwrap() as u64,
+                    md.find("1️⃣").unwrap() as u64,
+                    md.find("𠀀").unwrap() as u64,
+                    md.find("𪚥").unwrap() as u64,
+                ];
+                for &pos in &probe_offsets {
+                    e.move_to(pos, false, w, cx);
+                    assert!(e.is_preview());
+                    e.request_parse(w, cx);
+                    let prev_paint = e.layout_surface(bounds, w, cx);
+                    let prev_row = prev_paint
+                        .rows
+                        .iter()
+                        .rfind(|r| pos >= r.start && pos <= r.end)
+                        .expect("caret row in preview");
+                    let prev_x = prev_row.x(pos);
+                    assert!(f32::from(prev_x).is_finite());
+                    let hit_pos = prev_row.hit(prev_x);
+                    assert!(
+                        md.is_char_boundary(hit_pos as usize),
+                        "preview hit split UTF-8 at {hit_pos}"
+                    );
+
+                    // Toggle to source mode: caret source offset stays exact.
+                    e.toggle_preview(w, cx);
+                    assert!(!e.is_preview());
+                    assert_eq!(e.caret, pos);
+                    let src_paint = e.layout_surface(bounds, w, cx);
+                    let src_row = src_paint
+                        .rows
+                        .iter()
+                        .rfind(|r| pos >= r.start && pos <= r.end)
+                        .expect("caret row in source");
+                    let src_x = src_row.x(pos);
+                    assert!(f32::from(src_x).is_finite());
+                    let src_hit = src_row.hit(src_x);
+                    assert_eq!(src_hit, pos, "source hit roundtrip for offset {pos}");
+
+                    // Toggle back to preview mode: caret remains exact.
+                    e.toggle_preview(w, cx);
+                    assert!(e.is_preview());
+                    assert_eq!(e.caret, pos);
+                }
+            });
+        });
     }
 }
