@@ -7,6 +7,7 @@ use pulldown_cmark::BlockQuoteKind;
 use super::images::{
     ResolvedImage, base64_encode, encode_flattened_png, image_size, resolve_image, resolve_rich,
 };
+use super::native::{LineSegment, PdfOp, TextAnchor, parse_hex_rgb};
 use super::parse::{Block, Inline, Script, Style};
 use super::table::layout_table;
 use super::text::{
@@ -40,12 +41,14 @@ pub(super) struct LayoutCtx<'a> {
     pub(super) images: usize,
 }
 
-/// Accumulates SVG bodies per page and tracks the vertical cursor.
+/// Accumulates SVG bodies and native vector `PdfOp`s per page while tracking the vertical cursor.
 pub(super) struct Paginator {
     page_size: PageSize,
     theme: PdfTheme,
     pages: Vec<String>,
     body: String,
+    op_pages: Vec<Vec<PdfOp>>,
+    ops: Vec<PdfOp>,
     pub(super) y: f32,
     elements: usize,
 }
@@ -57,6 +60,8 @@ impl Paginator {
             theme,
             pages: Vec::new(),
             body: String::new(),
+            op_pages: Vec::new(),
+            ops: Vec::new(),
             y: theme.margin_top,
             elements: 0,
         }
@@ -83,6 +88,7 @@ impl Paginator {
             return Err(invalid_input("page count exceeds the limit"));
         }
         self.pages.push(std::mem::take(&mut self.body));
+        self.op_pages.push(std::mem::take(&mut self.ops));
         self.y = self.theme.margin_top;
         self.elements = 0;
         Ok(())
@@ -112,6 +118,13 @@ impl Paginator {
         height: f32,
         fill: &str,
     ) -> io::Result<()> {
+        self.ops.push(PdfOp::FillRect {
+            x,
+            y,
+            width,
+            height,
+            rgb: parse_hex_rgb(fill),
+        });
         self.emit(format!(
             "<rect x=\"{x:.2}\" y=\"{y:.2}\" width=\"{width:.2}\" height=\"{height:.2}\" fill=\"{fill}\"/>"
         ))
@@ -126,6 +139,14 @@ impl Paginator {
         stroke: &str,
         stroke_width: f32,
     ) -> io::Result<()> {
+        self.ops.push(PdfOp::StrokeRect {
+            x,
+            y,
+            width,
+            height,
+            rgb: parse_hex_rgb(stroke),
+            stroke_width,
+        });
         self.emit(format!(
             "<rect x=\"{x:.2}\" y=\"{y:.2}\" width=\"{width:.2}\" height=\"{height:.2}\" \
              fill=\"none\" stroke=\"{stroke}\" stroke-width=\"{stroke_width:.2}\"/>"
@@ -141,9 +162,69 @@ impl Paginator {
         stroke: &str,
         stroke_width: f32,
     ) -> io::Result<()> {
+        self.ops.push(PdfOp::Line {
+            x1,
+            y1,
+            x2,
+            y2,
+            rgb: parse_hex_rgb(stroke),
+            stroke_width,
+        });
         self.emit(format!(
             "<line x1=\"{x1:.2}\" y1=\"{y1:.2}\" x2=\"{x2:.2}\" y2=\"{y2:.2}\" \
              stroke=\"{stroke}\" stroke-width=\"{stroke_width:.2}\"/>"
+        ))
+    }
+
+    pub(super) fn image_png(
+        &mut self,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        png_base64: &str,
+        png_bytes: Arc<Vec<u8>>,
+    ) -> io::Result<()> {
+        self.ops.push(PdfOp::Image {
+            x,
+            y,
+            width,
+            height,
+            png_bytes,
+        });
+        self.emit(format!(
+            "<image x=\"{x:.2}\" y=\"{y:.2}\" width=\"{width:.2}\" height=\"{height:.2}\" \
+             preserveAspectRatio=\"none\" href=\"data:image/png;base64,{png_base64}\"/>"
+        ))
+    }
+
+    pub(super) fn anchored_text(
+        &mut self,
+        x: f32,
+        baseline: f32,
+        anchor: TextAnchor,
+        font: FontSpec,
+        color: &str,
+        text: &str,
+    ) -> io::Result<()> {
+        self.ops.push(PdfOp::AnchoredText {
+            x,
+            baseline,
+            anchor,
+            font,
+            rgb: parse_hex_rgb(color),
+            text: text.to_owned(),
+        });
+        let anchor_attr = match anchor {
+            TextAnchor::Middle => "middle",
+            TextAnchor::End => "end",
+        };
+        self.emit(format!(
+            "<text x=\"{x:.2}\" y=\"{baseline:.2}\" text-anchor=\"{anchor_attr}\" \
+             font-family=\"{}\" font-size=\"{:.2}\" fill=\"{color}\">{}</text>",
+            font.families(),
+            font.size,
+            escape_xml(text),
         ))
     }
 
@@ -173,6 +254,7 @@ impl Paginator {
         );
         let mut i = 0;
         let mut images = String::new();
+        let mut segments = Vec::new();
         let mut formulas = line.formulas.iter().peekable();
         while i < line.pieces.len() {
             if let Some((_, offset, img)) = formulas.next_if(|(index, _, _)| *index == i) {
@@ -186,6 +268,13 @@ impl Paginator {
                     r#"<tspan x="{:.2}">&#x200B;</tspan>"#,
                     left + img.width
                 ));
+                segments.push(LineSegment::Formula {
+                    offset_x: *offset,
+                    top_y: top,
+                    width: img.width,
+                    height: img.height,
+                    png_bytes: Arc::clone(&img.png_bytes),
+                });
                 i += 1;
                 continue;
             }
@@ -200,6 +289,10 @@ impl Paginator {
                 text.push_str(&line.pieces[j].0);
                 j += 1;
             }
+            segments.push(LineSegment::Text {
+                text: text.clone(),
+                style,
+            });
             let spec = base.with_style(style);
             let styled = spec.bold != base.bold
                 || spec.italic != base.italic
@@ -260,15 +353,25 @@ impl Paginator {
         }
         svg.push_str("</text>");
         svg.push_str(&images);
+        if !segments.is_empty() {
+            self.ops.push(PdfOp::TextLine {
+                x,
+                baseline,
+                base,
+                rgb: parse_hex_rgb(color),
+                segments,
+            });
+        }
         self.emit(svg)
     }
 
-    pub(super) fn finish(mut self) -> io::Result<Vec<String>> {
+    pub(super) fn finish_with_ops(mut self) -> io::Result<(Vec<String>, Vec<Vec<PdfOp>>)> {
         if !self.body.is_empty() || self.pages.is_empty() {
             if self.pages.len() >= MAX_PAGES {
                 return Err(invalid_input("page count exceeds the limit"));
             }
             self.pages.push(self.body);
+            self.op_pages.push(self.ops);
         }
         if self.theme.show_page_numbers && self.pages.len() > 1 {
             let total = self.pages.len();
@@ -281,19 +384,27 @@ impl Paginator {
                 mono: false,
                 serif: self.theme.serif_body,
             };
-            for (idx, page) in self.pages.iter_mut().enumerate() {
+            let rgb = parse_hex_rgb(self.theme.footer_color);
+            for (idx, (page, ops)) in self.pages.iter_mut().zip(&mut self.op_pages).enumerate() {
+                let label = format!("{} / {}", idx + 1, total);
                 page.push_str(&format!(
                     "<text x=\"{cx:.2}\" y=\"{footer_y:.2}\" text-anchor=\"middle\" \
-                     font-family=\"{}\" font-size=\"{:.2}\" fill=\"{}\">{} / {}</text>",
+                     font-family=\"{}\" font-size=\"{:.2}\" fill=\"{}\">{label}</text>",
                     font.families(),
                     font.size,
                     self.theme.footer_color,
-                    idx + 1,
-                    total,
                 ));
+                ops.push(PdfOp::AnchoredText {
+                    x: cx,
+                    baseline: footer_y,
+                    anchor: TextAnchor::Middle,
+                    font,
+                    rgb,
+                    text: label,
+                });
             }
         }
-        Ok(self.pages)
+        Ok((self.pages, self.op_pages))
     }
 }
 
@@ -996,10 +1107,13 @@ pub(super) fn tokenize_with_inline_math(
             let scale = target_scale
                 .min(max_width / image.width().max(1) as f32)
                 .min(max_height / image.height().max(1) as f32);
+            let png_bytes = encode_flattened_png(&image)?;
+            let png = base64_encode(&png_bytes);
             pieces.push(Piece::Formula(Arc::new(FormulaImage {
                 width: image.width() as f32 * scale,
                 height: image.height() as f32 * scale,
-                png: base64_encode(&encode_flattened_png(&image)?),
+                png,
+                png_bytes: Arc::new(png_bytes),
             })));
             start = i + 1;
             ctx.images += 1;
@@ -1117,6 +1231,7 @@ fn place_resolved(
         }
         ResolvedImage::Loaded {
             png_base64,
+            png_bytes,
             width,
             height,
         } => {
@@ -1128,11 +1243,7 @@ fn place_resolved(
                 image_size(flow.width, paginator.content_height(), width, height);
             paginator.ensure_space(draw_h)?;
             let x = flow.x + ((flow.width - draw_w) / 2.0).max(0.0);
-            paginator.emit(format!(
-                "<image x=\"{x:.2}\" y=\"{:.2}\" width=\"{draw_w:.2}\" height=\"{draw_h:.2}\" \
-                 preserveAspectRatio=\"none\" href=\"data:image/png;base64,{png_base64}\"/>",
-                paginator.y,
-            ))?;
+            paginator.image_png(x, paginator.y, draw_w, draw_h, &png_base64, png_bytes)?;
             paginator.y += draw_h + 10.0;
             Ok(())
         }
@@ -1182,23 +1293,21 @@ fn place_display_math_with_tags(
     let centered_x = flow.x + ((flow.width - draw_w) * 0.5).max(0.0);
     let max_x = (flow.x + flow.width - tag_reserve - draw_w).max(flow.x);
     let x = centered_x.min(max_x);
-    let png_base64 = base64_encode(&encode_flattened_png(rgba)?);
-    paginator.emit(format!(
-        "<image x=\"{x:.2}\" y=\"{img_y:.2}\" width=\"{draw_w:.2}\" height=\"{draw_h:.2}\" \
-         preserveAspectRatio=\"none\" href=\"data:image/png;base64,{png_base64}\"/>"
-    ))?;
+    let png_bytes = encode_flattened_png(rgba)?;
+    let png_base64 = base64_encode(&png_bytes);
+    paginator.image_png(x, img_y, draw_w, draw_h, &png_base64, Arc::new(png_bytes))?;
 
     let tag_x = flow.x + flow.width;
     for (label, y_frac) in tags {
         let baseline = img_y + draw_h * y_frac + tag_mid;
-        paginator.emit(format!(
-            "<text x=\"{tag_x:.2}\" y=\"{baseline:.2}\" text-anchor=\"end\" \
-             font-family=\"{}\" font-size=\"{:.2}\" fill=\"{}\">{}</text>",
-            tag_font.families(),
-            tag_font.size,
+        paginator.anchored_text(
+            tag_x,
+            baseline,
+            TextAnchor::End,
+            tag_font,
             theme.body_color,
-            escape_xml(label),
-        ))?;
+            label,
+        )?;
     }
     paginator.y += draw_h + 10.0;
     Ok(())

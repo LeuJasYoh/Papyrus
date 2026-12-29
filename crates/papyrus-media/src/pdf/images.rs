@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::{self, Cursor, Read};
 use std::path::Path;
+use std::sync::Arc;
 
 use image::{ImageFormat, ImageReader};
 
@@ -15,6 +16,7 @@ use super::{
 pub(super) enum ResolvedImage {
     Loaded {
         png_base64: String,
+        png_bytes: Arc<Vec<u8>>,
         width: u32,
         height: u32,
     },
@@ -87,6 +89,7 @@ pub(super) fn resolve_image(doc_dir: Option<&Path>, dest: &str) -> io::Result<Re
             }
             return Ok(ResolvedImage::Loaded {
                 png_base64: base64_encode(&png),
+                png_bytes: Arc::new(png),
                 width,
                 height,
             });
@@ -131,6 +134,7 @@ pub(super) fn resolve_image(doc_dir: Option<&Path>, dest: &str) -> io::Result<Re
     let png = encode_flattened_png(&rgba)?;
     Ok(ResolvedImage::Loaded {
         png_base64: base64_encode(&png),
+        png_bytes: Arc::new(png),
         width,
         height,
     })
@@ -180,8 +184,10 @@ pub(super) fn resolve_rich(
         return Ok(None);
     };
     let scale = kind.export_scale();
+    let png = encode_flattened_png(&img)?;
     Ok(Some(ResolvedImage::Loaded {
-        png_base64: base64_encode(&encode_flattened_png(&img)?),
+        png_base64: base64_encode(&png),
+        png_bytes: Arc::new(png),
         width: (img.width() as f32 * scale).ceil() as u32,
         height: (img.height() as f32 * scale).ceil() as u32,
     }))

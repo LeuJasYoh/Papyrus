@@ -196,7 +196,7 @@ impl StreamingPdf {
 
 /// Encode a PDF text string: ASCII literal with escapes, otherwise UTF-16BE
 /// hex with a byte-order mark.
-fn pdf_string(text: &str) -> String {
+pub(super) fn pdf_string(text: &str) -> String {
     if text.is_ascii() {
         let mut out = String::from("(");
         for c in text.chars() {
@@ -220,7 +220,7 @@ fn pdf_string(text: &str) -> String {
     }
 }
 
-fn creation_date() -> String {
+pub(super) fn creation_date() -> String {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs() as i64)

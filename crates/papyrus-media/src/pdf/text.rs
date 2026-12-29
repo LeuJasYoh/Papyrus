@@ -18,7 +18,7 @@ pub(super) fn system_fontdb() -> Arc<usvg::fontdb::Database> {
 }
 
 /// Concrete font selection for a run of text.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct FontSpec {
     pub(super) size: f32,
     pub(super) bold: bool,
@@ -231,6 +231,7 @@ pub(super) fn escape_xml(text: &str) -> String {
 /// A wrappable piece: styled text, inline formula image, or forced line break.
 pub(super) struct FormulaImage {
     pub(super) png: String,
+    pub(super) png_bytes: Arc<Vec<u8>>,
     pub(super) width: f32,
     pub(super) height: f32,
 }

@@ -9,7 +9,7 @@ use super::{
 };
 
 /// Inline styling accumulated from emphasis/strong/code/strikethrough tags.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Style {
     pub(super) bold: bool,
     pub(super) italic: bool,
@@ -21,7 +21,7 @@ pub(super) struct Style {
     pub(super) color: Option<&'static str>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Script {
     Sub,
     Super,

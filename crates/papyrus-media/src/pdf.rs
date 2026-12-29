@@ -41,6 +41,7 @@
 
 mod images;
 mod layout;
+mod native;
 mod parse;
 mod table;
 mod text;
@@ -269,12 +270,13 @@ where
     let title = document_title(&blocks);
 
     let fontdb = system_fontdb();
-    let mut measurer = Measurer::new(fontdb);
+    let mut measurer = Measurer::new(std::sync::Arc::clone(&fontdb));
     let doc_dir = document
         .and_then(|doc| doc.parent())
         .and_then(|dir| fs::canonicalize(dir).ok());
 
-    let pages = paginate_with_options(&blocks, &mut measurer, doc_dir, pdf_options)?;
+    let (pages, page_ops) =
+        paginate_with_options_and_ops(&blocks, &mut measurer, doc_dir, pdf_options)?;
     check_cancel(cancel)?;
 
     if target.exists() {
@@ -285,6 +287,22 @@ where
     }
     let total_pages = pages.len();
     on_progress(0, total_pages);
+
+    // Primary path: genuine native PDF 1.4 vector text + subsetted TrueType CIDFonts
+    // + `/ToUnicode` CMaps + vector graphics + local PNG XObjects for math/diagrams/images.
+    if native::write_native_pdf(
+        &page_ops,
+        page_size,
+        &title,
+        target,
+        &fontdb,
+        cancel,
+        |done, total| on_progress(done, total),
+    )? {
+        return Ok(());
+    }
+
+    // Graceful fallback if the host OS has zero embeddable TrueType fonts.
     let mut pdf = StreamingPdf::create_temp_for(target, page_size)?;
     let mut total: usize = 0;
     let mut done_pages: usize = 0;
@@ -391,6 +409,15 @@ fn paginate_with_options(
     doc_dir: Option<PathBuf>,
     pdf_options: PdfOptions,
 ) -> io::Result<Vec<String>> {
+    paginate_with_options_and_ops(blocks, measurer, doc_dir, pdf_options).map(|(svgs, _)| svgs)
+}
+
+fn paginate_with_options_and_ops(
+    blocks: &[Block],
+    measurer: &mut Measurer,
+    doc_dir: Option<PathBuf>,
+    pdf_options: PdfOptions,
+) -> io::Result<(Vec<String>, Vec<Vec<native::PdfOp>>)> {
     let theme = PdfTheme::resolve(pdf_options.theme, pdf_options.show_page_numbers);
     let mut paginator = Paginator::new(pdf_options.page_size, theme);
     {
@@ -410,7 +437,7 @@ fn paginate_with_options(
         };
         layout_blocks(&mut paginator, &mut ctx, flow, blocks)?;
     }
-    paginator.finish()
+    paginator.finish_with_ops()
 }
 
 pub(super) fn invalid_input(message: &str) -> io::Error {
@@ -549,8 +576,12 @@ mod tests {
             .expect("ascii")
             .parse()
             .expect("page count");
-        // Objects = catalog + pages + info + 3 per page; entries = objects + 1.
-        assert_eq!(entries, 4 + 3 * pages, "object count must match pages");
+        // Native vector PDFs contain catalog + pages + info + 2 objects per page
+        // (content stream + page dict) plus subsetted font and embedded image objects.
+        assert!(
+            entries >= 4 + 2 * pages,
+            "object count ({entries}) must cover catalog, pages, info, and {pages} pages"
+        );
         pages
     }
 
@@ -611,8 +642,9 @@ mod tests {
                       A plain English paragraph with mixed 中英文 content.\n";
         let bytes = export_ok(source, None, &target);
         assert!(validate_pdf(&bytes) >= 1);
-        assert!(find_last(&bytes, b"/DCTDecode").is_some());
-        assert!(find_last(&bytes, b"/Subtype /Image").is_some());
+        assert!(find_last(&bytes, b"/Subtype /Type0").is_some());
+        assert!(find_last(&bytes, b"/ToUnicode ").is_some());
+        assert!(find_last(&bytes, b"/FlateDecode").is_some());
     }
 
     #[test]
@@ -740,6 +772,7 @@ mod tests {
                 png_base64,
                 width,
                 height,
+                ..
             } => {
                 assert_eq!((width, height), (40, 20));
                 assert!(png_base64.starts_with("iVBORw0KGgo"), "must be PNG");
@@ -1156,5 +1189,44 @@ date: 2026-12-30
         .expect("technical multi-page layout without page numbers");
         assert!(no_footer.len() >= 2);
         assert!(!no_footer[0].contains(&format!(">1 / {}<", no_footer.len())));
+    }
+
+    #[test]
+    fn native_pdf_embeds_subsetted_cid_fonts_and_selectable_unicode_text() {
+        let temp = TempDir::new("native-vector-pdf");
+        let target = temp.path().join("native.pdf");
+        let source = "\
+# 中文原生矢量标题
+
+这段正文包含 English words、**加粗**、`code_token`，以及表格与公式：
+
+| 栏目 | 说明 |
+| --- | --- |
+| 字体 | 现代无衬线（Segoe UI） |
+
+$$E = mc^2 \\label{eq1}$$
+";
+        let bytes = export_ok(source, None, &target);
+        assert_eq!(validate_pdf(&bytes), 1);
+
+        // Must emit genuine native vector CIDFontType2 + subsetted FontFile2 + ToUnicode CMap,
+        // NOT whole-page JPEG bitmaps (`/DCTDecode`).
+        assert!(find_last(&bytes, b"/Subtype /Type0").is_some());
+        assert!(find_last(&bytes, b"/Subtype /CIDFontType2").is_some());
+        assert!(find_last(&bytes, b"/FontFile2 ").is_some());
+        assert!(find_last(&bytes, b"/ToUnicode ").is_some());
+        assert!(find_last(&bytes, b"/Encoding /Identity-H").is_some());
+        assert!(
+            find_last(&bytes, b"/DCTDecode").is_none(),
+            "native vector PDF must not rasterize whole pages as JPEG"
+        );
+        // Embedded display math formula is locally rasterized as lossless FlateDecode XObject.
+        assert!(find_last(&bytes, b"/Subtype /Image").is_some());
+        // Subsetted font keeps total 1-page PDF compact (< 400 KiB instead of multi-MB unsubsetted TTF).
+        assert!(
+            bytes.len() < 400 * 1024,
+            "subsetted native PDF should stay compact, got {} bytes",
+            bytes.len()
+        );
     }
 }
