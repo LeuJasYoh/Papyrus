@@ -480,6 +480,8 @@ pub fn pandoc_with_options_cancellable(
 
     if format == "docx" {
         crate::docx_polish::polish_docx_in_place(&output_tmp)?;
+    } else if format == "latex" {
+        crate::pandoc::polish_latex_in_place(&output_tmp)?;
     }
     fs::OpenOptions::new()
         .write(true)

@@ -95,23 +95,428 @@ const PAPYRUS_TBL_BORDERS: &str = concat!(
 
 const PAPYRUS_TBL_CELL_MAR: &str = concat!(
     "<w:tblCellMar>",
-    "<w:top w:w=\"80\" w:type=\"dxa\"/>",
-    "<w:left w:w=\"115\" w:type=\"dxa\"/>",
-    "<w:bottom w:w=\"80\" w:type=\"dxa\"/>",
-    "<w:right w:w=\"115\" w:type=\"dxa\"/>",
+    "<w:top w:w=\"75\" w:type=\"dxa\"/>",
+    "<w:left w:w=\"105\" w:type=\"dxa\"/>",
+    "<w:bottom w:w=\"75\" w:type=\"dxa\"/>",
+    "<w:right w:w=\"105\" w:type=\"dxa\"/>",
     "</w:tblCellMar>",
 );
 
-/// Patch `word/document.xml` to add `<w:cantSplit/>` on every table row and crisp
-/// subtle borders + cell margins on every table lacking explicit `<w:tblBorders>`.
+/// Standard A4/Letter writing width inside 1-inch Word margins (6.25 in = 9000 twips).
+const DEFAULT_WORD_TEXT_WIDTH_DXA: f32 = 9000.0;
+/// Horizontal padding inside each table cell (left + right = 210 dxa) plus safety slack.
+const WORD_CELL_PAD_X_DXA: f32 = 240.0;
+const WORD_HEADER_SHD: &str = "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F3F5F8\"/>";
+const WORD_CELL_VALIGN: &str = "<w:vAlign w:val=\"center\"/>";
+const WORD_CELL_P_SPACING: &str =
+    "<w:spacing w:before=\"0\" w:after=\"0\" w:line=\"264\" w:lineRule=\"auto\"/>";
+
+/// Patch `word/document.xml` to optimize table column widths from cell content,
+/// enforce `<w:cantSplit/>` on every row, add crisp subtle borders, header shading,
+/// vertical centering, and clean zero-after paragraph spacing inside cells.
 fn polish_document_xml(xml: &str) -> String {
-    let with_cant_split = inject_cant_split_on_rows(xml);
-    inject_table_borders_and_margins(&with_cant_split)
+    let text_width_dxa = detect_page_text_width_dxa(xml).unwrap_or(DEFAULT_WORD_TEXT_WIDTH_DXA);
+    let mut out = String::with_capacity(xml.len() + 2048);
+    let mut rest = xml;
+    while let Some(pos) = rest.find("<w:tbl>") {
+        let Some(end_rel) = find_matching_tbl_end(&rest[pos..]) else {
+            break;
+        };
+        out.push_str(&rest[..pos]);
+        let table_xml = &rest[pos..pos + end_rel];
+        out.push_str(&polish_single_table(table_xml, text_width_dxa));
+        rest = &rest[pos + end_rel..];
+    }
+    out.push_str(rest);
+    out
 }
 
-fn inject_cant_split_on_rows(xml: &str) -> String {
-    let mut out = String::with_capacity(xml.len() + 512);
+/// Detect usable writing width in twips (`pgSz/@w - pgMar/@left - pgMar/@right`) when present.
+fn detect_page_text_width_dxa(xml: &str) -> Option<f32> {
+    let pg_sz = xml.find("<w:pgSz ")?;
+    let pg_sz_end = xml[pg_sz..].find('>')? + pg_sz;
+    let w = extract_xml_u32(&xml[pg_sz..=pg_sz_end], "w:w")? as f32;
+    let pg_mar = xml.find("<w:pgMar ")?;
+    let pg_mar_end = xml[pg_mar..].find('>')? + pg_mar;
+    let mar_tag = &xml[pg_mar..=pg_mar_end];
+    let left = extract_xml_u32(mar_tag, "w:left").unwrap_or(1440) as f32;
+    let right = extract_xml_u32(mar_tag, "w:right").unwrap_or(1440) as f32;
+    let usable = w - left - right;
+    (usable >= 4000.0 && usable <= 16000.0).then_some(usable)
+}
+
+/// Find the byte end of the outermost `<w:tbl>...</w:tbl>` starting at index 0.
+fn find_matching_tbl_end(s: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < s.len() {
+        if s[i..].starts_with("<w:tbl>") {
+            depth += 1;
+            i += "<w:tbl>".len();
+        } else if s[i..].starts_with("</w:tbl>") {
+            depth = depth.saturating_sub(1);
+            i += "</w:tbl>".len();
+            if depth == 0 {
+                return Some(i);
+            }
+        } else {
+            let next_lt = s[i + 1..].find('<').map(|d| i + 1 + d).unwrap_or(s.len());
+            i = next_lt;
+        }
+    }
+    None
+}
+
+fn polish_single_table(table_xml: &str, text_width_dxa: f32) -> String {
+    // Do not attempt nested-table column rewriting; still apply borders/cantSplit safely.
+    let has_nested = table_xml["<w:tbl>".len()..].contains("<w:tbl>");
+    let cols = count_grid_cols(table_xml);
+    let col_widths = if !has_nested && cols >= 2 {
+        Some(compute_table_col_widths_dxa(
+            table_xml,
+            cols,
+            text_width_dxa,
+        ))
+    } else {
+        None
+    };
+
+    let with_tbl_pr = polish_tbl_pr(table_xml, col_widths.as_deref());
+    let with_grid = if let Some(ref widths) = col_widths {
+        replace_tbl_grid(&with_tbl_pr, widths)
+    } else {
+        with_tbl_pr
+    };
+    polish_table_rows(&with_grid, col_widths.as_deref(), cols)
+}
+
+fn count_grid_cols(table_xml: &str) -> usize {
+    let Some(start) = table_xml.find("<w:tblGrid>") else {
+        return 0;
+    };
+    let Some(end_rel) = table_xml[start..].find("</w:tblGrid>") else {
+        return 0;
+    };
+    table_xml[start..start + end_rel]
+        .matches("<w:gridCol")
+        .count()
+}
+
+/// Estimate content-aware column widths (in twips / dxa) using the shared
+/// `papyrus_typeset::optimize_table_columns` allocator so CJK text, English phrases,
+/// parentheticals, and compact label columns receive balanced proportions in Word.
+fn compute_table_col_widths_dxa(table_xml: &str, cols: usize, total_dxa: f32) -> Vec<u32> {
+    let mut natural = vec![680.0f32; cols];
+    let mut minimum = vec![640.0f32; cols];
+    let mut weights = vec![1.0f32; cols];
+
+    for tr in iter_top_level_elements(table_xml, "<w:tr", "</w:tr>") {
+        let is_header = tr.contains("<w:tblHeader");
+        let mut col = 0usize;
+        for tc in iter_top_level_elements(tr, "<w:tc", "</w:tc>") {
+            let span = extract_grid_span(tc).max(1);
+            let span_end = (col + span).min(cols);
+            if col >= cols {
+                break;
+            }
+            let text = extract_cell_plain_text(tc);
+            // For compact slash-separated pairs like `#FFFFFF / #FAFAFA`, measure the wider
+            // side + slash so the column doesn't hoard space needed by prose columns.
+            let nat = estimate_word_column_natural_dxa(&text, is_header) + WORD_CELL_PAD_X_DXA;
+            if span == 1 {
+                natural[col] = natural[col].max(nat);
+                let min_w = estimate_word_min_width_dxa(&text, is_header, nat);
+                minimum[col] = minimum[col].max(min_w);
+                weights[col] += nat;
+            } else {
+                let cur: f32 = natural[col..span_end].iter().sum();
+                if nat > cur {
+                    let extra = (nat - cur) / (span_end - col) as f32;
+                    for slot in &mut natural[col..span_end] {
+                        *slot += extra;
+                    }
+                }
+            }
+            col += span;
+        }
+    }
+
+    let max_min = (total_dxa * 0.36).max(800.0);
+    for c in 0..cols {
+        minimum[c] = minimum[c].min(natural[c]).min(max_min);
+    }
+
+    let alloc = papyrus_typeset::optimize_table_columns(&natural, &minimum, &weights, total_dxa);
+    let target = total_dxa.round() as u32;
+    let mut widths: Vec<u32> = alloc.iter().map(|&w| (w.round() as u32).max(480)).collect();
+
+    // Transfer spare width above `natural` (or from columns that wrap anyway on `/` or spaces)
+    // to columns that are slightly below their natural single-line width.
+    let mut surplus: f32 = 0.0;
+    for c in 0..cols {
+        let cap = (natural[c] * 1.03).ceil();
+        if (widths[c] as f32) > cap {
+            let take = (widths[c] as f32 - cap).min((widths[c] as f32 - minimum[c]).max(0.0));
+            if take > 10.0 {
+                widths[c] -= take.round() as u32;
+                surplus += take;
+            }
+        }
+    }
+    if surplus > 10.0 {
+        let mut deficits: Vec<(usize, f32)> = (0..cols)
+            .filter_map(|c| {
+                let d = natural[c] - widths[c] as f32;
+                (d > 10.0).then_some((c, d))
+            })
+            .collect();
+        // Prioritize columns closest to fitting on a single line (smallest deficit first).
+        deficits.sort_by(|a, b| a.1.total_cmp(&b.1));
+        for (c, d) in deficits {
+            let give = d.min(surplus);
+            widths[c] += give.round() as u32;
+            surplus -= give;
+            if surplus < 10.0 {
+                break;
+            }
+        }
+    }
+
+    let sum: u32 = widths.iter().sum();
+    if let Some(last) = widths.last_mut() {
+        if sum < target {
+            *last += target - sum;
+        } else if sum > target && *last > (sum - target) + 480 {
+            *last -= sum - target;
+        }
+    }
+    widths
+}
+
+/// Approximate Microsoft YaHei + Calibri 10.5pt table advance width in twips (1 pt = 20 dxa).
+fn estimate_word_column_natural_dxa(text: &str, bold: bool) -> f32 {
+    // Pure non-CJK slash-separated pairs (e.g. `#FFFFFF / #FAFAFA`) naturally stack
+    // cleanly across two balanced lines without needing a giant single-line column.
+    if text.contains(" / ") && !text.chars().any(papyrus_typeset::is_cjk_wide) {
+        let mut widest = 0.0f32;
+        for part in text.split(" / ") {
+            widest = widest.max(estimate_word_text_width_dxa(part.trim(), bold) + 180.0);
+        }
+        return widest;
+    }
+    estimate_word_text_width_dxa(text, bold)
+}
+
+fn estimate_word_text_width_dxa(text: &str, bold: bool) -> f32 {
+    let scale = if bold { 1.07 } else { 1.0 };
+    let mut best = 0.0f32;
+    for line in text.split('\n') {
+        let mut w = 0.0f32;
+        for ch in line.chars() {
+            w += word_char_width_dxa(ch);
+        }
+        best = best.max(w * scale * 1.06);
+    }
+    best
+}
+
+fn word_char_width_dxa(ch: char) -> f32 {
+    if papyrus_typeset::is_cjk_wide(ch) {
+        215.0
+    } else if ch.is_ascii_whitespace() {
+        65.0
+    } else if ch.is_ascii_uppercase() {
+        130.0
+    } else if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+        106.0
+    } else {
+        100.0
+    }
+}
+
+fn estimate_word_min_width_dxa(text: &str, is_header: bool, natural: f32) -> f32 {
+    let mut min_w = 215.0 * 2.2 + WORD_CELL_PAD_X_DXA;
+    // Compact labels / status badges / headers (<= 6.5 CJK em, e.g. `学术三线表`, `Pandoc 导出`)
+    // stay single-line unless they contain an explicit slash separator (`A / B`) meant to wrap.
+    let has_slash_sep = text.contains(" / ");
+    let compact_cap = if is_header {
+        215.0 * 6.0 + WORD_CELL_PAD_X_DXA
+    } else {
+        215.0 * 6.5 + WORD_CELL_PAD_X_DXA
+    };
+    if !has_slash_sep && natural <= compact_cap {
+        min_w = min_w.max(natural);
+    }
+    // Keep short indivisible Latin tokens / hex color codes intact on one line.
+    for token in text.split(|c: char| c.is_whitespace() || c == '/') {
+        let chars = token.chars().count();
+        if chars > 0 && chars <= 14 && !token.chars().any(papyrus_typeset::is_cjk_wide) {
+            let tw = estimate_word_text_width_dxa(token, is_header) + WORD_CELL_PAD_X_DXA;
+            min_w = min_w.max(tw);
+        }
+    }
+    min_w
+}
+
+fn extract_cell_plain_text(tc_xml: &str) -> String {
+    let mut out = String::new();
+    let mut first_p = true;
+    for p in iter_top_level_elements(tc_xml, "<w:p", "</w:p>") {
+        if !first_p {
+            out.push('\n');
+        }
+        first_p = false;
+        let mut rest = p;
+        while let Some(pos) = rest.find("<w:t") {
+            let after = &rest[pos + 4..];
+            if !after
+                .as_bytes()
+                .first()
+                .is_some_and(|&b| b == b'>' || b == b' ')
+            {
+                rest = after;
+                continue;
+            }
+            let Some(gt) = after.find('>') else {
+                break;
+            };
+            let content = &after[gt + 1..];
+            let Some(end) = content.find("</w:t>") else {
+                break;
+            };
+            out.push_str(&unescape_xml_basic(&content[..end]));
+            rest = &content[end + "</w:t>".len()..];
+        }
+    }
+    out
+}
+
+fn unescape_xml_basic(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+fn extract_grid_span(tc_xml: &str) -> usize {
+    let Some(pr_start) = tc_xml.find("<w:tcPr>") else {
+        return 1;
+    };
+    let Some(pr_end) = tc_xml[pr_start..].find("</w:tcPr>") else {
+        return 1;
+    };
+    let pr = &tc_xml[pr_start..pr_start + pr_end];
+    let Some(gs) = pr.find("<w:gridSpan") else {
+        return 1;
+    };
+    let Some(gt) = pr[gs..].find('>') else {
+        return 1;
+    };
+    extract_xml_u32(&pr[gs..=gs + gt], "w:val").unwrap_or(1) as usize
+}
+
+fn extract_xml_u32(tag: &str, attr_name: &str) -> Option<u32> {
+    let needle = format!("{attr_name}=\"");
+    let pos = tag.find(&needle)?;
+    let val_start = pos + needle.len();
+    let val_end = tag[val_start..].find('"')? + val_start;
+    tag[val_start..val_end].parse().ok()
+}
+
+fn iter_top_level_elements<'a>(xml: &'a str, open_prefix: &str, close_tag: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
     let mut rest = xml;
+    while let Some(pos) = rest.find(open_prefix) {
+        let after = &rest[pos + open_prefix.len()..];
+        let valid_open = after
+            .as_bytes()
+            .first()
+            .is_some_and(|&b| b == b'>' || b == b' ');
+        if !valid_open {
+            rest = after;
+            continue;
+        }
+        let Some(end_rel) = rest[pos..].find(close_tag) else {
+            break;
+        };
+        let end = pos + end_rel + close_tag.len();
+        out.push(&rest[pos..end]);
+        rest = &rest[end..];
+    }
+    out
+}
+
+fn polish_tbl_pr(table_xml: &str, col_widths: Option<&[u32]>) -> String {
+    let Some(pos) = table_xml.find("<w:tblPr>") else {
+        return table_xml.to_owned();
+    };
+    let content_start = pos + "<w:tblPr>".len();
+    let Some(close_rel) = table_xml[content_start..].find("</w:tblPr>") else {
+        return table_xml.to_owned();
+    };
+    let inner = &table_xml[content_start..content_start + close_rel];
+    let mut patched_inner = inner.to_owned();
+    if let Some(widths) = col_widths {
+        let total: u32 = widths.iter().sum();
+        let new_tbl_w = format!("<w:tblW w:w=\"{total}\" w:type=\"dxa\"/>");
+        if let Some(w_pos) = patched_inner.find("<w:tblW")
+            && let Some(w_end) = patched_inner[w_pos..].find('>')
+        {
+            patched_inner.replace_range(w_pos..=w_pos + w_end, &new_tbl_w);
+        } else {
+            patched_inner.insert_str(0, &new_tbl_w);
+        }
+    }
+    if !patched_inner.contains("<w:tblBorders") {
+        patched_inner.push_str(PAPYRUS_TBL_BORDERS);
+    }
+    if !patched_inner.contains("<w:tblCellMar") {
+        patched_inner.push_str(PAPYRUS_TBL_CELL_MAR);
+    }
+
+    let mut out = String::with_capacity(table_xml.len() + 512);
+    out.push_str(&table_xml[..content_start]);
+    out.push_str(&patched_inner);
+    out.push_str(&table_xml[content_start + close_rel..]);
+    out
+}
+
+fn replace_tbl_grid(table_xml: &str, widths: &[u32]) -> String {
+    let Some(start) = table_xml.find("<w:tblGrid>") else {
+        return table_xml.to_owned();
+    };
+    let Some(end_rel) = table_xml[start..].find("</w:tblGrid>") else {
+        return table_xml.to_owned();
+    };
+    let end = start + end_rel + "</w:tblGrid>".len();
+    let mut grid = String::from("<w:tblGrid>");
+    for &w in widths {
+        grid.push_str(&format!("<w:gridCol w:w=\"{w}\"/>"));
+    }
+    grid.push_str("</w:tblGrid>");
+
+    let mut out = String::with_capacity(table_xml.len() + 64);
+    out.push_str(&table_xml[..start]);
+    out.push_str(&grid);
+    out.push_str(&table_xml[end..]);
+    out
+}
+
+fn polish_table_rows(table_xml: &str, col_widths: Option<&[u32]>, cols: usize) -> String {
+    let raw_rows = iter_top_level_elements(table_xml, "<w:tr", "</w:tr>");
+    let row_count = raw_rows.len();
+    // Detect if the final row is a full-width summary/footer note (single cell spanning all cols)
+    // so we keep the penultimate data row attached to it via `<w:keepNext/>`.
+    let last_is_full_span_footer = raw_rows.last().is_some_and(|tr| {
+        let cells = iter_top_level_elements(tr, "<w:tc", "</w:tc>");
+        cols >= 2 && cells.len() == 1 && extract_grid_span(cells[0]) >= cols
+    });
+    let small_table = row_count <= 7;
+
+    let mut out = String::with_capacity(table_xml.len() + 1024);
+    let mut rest = table_xml;
+    let mut row_idx = 0usize;
     while let Some(pos) = rest.find("<w:tr") {
         let after = &rest[pos + 5..];
         let is_tr = after
@@ -123,51 +528,190 @@ fn inject_cant_split_on_rows(xml: &str) -> String {
             rest = after;
             continue;
         }
-        let Some(open_end_rel) = after.find('>') else {
+        let Some(end_rel) = rest[pos..].find("</w:tr>") else {
             break;
         };
-        let open_end = pos + 5 + open_end_rel + 1;
-        out.push_str(&rest[..open_end]);
-        let tail = &rest[open_end..];
-        if let Some(after_trpr) = tail.strip_prefix("<w:trPr>")
-            && let Some(close_trpr) = after_trpr.find("</w:trPr>")
-        {
-            let inner = &after_trpr[..close_trpr];
-            out.push_str("<w:trPr>");
-            if !inner.contains("<w:cantSplit") {
-                out.push_str("<w:cantSplit/>");
-            }
-            out.push_str(inner);
-            out.push_str("</w:trPr>");
-            rest = &after_trpr[close_trpr + "</w:trPr>".len()..];
-            continue;
-        }
-        out.push_str("<w:trPr><w:cantSplit/></w:trPr>");
-        rest = tail;
+        let end = pos + end_rel + "</w:tr>".len();
+        out.push_str(&rest[..pos]);
+        let tr = &rest[pos..end];
+        let is_header = tr.contains("<w:tblHeader");
+        // Keep header rows with body, keep small tables together, and keep the last data row
+        // attached to a trailing full-width footer row.
+        let keep_with_next = row_idx + 1 < row_count
+            && (is_header || small_table || (last_is_full_span_footer && row_idx + 2 == row_count));
+        out.push_str(&polish_single_row(
+            tr,
+            col_widths,
+            is_header,
+            keep_with_next,
+        ));
+        rest = &rest[end..];
+        row_idx += 1;
     }
     out.push_str(rest);
     out
 }
 
-fn inject_table_borders_and_margins(xml: &str) -> String {
-    let mut out = String::with_capacity(xml.len() + 1024);
-    let mut rest = xml;
-    while let Some(pos) = rest.find("<w:tblPr>") {
-        let content_start = pos + "<w:tblPr>".len();
-        let Some(close_rel) = rest[content_start..].find("</w:tblPr>") else {
+fn polish_single_row(
+    tr_xml: &str,
+    col_widths: Option<&[u32]>,
+    is_header: bool,
+    keep_with_next: bool,
+) -> String {
+    let Some(open_end) = tr_xml.find('>').map(|i| i + 1) else {
+        return tr_xml.to_owned();
+    };
+    let mut out = String::with_capacity(tr_xml.len() + 256);
+    out.push_str(&tr_xml[..open_end]);
+    let mut rest = &tr_xml[open_end..];
+    if let Some(after_trpr) = rest.strip_prefix("<w:trPr>")
+        && let Some(close_trpr) = after_trpr.find("</w:trPr>")
+    {
+        let inner = &after_trpr[..close_trpr];
+        out.push_str("<w:trPr>");
+        if !inner.contains("<w:cantSplit") {
+            out.push_str("<w:cantSplit/>");
+        }
+        out.push_str(inner);
+        out.push_str("</w:trPr>");
+        rest = &after_trpr[close_trpr + "</w:trPr>".len()..];
+    } else {
+        out.push_str("<w:trPr><w:cantSplit/></w:trPr>");
+    }
+
+    let mut col = 0usize;
+    while let Some(pos) = rest.find("<w:tc") {
+        let after = &rest[pos + 5..];
+        let is_tc = after
+            .as_bytes()
+            .first()
+            .is_some_and(|&b| b == b'>' || b == b' ');
+        if !is_tc {
+            out.push_str(&rest[..pos + 5]);
+            rest = after;
+            continue;
+        }
+        let Some(end_rel) = rest[pos..].find("</w:tc>") else {
             break;
         };
-        let inner = &rest[content_start..content_start + close_rel];
-        out.push_str(&rest[..content_start]);
-        out.push_str(inner);
-        if !inner.contains("<w:tblBorders") {
-            out.push_str(PAPYRUS_TBL_BORDERS);
+        let end = pos + end_rel + "</w:tc>".len();
+        out.push_str(&rest[..pos]);
+        let tc = &rest[pos..end];
+        let span = extract_grid_span(tc).max(1);
+        let span_w = col_widths.map(|ws| {
+            let end_col = (col + span).min(ws.len());
+            ws.get(col..end_col)
+                .map(|s| s.iter().sum::<u32>())
+                .unwrap_or(0)
+        });
+        out.push_str(&polish_single_cell(tc, span_w, is_header, keep_with_next));
+        col += span;
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn polish_single_cell(
+    tc_xml: &str,
+    span_w: Option<u32>,
+    is_header: bool,
+    keep_with_next: bool,
+) -> String {
+    let Some(open_end) = tc_xml.find('>').map(|i| i + 1) else {
+        return tc_xml.to_owned();
+    };
+    let mut out = String::with_capacity(tc_xml.len() + 128);
+    out.push_str(&tc_xml[..open_end]);
+    let mut rest = &tc_xml[open_end..];
+
+    let (existing_inner, body_after_pr) = if let Some(after_pr) = rest.strip_prefix("<w:tcPr>")
+        && let Some(close_pr) = after_pr.find("</w:tcPr>")
+    {
+        (
+            &after_pr[..close_pr],
+            &after_pr[close_pr + "</w:tcPr>".len()..],
+        )
+    } else {
+        ("", rest)
+    };
+    rest = body_after_pr;
+
+    // Emit `<w:tcPr>` in valid OOXML child element order:
+    // `tcW` -> existing (`gridSpan`, `vMerge`, ...) -> `shd` -> `vAlign`.
+    let mut pr = String::from("<w:tcPr>");
+    let cleaned_inner = if let Some(w) = span_w.filter(|&v| v > 0) {
+        pr.push_str(&format!("<w:tcW w:w=\"{w}\" w:type=\"dxa\"/>"));
+        strip_self_closing_element(existing_inner, "<w:tcW")
+    } else {
+        existing_inner.to_owned()
+    };
+    let cleaned_inner = strip_self_closing_element(&cleaned_inner, "<w:vAlign");
+    pr.push_str(&cleaned_inner);
+    if is_header && !cleaned_inner.contains("<w:shd") {
+        pr.push_str(WORD_HEADER_SHD);
+    }
+    pr.push_str(WORD_CELL_VALIGN);
+    pr.push_str("</w:tcPr>");
+    out.push_str(&pr);
+    out.push_str(&polish_cell_paragraphs(rest, keep_with_next));
+    out
+}
+
+fn strip_self_closing_element(xml: &str, open_prefix: &str) -> String {
+    let mut out = xml.to_owned();
+    while let Some(pos) = out.find(open_prefix) {
+        let Some(end_rel) = out[pos..].find('>') else {
+            break;
+        };
+        out.replace_range(pos..=pos + end_rel, "");
+    }
+    out
+}
+
+fn polish_cell_paragraphs(body_xml: &str, keep_with_next: bool) -> String {
+    let mut out = String::with_capacity(body_xml.len() + 128);
+    let mut rest = body_xml;
+    while let Some(pos) = rest.find("<w:p") {
+        let after = &rest[pos + 4..];
+        let is_p = after
+            .as_bytes()
+            .first()
+            .is_some_and(|&b| b == b'>' || b == b' ');
+        if !is_p {
+            out.push_str(&rest[..pos + 4]);
+            rest = after;
+            continue;
         }
-        if !inner.contains("<w:tblCellMar") {
-            out.push_str(PAPYRUS_TBL_CELL_MAR);
+        let Some(open_end_rel) = after.find('>') else {
+            break;
+        };
+        let open_end = pos + 4 + open_end_rel + 1;
+        out.push_str(&rest[..open_end]);
+        let tail = &rest[open_end..];
+        if let Some(after_ppr) = tail.strip_prefix("<w:pPr>")
+            && let Some(close_ppr) = after_ppr.find("</w:pPr>")
+        {
+            let inner = &after_ppr[..close_ppr];
+            out.push_str("<w:pPr>");
+            if keep_with_next && !inner.contains("<w:keepNext") {
+                out.push_str("<w:keepNext/>");
+            }
+            if !inner.contains("<w:spacing") {
+                out.push_str(WORD_CELL_P_SPACING);
+            }
+            out.push_str(inner);
+            out.push_str("</w:pPr>");
+            rest = &after_ppr[close_ppr + "</w:pPr>".len()..];
+            continue;
         }
-        out.push_str("</w:tblPr>");
-        rest = &rest[content_start + close_rel + "</w:tblPr>".len()..];
+        out.push_str("<w:pPr>");
+        if keep_with_next {
+            out.push_str("<w:keepNext/>");
+        }
+        out.push_str(WORD_CELL_P_SPACING);
+        out.push_str("</w:pPr>");
+        rest = tail;
     }
     out.push_str(rest);
     out
@@ -203,10 +747,31 @@ fn polish_styles_xml(xml: &str) -> String {
     patched.push_str("w:eastAsia=\"Microsoft YaHei\" ");
     patched.push_str(&cleaned[insert_at..]);
 
-    let mut out = String::with_capacity(xml.len() + 32);
+    let mut out = String::with_capacity(xml.len() + 64);
     out.push_str(&xml[..rfonts_start]);
     out.push_str(&patched);
     out.push_str(&xml[rfonts_end..]);
+    ensure_table_style_font_size(&out)
+}
+
+/// Set `Table` style run font size to 10.5pt (`w:sz="21"`, standard Chinese 五号 table type)
+/// inside `word/styles.xml` when not already specified, keeping body text at 12pt.
+fn ensure_table_style_font_size(xml: &str) -> String {
+    let Some(pos) = xml.find("w:styleId=\"Table\"") else {
+        return xml.to_owned();
+    };
+    let Some(end_rel) = xml[pos..].find("</w:style>") else {
+        return xml.to_owned();
+    };
+    let style_block = &xml[pos..pos + end_rel];
+    if style_block.contains("<w:sz ") {
+        return xml.to_owned();
+    }
+    let insert_at = pos + end_rel;
+    let mut out = String::with_capacity(xml.len() + 64);
+    out.push_str(&xml[..insert_at]);
+    out.push_str("<w:rPr><w:sz w:val=\"21\"/><w:szCs w:val=\"21\"/></w:rPr>");
+    out.push_str(&xml[insert_at..]);
     out
 }
 
@@ -407,11 +972,37 @@ mod tests {
 
     #[test]
     fn injects_cant_split_borders_and_cjk_font_without_duplicating() {
-        let doc = "<w:tbl><w:tblPr><w:tblStyle w:val=\"Table\"/></w:tblPr><w:tr><w:tc/></w:tr><w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc/></w:tr></w:tbl>";
+        let doc = concat!(
+            "<w:tbl><w:tblPr><w:tblStyle w:val=\"Table\"/><w:tblW w:type=\"pct\" w:w=\"5000\"/></w:tblPr>",
+            "<w:tblGrid><w:gridCol w:w=\"1440\"/><w:gridCol w:w=\"1800\"/><w:gridCol w:w=\"1440\"/></w:tblGrid>",
+            "<w:tr><w:trPr><w:tblHeader w:val=\"on\"/></w:trPr>",
+            "<w:tc><w:p><w:r><w:t>短列</w:t></w:r></w:p></w:tc>",
+            "<w:tc><w:p><w:r><w:t>底色</w:t></w:r></w:p></w:tc>",
+            "<w:tc><w:p><w:r><w:t>字体气质</w:t></w:r></w:p></w:tc></w:tr>",
+            "<w:tr>",
+            "<w:tc><w:p><w:r><w:t>甲</w:t></w:r></w:p></w:tc>",
+            "<w:tc><w:p><w:r><w:t>#FFFFFF</w:t></w:r></w:p></w:tc>",
+            "<w:tc><w:p><w:r><w:t>现代无衬线（Segoe UI）</w:t></w:r></w:p></w:tc></w:tr>",
+            "</w:tbl>",
+        );
         let out = polish_document_xml(doc);
         assert_eq!(out.matches("<w:cantSplit/>").count(), 2);
         assert_eq!(out.matches("<w:tblBorders>").count(), 1);
         assert_eq!(out.matches("<w:tblCellMar>").count(), 1);
+        assert_eq!(out.matches("<w:vAlign w:val=\"center\"/>").count(), 6);
+        assert_eq!(out.matches("w:fill=\"F3F5F8\"").count(), 3);
+        assert_eq!(out.matches("w:after=\"0\"").count(), 6);
+        // Column 3 (longest content) must be wider than compact column 2 (`#FFFFFF`).
+        let cols: Vec<u32> = out
+            .split("<w:gridCol w:w=\"")
+            .skip(1)
+            .map(|s| s.split('"').next().unwrap().parse::<u32>().unwrap())
+            .collect();
+        assert_eq!(cols.len(), 3);
+        assert!(
+            cols[2] > cols[1] && cols[2] >= 2800,
+            "content-heavy column 3 should receive generous width: {cols:?}"
+        );
         // Idempotent on second pass.
         assert_eq!(polish_document_xml(&out), out);
 

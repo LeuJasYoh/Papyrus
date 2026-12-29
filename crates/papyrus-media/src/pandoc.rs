@@ -598,6 +598,21 @@ fn format_math_for_pandoc(
     }
 
     if display {
+        if target_format == "latex" {
+            let clean_tex = prepare_display_math_for_latex(trimmed);
+            if let Some(raw_env) = clean_tex.strip_prefix("RAW_ENV:") {
+                return Some(raw_env.to_owned());
+            }
+            if prefix.is_empty() {
+                return Some(format!("$$\n{clean_tex}\n$$"));
+            }
+            let indented = clean_tex
+                .lines()
+                .map(|l| format!("{prefix}{l}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Some(format!("{prefix}$$\n{indented}\n{prefix}$$"));
+        }
         if prefix.is_empty() {
             Some(format!("$$\n{trimmed}\n$$"))
         } else {
@@ -613,6 +628,195 @@ fn format_math_for_pandoc(
         let one_line = trimmed.replace('\r', "").replace('\n', " ");
         Some(format!("${}$", one_line.trim()))
     }
+}
+
+/// Prepare a display math block specifically for LaTeX output:
+/// - Strips redundant `\qquad` immediately preceding `\tag{...}` so `amsmath` puts tags flush-right.
+/// - Emits standalone AMS display environments (`align`, `gather`, `equation`, `multline`, `eqnarray`,
+///   starred or unstarred) WITHOUT an outer `$$...$$` wrapper (preventing fatal `\[ \begin{align} \]`
+///   nesting errors in real XeLaTeX/Tectonic/pdflatex compilation), hoisting any leading
+///   `\providecommand` definitions outside the math environment.
+fn prepare_display_math_for_latex(trimmed: &str) -> String {
+    let cleaned = trimmed.replace(r"\qquad\tag{", r"\tag{");
+    let (macros, body) = split_leading_providecommand(&cleaned);
+    let body_trimmed = body.trim();
+    const STANDALONE_ENVS: &[&str] = &[
+        "align",
+        "align*",
+        "gather",
+        "gather*",
+        "equation",
+        "equation*",
+        "multline",
+        "multline*",
+        "eqnarray",
+        "eqnarray*",
+    ];
+    for env in STANDALONE_ENVS {
+        let begin = format!("\\begin{{{env}}}");
+        let end = format!("\\end{{{env}}}");
+        if body_trimmed.starts_with(&begin) && body_trimmed.ends_with(&end) {
+            if macros.is_empty() {
+                return format!("RAW_ENV:{body_trimmed}");
+            }
+            return format!("RAW_ENV:{macros}\n{body_trimmed}");
+        }
+    }
+    cleaned
+}
+
+fn split_leading_providecommand(s: &str) -> (&str, &str) {
+    let mut pos = 0usize;
+    let bytes = s.as_bytes();
+    loop {
+        let rest = &s[pos..];
+        let ws = rest.len() - rest.trim_start().len();
+        pos += ws;
+        if !s[pos..].starts_with(r"\providecommand{") {
+            break;
+        }
+        let mut i = pos + r"\providecommand".len();
+        let mut groups = 0usize;
+        // Skip `{name}`, optional `[args]`, and `{body}`.
+        while i < bytes.len() && groups < 2 {
+            match bytes[i] {
+                b'[' if groups == 1 => {
+                    while i < bytes.len() && bytes[i] != b']' {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                }
+                b'{' => {
+                    let mut depth = 0usize;
+                    while i < bytes.len() {
+                        match bytes[i] {
+                            b'\\' if i + 1 < bytes.len() => i += 2,
+                            b'{' => {
+                                depth += 1;
+                                i += 1;
+                            }
+                            b'}' => {
+                                depth -= 1;
+                                i += 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            _ => i += 1,
+                        }
+                    }
+                    groups += 1;
+                }
+                b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+                _ => break,
+            }
+        }
+        if groups == 2 {
+            pos = i;
+        } else {
+            break;
+        }
+    }
+    (s[..pos].trim(), &s[pos..])
+}
+
+/// Post-process a Pandoc-generated standalone `.tex` file in place so it compiles cleanly
+/// out of the box with XeLaTeX / LuaLaTeX / Tectonic:
+/// - Injects `xeCJK` + cross-platform CJK font fallback (`Microsoft YaHei` / `Noto Sans CJK SC` / `PingFang SC` / `SimSun`).
+/// - Adds `mhchem` when `\ce{`/`\pu{` is used, `cancel` when `\cancel{` is used, `mathtools`,
+///   `ulem` when `\sout{` is used, CJK-safe `\hl` highlight macro, and `\mapsfrom` / `\mathreflectbox`.
+/// - Adds clean A4 margins (`geometry`) and balanced Chinese line spread.
+pub(crate) fn polish_latex_in_place(path: &Path) -> io::Result<()> {
+    let raw = fs::read_to_string(path)?;
+    let polished = polish_latex_tex(&raw);
+    if polished != raw {
+        fs::write(path, polished)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn polish_latex_tex(tex: &str) -> String {
+    let Some(doc_start) = tex.find(r"\begin{document}") else {
+        return tex.to_owned();
+    };
+    let preamble = &tex[..doc_start];
+    let body = &tex[doc_start..];
+
+    let mut extra = String::new();
+    extra.push_str("% Papyrus LaTeX typography and package support\n");
+    if !preamble.contains("{geometry}") && !preamble.contains("geometry}") {
+        extra.push_str("\\usepackage[a4paper,margin=2.2cm]{geometry}\n");
+    }
+    if !preamble.contains("{mathtools}") {
+        extra.push_str("\\usepackage{mathtools}\n");
+    }
+    if (body.contains(r"\ce{") || body.contains(r"\pu{")) && !preamble.contains("{mhchem}") {
+        extra.push_str("\\usepackage[version=4]{mhchem}\n");
+    }
+    if (body.contains(r"\cancel{") || body.contains(r"\bcancel{") || body.contains(r"\xcancel{"))
+        && !preamble.contains("{cancel}")
+    {
+        extra.push_str("\\usepackage{cancel}\n");
+    }
+    let needs_ulem = body.contains(r"\sout{") || body.contains(r"\st{") || body.contains(r"\ul{");
+    if needs_ulem && !preamble.contains("{ulem}") {
+        extra.push_str("\\usepackage[normalem]{ulem}\n");
+    }
+    // Pandoc loads `soul` for `\hl`, `\ul`, and `\st`, which crashes (`Reconstruction failed`)
+    // on Chinese `xeCJK` text; override all three with CJK-safe macros (`xcolor` + `ulem`).
+    let has_soul = preamble.contains("{soul}");
+    if body.contains(r"\hl{") {
+        if has_soul {
+            extra.push_str("\\renewcommand{\\hl}[1]{\\colorbox{yellow!35}{#1}}\n");
+        } else if !preamble.contains(r"\hl") {
+            extra.push_str("\\providecommand{\\hl}[1]{\\colorbox{yellow!35}{#1}}\n");
+        }
+    }
+    if body.contains(r"\ul{") {
+        if has_soul {
+            extra.push_str("\\renewcommand{\\ul}[1]{\\uline{#1}}\n");
+        } else if !preamble.contains(r"\ul") {
+            extra.push_str("\\providecommand{\\ul}[1]{\\uline{#1}}\n");
+        }
+    }
+    if body.contains(r"\st{") {
+        if has_soul {
+            extra.push_str("\\renewcommand{\\st}[1]{\\sout{#1}}\n");
+        } else if !preamble.contains(r"\st") {
+            extra.push_str("\\providecommand{\\st}[1]{\\sout{#1}}\n");
+        }
+    }
+    if body.contains(r"\mapsfrom") && !preamble.contains(r"\mapsfrom") {
+        extra.push_str(
+            "\\providecommand{\\mapsfrom}{\\mathrel{\\reflectbox{\\ensuremath{\\mapsto}}}}\n",
+        );
+    }
+    if body.contains(r"\mathreflectbox") && !preamble.contains(r"\mathreflectbox") {
+        extra.push_str(
+            "\\providecommand{\\mathreflectbox}[1]{\\mathord{\\reflectbox{\\ensuremath{#1}}}}\n",
+        );
+    }
+    if !preamble.contains("{xeCJK}") {
+        extra.push_str(concat!(
+            "\\ifPDFTeX\\else\n",
+            "  \\usepackage{xeCJK}\n",
+            "  \\IfFontExistsTF{Microsoft YaHei}{\\setCJKmainfont{Microsoft YaHei}\\setCJKsansfont{Microsoft YaHei}}{%\n",
+            "    \\IfFontExistsTF{Noto Sans CJK SC}{\\setCJKmainfont{Noto Sans CJK SC}\\setCJKsansfont{Noto Sans CJK SC}}{%\n",
+            "      \\IfFontExistsTF{PingFang SC}{\\setCJKmainfont{PingFang SC}}{%\n",
+            "        \\IfFontExistsTF{SimSun}{\\setCJKmainfont{SimSun}}{}}}}\n",
+            "  \\IfFontExistsTF{Consolas}{\\setmonofont{Consolas}}{}\n",
+            "\\fi\n",
+            "\\linespread{1.22}\\selectfont\n",
+        ));
+    }
+
+    let mut out = String::with_capacity(tex.len() + extra.len() + 16);
+    out.push_str(preamble);
+    out.push_str(&extra);
+    out.push_str(body);
+    out
 }
 
 /// Returns `true` for commands that Pandoc's `texmath` reader cannot convert to OMML
@@ -1648,5 +1852,33 @@ flowchart LR
         let asset_dir = prep.asset_dir.as_ref().expect("temp asset dir created");
         assert!(asset_dir.path().join("papyrus-mermaid-1.png").is_file());
         assert!(asset_dir.path().join("papyrus-math-2.png").is_file());
+    }
+
+    #[test]
+    fn latex_polish_adds_mhchem_xecjk_cjk_safe_soul_and_unwraps_align() {
+        let raw_tex = concat!(
+            "\\documentclass{article}\n",
+            "\\usepackage{xcolor}\n",
+            "\\usepackage{soul}\n",
+            "\\usepackage{amsmath,amssymb}\n",
+            "\\begin{document}\n",
+            "\\hl{重点} \\ul{下划线} \\st{删除} $\\ce{2H2 + O2 -> 2H2O}$ $A \\mapsfrom B$\n",
+            "\\end{document}\n",
+        );
+        let polished = polish_latex_tex(raw_tex);
+        assert!(polished.contains("\\usepackage[version=4]{mhchem}"));
+        assert!(polished.contains("\\usepackage{xeCJK}"));
+        assert!(polished.contains("\\usepackage[normalem]{ulem}"));
+        assert!(polished.contains("\\renewcommand{\\hl}[1]{\\colorbox{yellow!35}{#1}}"));
+        assert!(polished.contains("\\renewcommand{\\ul}[1]{\\uline{#1}}"));
+        assert!(polished.contains("\\renewcommand{\\st}[1]{\\sout{#1}}"));
+        assert!(polished.contains("\\providecommand{\\mapsfrom}"));
+
+        let align_in = r"\providecommand{\R}{\mathbb{R}}\begin{align} x \in \R \tag{1} \end{align}";
+        let unwrapped = prepare_display_math_for_latex(align_in);
+        assert!(
+            unwrapped.starts_with("RAW_ENV:\\providecommand{\\R}{\\mathbb{R}}\n\\begin{align}"),
+            "standalone align must not be nested inside $$...$$: {unwrapped}"
+        );
     }
 }
