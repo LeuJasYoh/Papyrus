@@ -160,9 +160,16 @@ pub(crate) fn wrap_multiline(
     line_height: f64,
     fonts: &mut dyn FontMetrics,
 ) -> TextLayout {
+    let normalized = text
+        .replace("<br/>", "\n")
+        .replace("<br />", "\n")
+        .replace("<br>", "\n")
+        .replace("<BR/>", "\n")
+        .replace("<BR />", "\n")
+        .replace("<BR>", "\n");
     let mut primitives = Vec::new();
     let mut y = 0.0;
-    for part in text.split('\n') {
+    for part in normalized.split('\n') {
         let mut laid = plain_wrap(&[(part, style)], available, line_height, fonts);
         translate(&mut laid.primitives, 0.0, y);
         primitives.extend(laid.primitives);

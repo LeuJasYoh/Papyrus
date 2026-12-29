@@ -371,7 +371,8 @@ pub fn layout(
             let title = crate::wikilink::display(&node.label)
                 .replace("<br/>", " ")
                 .replace("<br>", " ")
-                .replace("<br />", " ");
+                .replace("<br />", " ")
+                .replace('\n', " ");
             let prefix = node
                 .prefix
                 .as_ref()

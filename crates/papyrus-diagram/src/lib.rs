@@ -145,6 +145,23 @@ pub use xy_chart::{
 };
 pub use xy_chart_layout::layout_xy_chart;
 
+/// Estimate a natural canvas width in `[min_width, max_width]` for wide diagrams
+/// (such as multi-branch architecture flowcharts) so layers spread cleanly instead
+/// of collapsing into a narrow vertical column.
+pub fn natural_width(
+    diagram: &Diagram,
+    min_width: f64,
+    max_width: f64,
+    fonts: &mut impl FontMetrics,
+) -> f64 {
+    match diagram {
+        Diagram::Graph(graph) => {
+            graph_layout::natural_graph_width(graph, min_width, max_width, fonts)
+        }
+        _ => min_width,
+    }
+}
+
 /// Dispatch any parsed [`Diagram`] variant to its native layout engine and return a [`Scene`].
 pub fn layout_diagram(
     diagram: &Diagram,

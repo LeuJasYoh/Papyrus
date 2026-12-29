@@ -389,6 +389,67 @@ const LAYERED_MAX_HORIZONTAL_LAYERS: usize = 4;
 /// ELK Layered 主力引擎：无容器的 TB/BT/LR/RL 流程图先走五阶段分层管线。
 /// 近树分列契约、超宽横向长链或无法在当前宽度收敛时返回 `None`，
 /// 由既有布局处理。
+/// 估算流程图在不强行折层压缩时的自然画布宽度，限制在 `[min_width, max_width]` 内。
+pub(crate) fn natural_graph_width(
+    graph: &Graph,
+    min_width: f64,
+    max_width: f64,
+    fonts: &mut dyn FontMetrics,
+) -> f64 {
+    if graph.nodes.len() < 4
+        || graph
+            .nodes
+            .iter()
+            .any(|node| node.kind == crate::GraphNodeKind::Container)
+        || graph
+            .edges
+            .iter()
+            .any(|edge| !edge.visible && edge.label.is_some())
+    {
+        return min_width;
+    }
+    let theme = DiagramTheme::new(crate::Theme::Light);
+    let outer = outer_margin(min_width);
+    let (_, rank_count, _) = assign_ranks(graph);
+    let boxes = build_boxes(
+        graph,
+        fonts,
+        &theme,
+        false,
+        rank_count,
+        min_width - outer * 2.0,
+        true,
+    );
+    let nodes: Vec<elk::ElkNode> = boxes
+        .iter()
+        .map(|boxed| elk::ElkNode {
+            width: boxed.rect.width,
+            height: boxed.rect.height,
+            shape: boxed.shape,
+        })
+        .collect();
+    let edges: Vec<elk::ElkEdge> = graph
+        .edges
+        .iter()
+        .map(|edge| elk::ElkEdge {
+            from: edge.from,
+            to: edge.to,
+            label: edge.label.as_ref().map(|label| {
+                let width = fonts.measure(label.trim_end(), EDGE_LABEL_SIZE, 400).width;
+                (width + theme::EDGE_LABEL_PAD_X * 2.0, EDGE_LABEL_HEIGHT)
+            }),
+            visible: edge.visible,
+            start_marker: edge.connector.start != crate::Marker::None,
+            end_marker: edge.connector.end != crate::Marker::None,
+        })
+        .collect();
+    let Some(visible_needed) = elk::estimate_natural_width(&nodes, &edges, graph.direction) else {
+        return min_width;
+    };
+    let needed = visible_needed + outer * 2.0;
+    needed.clamp(min_width, max_width.max(min_width))
+}
+
 fn layout_graph_layered(
     graph: &Graph,
     options: &LayoutOptions,

@@ -39,7 +39,7 @@ pub(super) fn svg(source: &str, dark: bool) -> Option<String> {
     };
     if !parsed.body.contains("$$")
         && matches!(effective_theme, "default" | "dark")
-        && let Some(svg) = crate::diagram::render_svg(native_source, DEFAULT_WIDTH, native_theme)
+        && let Some(svg) = crate::diagram::render_svg_auto(native_source, native_theme)
     {
         return Some(svg);
     }

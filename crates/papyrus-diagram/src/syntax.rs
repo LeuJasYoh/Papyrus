@@ -100,7 +100,30 @@ pub(crate) fn unquote(text: &str) -> String {
 }
 
 pub(crate) fn unescape(text: &str) -> String {
-    text.replace("\\\"", "\"")
+    let mut decoded = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.peek().copied() {
+                Some('"') => {
+                    chars.next();
+                    decoded.push('"');
+                }
+                Some('\\') => {
+                    chars.next();
+                    decoded.push('\\');
+                }
+                Some('n') => {
+                    chars.next();
+                    decoded.push('\n');
+                }
+                _ => decoded.push('\\'),
+            }
+        } else {
+            decoded.push(ch);
+        }
+    }
+    decoded
         .replace("&quot;", "\"")
         .replace("&amp;", "&")
         .replace("&lt;", "<")

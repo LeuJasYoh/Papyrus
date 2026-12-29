@@ -271,16 +271,7 @@ fn layer_min_width(graph: &Layered, sep: &Sep<'_>, layer: usize) -> f64 {
 /// 节点数上限：超大图交由既有布局，避免二次方阶段拖慢交互。
 const MAX_NODES: usize = 400;
 
-pub(crate) fn layout(
-    nodes: &[ElkNode],
-    edges: &[ElkEdge],
-    options: &ElkOptions,
-) -> Option<ElkLayout> {
-    if nodes.is_empty() || nodes.len() > MAX_NODES || !options.available.is_finite() {
-        return None;
-    }
-    let count = nodes.len();
-    // 连通分量（含隐形排序边）。
+fn connected_components(count: usize, edges: &[ElkEdge]) -> (Vec<Vec<usize>>, Vec<usize>) {
     let mut parent: Vec<usize> = (0..count).collect();
     fn find(parent: &mut [usize], mut x: usize) -> usize {
         while parent[x] != x {
@@ -307,6 +298,20 @@ pub(crate) fn layout(
         component_of[node] = id;
         components[id].push(node);
     }
+    (components, component_of)
+}
+
+pub(crate) fn layout(
+    nodes: &[ElkNode],
+    edges: &[ElkEdge],
+    options: &ElkOptions,
+) -> Option<ElkLayout> {
+    if nodes.is_empty() || nodes.len() > MAX_NODES || !options.available.is_finite() {
+        return None;
+    }
+    let count = nodes.len();
+    // 连通分量（含隐形排序边）。
+    let (components, component_of) = connected_components(count, edges);
     let transform = Transform {
         direction: options.direction,
     };
@@ -579,7 +584,7 @@ fn layout_component(
                 spacing: Spacing::tier(tier + 1),
             };
             if layer_min_width(&graph, &tighter, layer) <= options.available + 0.01
-                || width <= options.available * 1.15
+                || width <= options.available * 1.30
             {
                 tier += 1;
                 continue;
@@ -762,6 +767,125 @@ fn layout_component(
         reversed,
         stats,
     })
+}
+
+/// 估算有向无环图在不触发 `split_layer` 折行时的自然可见画布宽度（不含外边距）。
+pub(crate) fn estimate_natural_width(
+    nodes: &[ElkNode],
+    edges: &[ElkEdge],
+    direction: Direction,
+) -> Option<f64> {
+    let count = nodes.len();
+    if count == 0 || count > MAX_NODES {
+        return None;
+    }
+    let transform = Transform { direction };
+    let vertical = transform.vertical();
+    let (components, component_of) = connected_components(count, edges);
+    let spacing = Spacing::tier(0);
+    let mut max_width = 0.0_f64;
+
+    for members in &components {
+        let mut local = vec![usize::MAX; count];
+        for (index, node) in members.iter().enumerate() {
+            local[*node] = index;
+        }
+        let local_nodes: Vec<ElkNode> = members.iter().map(|node| nodes[*node]).collect();
+        let local_edges: Vec<ElkEdge> = edges
+            .iter()
+            .filter(|edge| component_of[edge.from] == component_of[members[0]])
+            .map(|edge| ElkEdge {
+                from: local[edge.from],
+                to: local[edge.to],
+                ..*edge
+            })
+            .collect();
+        let local_count = local_nodes.len();
+        let pairs: Vec<(usize, usize)> = local_edges.iter().map(|e| (e.from, e.to)).collect();
+        let reversed = cycle::reversed_edges(local_count, &pairs);
+        let dag: Vec<(usize, usize)> = local_edges
+            .iter()
+            .zip(&reversed)
+            .filter(|(edge, _)| edge.from != edge.to)
+            .map(|(edge, rev)| {
+                if *rev {
+                    (edge.to, edge.from)
+                } else {
+                    (edge.from, edge.to)
+                }
+            })
+            .collect();
+        let base = layer::assign_layers(local_count, &dag);
+        let sizes: Vec<(f64, f64)> = local_nodes
+            .iter()
+            .map(|node| {
+                if vertical {
+                    (node.width, node.height)
+                } else {
+                    (node.height, node.width)
+                }
+            })
+            .collect();
+        let mut loops_seen = vec![0usize; local_count];
+        let mut margins = vec![(0.0_f64, 0.0_f64); local_count];
+        for edge in &local_edges {
+            if edge.visible && edge.from == edge.to {
+                let idx = loops_seen[edge.from];
+                loops_seen[edge.from] += 1;
+                let (_, margin) = spline::loop_reach(idx, edge.label, vertical);
+                margins[edge.from].1 = margins[edge.from].1.max(margin);
+            }
+        }
+        let layer_edges: Vec<LayerEdge> = local_edges
+            .iter()
+            .zip(&reversed)
+            .map(|(edge, rev)| {
+                let (upper, lower) = if *rev {
+                    (edge.to, edge.from)
+                } else {
+                    (edge.from, edge.to)
+                };
+                LayerEdge {
+                    upper,
+                    lower,
+                    has_label: edge.label.is_some(),
+                    routed: edge.visible && edge.from != edge.to,
+                    reversed: *rev,
+                }
+            })
+            .collect();
+        let expansion = Expansion::initial(&base);
+        let plan = layer::plan(&base, &expansion);
+        let graph = layer::build(&sizes, &margins, &layer_edges, &plan);
+        if graph.nodes.len() > MAX_NODES * 6 {
+            return None;
+        }
+        let comp_width = if vertical {
+            let sep = Sep {
+                graph: &graph,
+                spacing,
+            };
+            (0..graph.layers.len())
+                .map(|layer| layer_min_width(&graph, &sep, layer))
+                .fold(0.0_f64, f64::max)
+                + 48.0
+        } else {
+            let mut total = 0.0_f64;
+            for (l_idx, layer_nodes) in graph.layers.iter().enumerate() {
+                let thickness = layer_nodes
+                    .iter()
+                    .map(|&n| graph.nodes[n].size_v)
+                    .fold(0.0_f64, f64::max);
+                total += thickness;
+                if l_idx + 1 < graph.layers.len() {
+                    total += spacing.layer + 28.0;
+                }
+            }
+            total + 32.0
+        };
+        max_width = max_width.max(comp_width);
+    }
+    Some(max_width)
 }
 
 /// 把每层投影进 `[0, available]`，保持层内次序与最小间距。

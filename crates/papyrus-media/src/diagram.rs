@@ -15,6 +15,8 @@ pub use papyrus_diagram::{
 const MAX_SOURCE_BYTES: usize = 65_536;
 /// Default canvas width (in CSS pixels) used for inline diagram layout.
 pub const DEFAULT_WIDTH: f64 = 700.0;
+/// Maximum adaptive canvas width (in CSS pixels) for wide multi-branch flowcharts.
+pub const MAX_AUTO_WIDTH: f64 = 1800.0;
 
 /// Laid-out Mermaid diagram with canvas dimensions and vector primitives.
 #[derive(Debug, Clone, PartialEq)]
@@ -51,14 +53,44 @@ pub fn layout_scene(source: &str, width: f64, theme: Theme) -> Option<Scene> {
     papyrus_diagram::layout_diagram(&parsed, &options, &mut fallback).ok()
 }
 
-/// Lay out `source` at [`DEFAULT_WIDTH`] in light theme.
+/// Parse and lay out `source` at an adaptive canvas width in `[DEFAULT_WIDTH, MAX_AUTO_WIDTH]`
+/// so wide DAG flowcharts spread naturally instead of collapsing into narrow vertical columns.
+pub fn layout_scene_auto(source: &str, theme: Theme) -> Option<Scene> {
+    let trimmed = source.trim().trim_start_matches('\u{feff}').trim_start();
+    if trimmed.is_empty() || trimmed.len() > MAX_SOURCE_BYTES {
+        return None;
+    }
+    let parsed = papyrus_diagram::parse_diagram(trimmed).ok()?;
+    if let Ok(mut guard) = shared_fonts().lock()
+        && let Some(fonts) = guard.as_mut()
+    {
+        let width = papyrus_diagram::natural_width(&parsed, DEFAULT_WIDTH, MAX_AUTO_WIDTH, fonts);
+        let options = LayoutOptions {
+            width,
+            theme,
+            ..Default::default()
+        };
+        return papyrus_diagram::layout_diagram(&parsed, &options, fonts).ok();
+    }
+    let mut fallback = DeterministicMetrics;
+    let width =
+        papyrus_diagram::natural_width(&parsed, DEFAULT_WIDTH, MAX_AUTO_WIDTH, &mut fallback);
+    let options = LayoutOptions {
+        width,
+        theme,
+        ..Default::default()
+    };
+    papyrus_diagram::layout_diagram(&parsed, &options, &mut fallback).ok()
+}
+
+/// Lay out `source` at an adaptive width in light theme.
 pub fn layout(source: &str) -> Option<LaidOutDiagram> {
     layout_with_theme(source, Theme::Light)
 }
 
-/// Lay out `source` at [`DEFAULT_WIDTH`] using the requested color [`Theme`].
+/// Lay out `source` at an adaptive width using the requested color [`Theme`].
 pub fn layout_with_theme(source: &str, theme: Theme) -> Option<LaidOutDiagram> {
-    let scene = layout_scene(source, DEFAULT_WIDTH, theme)?;
+    let scene = layout_scene_auto(source, theme)?;
     if scene.primitives.is_empty() {
         return None;
     }
@@ -86,6 +118,21 @@ pub fn measure_fallback_glyph_em(ch: char) -> Option<crate::math::GlyphMetrics> 
         height: m.ascent.max(0.0),
         depth: m.descent.max(0.0),
     })
+}
+
+/// Parse, lay out at adaptive natural width, and render `source` to static SVG.
+pub fn render_svg_auto(source: &str, theme: Theme) -> Option<String> {
+    let scene = layout_scene_auto(source, theme)?;
+    if !scene.width.is_finite()
+        || !scene.height.is_finite()
+        || scene.width <= 0.0
+        || scene.height <= 0.0
+        || scene.width > 4096.0
+        || scene.height > 4096.0
+    {
+        return None;
+    }
+    Some(scene.to_svg())
 }
 
 /// Parse, lay out, and render `source` directly to static SVG using `papyrus-diagram`.

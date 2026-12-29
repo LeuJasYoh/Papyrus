@@ -339,3 +339,61 @@ fn mermaid_embedded_math_allows_many_shallow_braces_without_cumulative_false_pos
     let img = diagram_preview(&chart, false).expect("shallow braces in mermaid math must render");
     assert_valid_raster("mermaid_many_shallow_braces", &img);
 }
+
+#[test]
+fn wide_architecture_dag_unescapes_newlines_and_avoids_vertical_collapse() {
+    let arch = r#"flowchart TD
+    App["papyrus-app\n(桌面壳/多标签/侧栏/菜单/保存/恢复/导出调度)"]
+    Editor["papyrus-editor\n(GPUI编辑表面/IME/布局/绘制/图片池)"]
+    Workspace["papyrus-workspace\n(目录扫描/大纲/全文搜/双链索引/改链)"]
+    VFS["papyrus-vfs\n(编码/行尾/大文件加载/原子保存会话)"]
+    Media["papyrus-media\n(双轨Mermaid/RaTeX公式/SVG/HTML·PDF·Pandoc导出)"]
+    Markdown["papyrus-markdown\n(全量与增量解析/视图投影/HTML表格/公式宏编号)"]
+    Diagram["papyrus-diagram\n(纯Rust 22类Mermaid解析·布局·Scene·SVG)"]
+    Typeset["papyrus-typeset\n(中文断行/表格列宽/代码高亮/公式盒模型)"]
+    Core["papyrus-core\n(Rope/PieceTable双态缓冲/事务/Snapshot/撤销)"]
+    Links["papyrus-links\n(双链/反链/标签/断链/改链规划)"]
+    Search["papyrus-search\n(增量全文搜索/快速打开模糊匹配)"]
+    Config["papyrus-config\n(强类型设置/会话/草稿存储/方言选项)"]
+    Commands["papyrus-commands\n(CommandId/i18n/菜单/快捷键/浮层栈)"]
+    Theme["papyrus-theme\n(5套主题预设/语义色板/离散缩放)"]
+    Platform["papyrus-platform\n(Win32 FFI/原子替换/剪贴板/WinHTTP/D3D11/COM拼写)"]
+
+    App --> Editor & Workspace & VFS & Core & Media & Config & Commands & Theme & Platform
+    Editor --> Core & Typeset & Markdown & Media & Theme & Config & Platform
+    Workspace --> Markdown & Core & Links & Search
+    VFS --> Platform & Core
+    Media --> Diagram & Markdown & Config
+    Markdown --> Core & Config
+    Config --> Platform
+    Commands --> Config"#;
+
+    let svg = papyrus_media::diagram::render_svg_auto(arch, papyrus_media::diagram::Theme::Dark)
+        .expect("architecture DAG must render");
+    assert!(
+        !svg.contains("\\n"),
+        "escaped \\n must be converted into real line breaks, not rendered literally"
+    );
+    let laid = papyrus_media::diagram::layout_with_theme(arch, papyrus_media::diagram::Theme::Dark)
+        .expect("laid out architecture DAG");
+    // Must spread wide horizontally instead of collapsing into a narrow 700px tall vertical tower.
+    assert!(
+        laid.width > 1000.0,
+        "expected wide landscape layout (>1000px), got {}x{}",
+        laid.width,
+        laid.height
+    );
+    assert!(
+        laid.width > laid.height * 0.9,
+        "wide 15-node architecture DAG should not collapse into a tall narrow tower: {}x{}",
+        laid.width,
+        laid.height
+    );
+
+    let img = diagram_preview(arch, true).expect("architecture DAG raster");
+    assert_valid_raster("wide_architecture_dag_dark", &img);
+    if let Ok(dir) = std::env::var("PAPYRUS_ARCH_DAG_OUT") {
+        let path = std::path::Path::new(&dir).join("arch_dag_dark.png");
+        img.save(&path).expect("save arch dag snapshot");
+    }
+}

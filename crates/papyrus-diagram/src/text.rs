@@ -26,6 +26,17 @@ pub(crate) fn label_parts(label: &str) -> Label {
     let mut start = 0;
     let lower = label.to_ascii_lowercase();
     let mut cursor = 0;
+    let push_lines = |slice: &str, out: &mut Vec<String>| {
+        for raw_line in slice.split('\n') {
+            let line = raw_line
+                .trim_end_matches('\r')
+                .split([' ', '\t'])
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            out.push(line);
+        }
+    };
     while let Some(next) = lower[cursor..].find('<') {
         let at = cursor + next;
         let Some(end) = lower[at..].find('>') else {
@@ -34,14 +45,13 @@ pub(crate) fn label_parts(label: &str) -> Label {
         let end = at + end;
         let tag = lower[at + 1..end].replace([' ', '\t'], "");
         if tag == "br" || tag == "br/" {
-            parts.push(&label[start..at]);
+            push_lines(&label[start..at], &mut parts);
             start = end + 1;
         }
         cursor = end + 1;
     }
-    parts.push(&label[start..]);
-    let clean = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-    let text = clean(parts[0]);
+    push_lines(&label[start..], &mut parts);
+    let text = parts.first().cloned().unwrap_or_default();
     let mut main = text.clone();
     let mut rest = String::new();
     if let Some((head, tail)) = text.split_once(' ')
@@ -51,11 +61,14 @@ pub(crate) fn label_parts(label: &str) -> Label {
         main = head.into();
         rest = format!(" {tail}");
     }
-    Label {
-        main,
-        rest,
-        sub: clean(&parts[1..].join(" ")),
-    }
+    let sub = parts
+        .iter()
+        .skip(1)
+        .filter(|line| !line.is_empty())
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n");
+    Label { main, rest, sub }
 }
 
 fn forbidden_start(ch: char) -> bool {
@@ -232,7 +245,7 @@ pub(crate) fn row(
     }
     if !style.root && !parts.sub.is_empty() {
         pieces.push(Piece {
-            text: format!(" {}", parts.sub),
+            text: format!(" {}", parts.sub.replace('\n', " ")),
             style: sub_style,
             badge: false,
         });
@@ -252,7 +265,7 @@ pub(crate) fn row(
     if style.root && !parts.sub.is_empty() {
         let mut sub = wrap(
             vec![Piece {
-                text: parts.sub,
+                text: parts.sub.replace('\n', " "),
                 style: sub_style,
                 badge: false,
             }],

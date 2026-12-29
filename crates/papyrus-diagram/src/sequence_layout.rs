@@ -65,12 +65,21 @@ impl TextBlock {
     }
 }
 
-/// `<br/>` 拆成的硬换行；空段丢弃。
+/// `<br/>` 与 `\n` 拆成的硬换行；空段丢弃。
 fn hard_lines(label: &str) -> Vec<String> {
+    let normalized = crate::syntax::unescape(label);
     let mut parts: Vec<String> = Vec::new();
     let mut start = 0;
-    let lower = label.to_ascii_lowercase();
+    let lower = normalized.to_ascii_lowercase();
     let mut cursor = 0;
+    let push_lines = |slice: &str, out: &mut Vec<String>| {
+        for raw_line in slice.split('\n') {
+            let trimmed = raw_line.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.into());
+            }
+        }
+    };
     while let Some(next) = lower[cursor..].find('<') {
         let at = cursor + next;
         let Some(end) = lower[at..].find('>') else {
@@ -79,13 +88,13 @@ fn hard_lines(label: &str) -> Vec<String> {
         let end = at + end;
         let tag = lower[at + 1..end].replace([' ', '\t'], "");
         if tag == "br" || tag == "br/" {
-            parts.push(label[start..at].trim().into());
+            push_lines(&normalized[start..at], &mut parts);
             start = end + 1;
         }
         cursor = end + 1;
     }
-    parts.push(label[start..].trim().into());
-    parts.into_iter().filter(|part| !part.is_empty()).collect()
+    push_lines(&normalized[start..], &mut parts);
+    parts
 }
 
 fn block_line_widths(primitives: &[Primitive], line_height: f64) -> Vec<f64> {
