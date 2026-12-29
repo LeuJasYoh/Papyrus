@@ -60,7 +60,7 @@ flowchart TD
 - `papyrus-diagram`：纯 Rust 原生 22 类 Mermaid 解析、自适应布局、平台无关 `Scene` / `HitRegion` 与 SVG 生成。
 - `papyrus-links`：内存态双链图谱（`[[双链]]`、`![[内嵌]]`、反链、层级 `#标签`、Frontmatter、断链/孤立笔记与重命名改链规划）。
 - `papyrus-search`：零重依赖增量全文检索与快速打开模糊索引。
-- `papyrus-media`：双轨 Mermaid 渲染（Papyrus 纸墨视觉语言；常规 22 类优先 `papyrus-diagram`，含 `$$` 公式图与未支持图型路由至 Merman）、RaTeX 安全公式管线（含 `\mapsfrom`/`\reflectbox`/`\mathreflectbox` 扩展）、独立与行内 SVG 光栅化、图片解码、代码语法高亮导出及 HTML / PDF（技术与书卷打印主题、合并网格表）/ Pandoc 导出（含 DOCX OOXML 精修、LaTeX 配套资源目录交付与隔离临时资源清理）。
+- `papyrus-media`：双轨 Mermaid 渲染（Papyrus 纸墨视觉语言；常规 22 类优先 `papyrus-diagram`，含 `$$` 公式图与未支持图型路由至 Merman）、RaTeX 安全公式管线（含 `\mapsfrom`/`\reflectbox`/`\mathreflectbox` 扩展）、独立与行内 SVG 光栅化、图片解码、代码语法高亮导出及 HTML / 原生矢量 PDF（TrueType 子集 CIDFont 与 `/ToUnicode` 可选可搜文字、技术与书卷打印主题、合并网格表）/ Pandoc 导出（含 DOCX 列宽与排版精修、LaTeX 配套资源与 XeLaTeX/Tectonic 可编译预处理及隔离临时资源清理）。
 - `papyrus-workspace`：目录枚举、文档大纲、文档内查找替换与 `FolderIndex`（整合 `papyrus-links` 与 `papyrus-search`）。
 
 ### UI 与桌面应用层（GPUI `=0.3.14`）
