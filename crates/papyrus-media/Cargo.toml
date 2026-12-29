@@ -8,6 +8,7 @@ license.workspace = true
 tempfile.workspace = true
 papyrus-diagram = { path = "../papyrus-diagram" }
 papyrus-markdown = { path = "../papyrus-markdown" }
+papyrus-typeset = { path = "../papyrus-typeset" }
 image.workspace = true
 papyrus-config = { path = "../papyrus-config" }
 resvg = "=0.46.0"

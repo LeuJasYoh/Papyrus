@@ -177,8 +177,10 @@ impl Paginator {
                 || spec.italic != base.italic
                 || spec.mono != base.mono
                 || style.strike
+                || style.underline
                 || style.highlight
-                || style.script.is_some();
+                || style.script.is_some()
+                || style.color.is_some();
             if styled {
                 svg.push_str("<tspan");
                 if spec.bold != base.bold {
@@ -208,10 +210,16 @@ impl Paginator {
                         spec.size
                     ));
                 }
-                if style.strike {
+                if style.strike && style.underline {
+                    svg.push_str(" text-decoration=\"line-through underline\"");
+                } else if style.strike {
                     svg.push_str(" text-decoration=\"line-through\"");
+                } else if style.underline {
+                    svg.push_str(" text-decoration=\"underline\"");
                 }
-                if style.highlight {
+                if let Some(color) = style.color {
+                    svg.push_str(&format!(" fill=\"{color}\""));
+                } else if style.highlight {
                     svg.push_str(" fill=\"#854D0E\"");
                 }
                 svg.push('>');
@@ -318,7 +326,7 @@ pub(super) fn layout_blocks(
                         }
                     }
                     Some(Block::Table { .. }) => 6.0 + TABLE_LH * 2.0 + CELL_PAD * 4.0 + 4.0,
-                    Some(Block::Code(_)) => 6.0 + CODE_PAD * 2.0 + CODE_LH + 6.0,
+                    Some(Block::Code { .. }) => 6.0 + CODE_PAD * 2.0 + CODE_LH + 6.0,
                     Some(Block::Heading {
                         level: next_level, ..
                     }) => {
@@ -351,7 +359,7 @@ pub(super) fn layout_blocks(
                 }
                 paginator.y += 6.0;
             }
-            Block::Code(text) => {
+            Block::Code { lang, text } => {
                 if paginator.y > CONTENT_TOP + 0.01 {
                     paginator.y += 4.0;
                 }
@@ -362,14 +370,20 @@ pub(super) fn layout_blocks(
                     mono: true,
                 };
                 let inner_width = (flow.width - 2.0 * CODE_PAD).max(8.0);
-                for source_line in text.trim_end_matches('\n').split('\n') {
+                let hl_lang =
+                    papyrus_typeset::highlight::Language::from_info(lang.as_deref().unwrap_or(""));
+                let mut hl_state = papyrus_typeset::highlight::LineState::Normal;
+                for raw_line in text.trim_end_matches('\n').split('\n') {
+                    let source_line = expand_code_line(raw_line);
                     let pieces = if source_line.is_empty() {
                         Vec::new()
-                    } else {
+                    } else if hl_lang == papyrus_typeset::highlight::Language::Plain {
                         vec![Piece::Text {
-                            text: source_line.to_string(),
+                            text: source_line,
                             style: Style::default(),
                         }]
+                    } else {
+                        highlighted_code_pieces(hl_lang, &source_line, &mut hl_state)
                     };
                     let lines = wrap_pieces(&pieces, base, inner_width, ctx.measurer)?;
                     if lines.is_empty() {
@@ -431,10 +445,10 @@ pub(super) fn layout_blocks(
             }
             Block::Table {
                 aligns,
-                header,
-                rows,
+                header_rows,
+                grid,
             } => {
-                layout_table(paginator, ctx, flow, aligns, header, rows)?;
+                layout_table(paginator, ctx, flow, aligns, *header_rows, grid)?;
             }
             Block::Rule => {
                 paginator.ensure_space(14.0)?;
@@ -445,6 +459,91 @@ pub(super) fn layout_blocks(
         }
     }
     Ok(())
+}
+
+/// Expand tabs to four spaces and strip control chars that are invalid in XML.
+fn expand_code_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    for c in line.chars() {
+        if c == '\t' {
+            out.push_str("    ");
+        } else if !c.is_control() {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Tokenize a single code block line with `papyrus-typeset::highlight` into
+/// colored PDF pieces aligned with Papyrus's light syntax palette.
+fn highlighted_code_pieces(
+    lang: papyrus_typeset::highlight::Language,
+    line: &str,
+    state: &mut papyrus_typeset::highlight::LineState,
+) -> Vec<Piece> {
+    use papyrus_typeset::highlight::{TokenKind, highlight_line};
+    let spans = highlight_line(lang, line, state);
+    if spans.is_empty() {
+        return vec![Piece::Text {
+            text: line.to_string(),
+            style: Style::default(),
+        }];
+    }
+    let mut pieces = Vec::new();
+    let mut cursor = 0usize;
+    for span in spans {
+        let start = span.range.start.min(line.len());
+        let end = span.range.end.min(line.len());
+        if start < cursor
+            || start >= end
+            || !line.is_char_boundary(start)
+            || !line.is_char_boundary(end)
+        {
+            continue;
+        }
+        if start > cursor {
+            pieces.push(Piece::Text {
+                text: line[cursor..start].to_string(),
+                style: Style::default(),
+            });
+        }
+        let style = Style {
+            italic: span.kind == TokenKind::Comment,
+            color: syntax_token_hex(span.kind),
+            ..Style::default()
+        };
+        pieces.push(Piece::Text {
+            text: line[start..end].to_string(),
+            style,
+        });
+        cursor = end;
+    }
+    if cursor < line.len() {
+        pieces.push(Piece::Text {
+            text: line[cursor..].to_string(),
+            style: Style::default(),
+        });
+    }
+    pieces
+}
+
+fn syntax_token_hex(kind: papyrus_typeset::highlight::TokenKind) -> Option<&'static str> {
+    use papyrus_typeset::highlight::TokenKind;
+    match kind {
+        TokenKind::Plain => None,
+        TokenKind::Keyword => Some("#CF222E"),
+        TokenKind::Type => Some("#953800"),
+        TokenKind::String => Some("#0A3069"),
+        TokenKind::Number => Some("#0550AE"),
+        TokenKind::Comment => Some("#6E7781"),
+        TokenKind::Function => Some("#8250DF"),
+        TokenKind::Attribute => Some("#116329"),
+        TokenKind::Operator => Some("#CF222E"),
+        TokenKind::Punctuation => Some("#57606A"),
+        TokenKind::Constant => Some("#0550AE"),
+        TokenKind::Tag => Some("#116329"),
+        TokenKind::Variable => Some("#953800"),
+    }
 }
 
 /// Lay out a paragraph, placing inline images as standalone centered blocks.
@@ -484,7 +583,7 @@ fn first_item_min_height(item: &[Block]) -> f32 {
         Some(Block::Heading { level, .. }) => {
             HEADING_SIZES[usize::from(level.saturating_sub(1)).min(5)] * 1.35 + 6.0
         }
-        Some(Block::Code(_)) => CODE_LH + 4.0,
+        Some(Block::Code { .. }) => CODE_LH + 4.0,
         Some(Block::Table { .. }) => TABLE_LH * 2.0 + 4.0,
         Some(Block::List { items, .. }) => items
             .first()

@@ -34,13 +34,8 @@ impl Editor {
             line.code_lang = Some(lang_str.clone());
         }
         let lang = papyrus_typeset::highlight::Language::from_info(&lang_str);
-        let is_delim = {
-            let t = line.text.trim_start();
-            t.starts_with("```") || t.starts_with("~~~")
-        };
         if lang == papyrus_typeset::highlight::Language::Plain
             || line.collapsed
-            || is_delim
             || line.text.is_empty()
         {
             return;
@@ -67,7 +62,8 @@ impl Editor {
                 let mut state = papyrus_typeset::highlight::LineState::Normal;
                 let mut entries = Vec::new();
                 let mut offset = block_range.start;
-                let mut started = false;
+                let mut fence_spec: Option<(u8, usize)> = None;
+                let mut closed = false;
                 for raw_part in block_text.split_inclusive('\n') {
                     let clean = raw_part
                         .strip_suffix('\n')
@@ -75,17 +71,24 @@ impl Editor {
                         .strip_suffix('\r')
                         .unwrap_or_else(|| raw_part.strip_suffix('\n').unwrap_or(raw_part));
                     let trimmed = clean.trim_start();
-                    let is_fence = trimmed.starts_with("```") || trimmed.starts_with("~~~");
-                    if !started && is_fence {
-                        started = true;
+                    if fence_spec.is_none() {
+                        if let Some(spec) = opening_fence_spec(trimmed) {
+                            fence_spec = Some(spec);
+                            entries.push((offset, Vec::new()));
+                            offset += raw_part.len() as u64;
+                            continue;
+                        }
+                    } else if !closed
+                        && let Some((ch, min_len)) = fence_spec
+                        && is_closing_fence(trimmed, ch, min_len)
+                    {
+                        closed = true;
                         entries.push((offset, Vec::new()));
-                    } else if is_fence {
-                        entries.push((offset, Vec::new()));
-                    } else {
-                        let spans =
-                            papyrus_typeset::highlight::highlight_line(lang, clean, &mut state);
-                        entries.push((offset, spans));
+                        offset += raw_part.len() as u64;
+                        continue;
                     }
+                    let spans = papyrus_typeset::highlight::highlight_line(lang, clean, &mut state);
+                    entries.push((offset, spans));
                     offset += raw_part.len() as u64;
                 }
                 self.code_highlights.insert(cache_key, entries);
@@ -96,7 +99,7 @@ impl Editor {
         {
             let spans = &entries[idx].1;
             if !spans.is_empty() {
-                apply_syntax_highlights(&mut line.runs, line.text.len(), spans, theme);
+                apply_syntax_highlights(&mut line.runs, &line.text, spans, theme);
             }
         }
     }
@@ -125,12 +128,27 @@ fn syntax_token_color(
     }
 }
 
+fn opening_fence_spec(trimmed: &str) -> Option<(u8, usize)> {
+    let first = *trimmed.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let count = trimmed.bytes().take_while(|&b| b == first).count();
+    (count >= 3).then_some((first, count))
+}
+
+fn is_closing_fence(trimmed: &str, ch: u8, min_len: usize) -> bool {
+    let count = trimmed.bytes().take_while(|&b| b == ch).count();
+    count >= min_len && trimmed[count..].trim().is_empty()
+}
+
 fn apply_syntax_highlights(
     runs: &mut Vec<TextRun>,
-    text_len: usize,
+    text: &str,
     spans: &[papyrus_typeset::highlight::HighlightSpan],
     theme: &papyrus_theme::DocumentTheme,
 ) {
+    let text_len = text.len();
     let Some(template) = runs.first().cloned() else {
         return;
     };
@@ -139,7 +157,11 @@ fn apply_syntax_highlights(
     for span in spans {
         let start = span.range.start.min(text_len);
         let end = span.range.end.min(text_len);
-        if start >= end || start < cursor {
+        if start >= end
+            || start < cursor
+            || !text.is_char_boundary(start)
+            || !text.is_char_boundary(end)
+        {
             continue;
         }
         if start > cursor {

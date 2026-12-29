@@ -14,8 +14,10 @@ pub(super) struct Style {
     pub(super) italic: bool,
     pub(super) code: bool,
     pub(super) strike: bool,
+    pub(super) underline: bool,
     pub(super) highlight: bool,
     pub(super) script: Option<Script>,
+    pub(super) color: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,6 +35,26 @@ pub(super) enum Inline {
     Break,
 }
 
+/// A table cell with optional `colspan`/`rowspan`, header flag, and alignment override.
+#[derive(Clone)]
+pub(super) struct TableCell {
+    pub(super) inlines: Vec<Inline>,
+    pub(super) colspan: usize,
+    pub(super) rowspan: usize,
+    pub(super) is_header: bool,
+    pub(super) align: Option<Alignment>,
+}
+
+/// One slot in a normalized rectangular PDF table grid.
+#[derive(Clone)]
+pub(super) enum GridSlot {
+    Origin(TableCell),
+    Covered {
+        origin_row: usize,
+        origin_col: usize,
+    },
+}
+
 /// A block-level Markdown element.
 pub(super) enum Block {
     Heading {
@@ -40,7 +62,10 @@ pub(super) enum Block {
         inlines: Vec<Inline>,
     },
     Paragraph(Vec<Inline>),
-    Code(String),
+    Code {
+        lang: Option<String>,
+        text: String,
+    },
     List {
         ordered: bool,
         start: u64,
@@ -49,8 +74,8 @@ pub(super) enum Block {
     Quote(Vec<Block>),
     Table {
         aligns: Vec<Alignment>,
-        header: Vec<Vec<Inline>>,
-        rows: Vec<Vec<Vec<Inline>>>,
+        header_rows: usize,
+        grid: Vec<Vec<GridSlot>>,
     },
     Rule,
 }
@@ -180,13 +205,21 @@ fn parse_blocks(
                             }
                         }
                         budget.block()?;
-                        if let pulldown_cmark::CodeBlockKind::Fenced(info) = kind
-                            && let Some(kind) = crate::rich::fenced(&info, &budget.dialect)
-                        {
-                            blocks.push(Block::Paragraph(vec![Inline::Rich(kind, text)]));
-                            continue;
-                        }
-                        blocks.push(Block::Code(text.replace('\t', "    ")));
+                        let lang = match kind {
+                            pulldown_cmark::CodeBlockKind::Fenced(info) => {
+                                if let Some(kind) = crate::rich::fenced(&info, &budget.dialect) {
+                                    blocks.push(Block::Paragraph(vec![Inline::Rich(kind, text)]));
+                                    continue;
+                                }
+                                let trimmed = info.trim();
+                                (!trimmed.is_empty()).then(|| trimmed.to_string())
+                            }
+                            pulldown_cmark::CodeBlockKind::Indented => None,
+                        };
+                        blocks.push(Block::Code {
+                            lang,
+                            text: text.replace('\t', "    "),
+                        });
                     }
                     Tag::List(start) => {
                         let mut items = Vec::new();
@@ -267,10 +300,43 @@ fn parse_blocks(
                             }
                         }
                         budget.block()?;
+                        let col_count = aligns
+                            .len()
+                            .max(header.len())
+                            .max(rows.iter().map(Vec::len).max().unwrap_or(0));
+                        let mut grid =
+                            Vec::with_capacity(usize::from(!header.is_empty()) + rows.len());
+                        let header_rows = usize::from(!header.is_empty());
+                        if !header.is_empty() {
+                            let mut hrow = Vec::with_capacity(col_count);
+                            for c in 0..col_count {
+                                hrow.push(GridSlot::Origin(TableCell {
+                                    inlines: header.get(c).cloned().unwrap_or_default(),
+                                    colspan: 1,
+                                    rowspan: 1,
+                                    is_header: true,
+                                    align: None,
+                                }));
+                            }
+                            grid.push(hrow);
+                        }
+                        for row in rows {
+                            let mut brow = Vec::with_capacity(col_count);
+                            for c in 0..col_count {
+                                brow.push(GridSlot::Origin(TableCell {
+                                    inlines: row.get(c).cloned().unwrap_or_default(),
+                                    colspan: 1,
+                                    rowspan: 1,
+                                    is_header: false,
+                                    align: None,
+                                }));
+                            }
+                            grid.push(brow);
+                        }
                         blocks.push(Block::Table {
                             aligns,
-                            header,
-                            rows,
+                            header_rows,
+                            grid,
                         });
                     }
                     Tag::FootnoteDefinition(label) => {
@@ -289,7 +355,10 @@ fn parse_blocks(
                         }
                         expect_end(events, |end| *end == TagEnd::MetadataBlock(kind))?;
                         budget.block()?;
-                        blocks.push(Block::Code(raw));
+                        blocks.push(Block::Code {
+                            lang: Some("yaml".to_string()),
+                            text: raw,
+                        });
                     }
                     Tag::HtmlBlock => {
                         let mut raw = String::new();
@@ -313,7 +382,10 @@ fn parse_blocks(
                         {
                             budget.text(&raw)?;
                             budget.block()?;
-                            blocks.push(Block::Code(raw));
+                            blocks.push(Block::Code {
+                                lang: None,
+                                text: raw,
+                            });
                             continue;
                         }
                         if let Some(html_table) =
@@ -388,8 +460,8 @@ fn parse_table_row(
     Ok(if cells.is_empty() { None } else { Some(cells) })
 }
 
-/// Expand a parsed static HTML table (including `colspan`/`rowspan`) into a
-/// normalized rectangular PDF `Block::Table`.
+/// Convert a parsed static HTML table into a span-preserving PDF `Block::Table`
+/// that retains true `colspan`/`rowspan` topology, multi-row headers, and per-cell alignment.
 fn convert_html_table_to_pdf_block(
     table: papyrus_markdown::html_block::HtmlTable,
     budget: &mut Budget,
@@ -397,22 +469,22 @@ fn convert_html_table_to_pdf_block(
     if table.rows.is_empty() || table.rows.len() > MAX_TABLE_ROWS {
         return Ok(None);
     }
-    let mut grid: Vec<Vec<Option<String>>> = Vec::new();
-    let mut row_is_header: Vec<bool> = Vec::new();
+    let mut raw_grid: Vec<Vec<Option<GridSlot>>> = Vec::new();
+    let mut row_all_headers: Vec<bool> = Vec::new();
     let mut col_aligns: Vec<Alignment> = Vec::new();
 
     for (r_idx, row) in table.rows.iter().enumerate() {
-        while grid.len() <= r_idx {
-            grid.push(Vec::new());
-            row_is_header.push(false);
+        while raw_grid.len() <= r_idx {
+            raw_grid.push(Vec::new());
+            row_all_headers.push(false);
         }
         let all_headers = !row.is_empty() && row.iter().all(|c| c.is_header);
         if all_headers {
-            row_is_header[r_idx] = true;
+            row_all_headers[r_idx] = true;
         }
         let mut c_idx = 0usize;
         for cell in row {
-            while c_idx < grid[r_idx].len() && grid[r_idx][c_idx].is_some() {
+            while c_idx < raw_grid[r_idx].len() && raw_grid[r_idx][c_idx].is_some() {
                 c_idx += 1;
             }
             let colspan = cell.colspan.clamp(1, MAX_TABLE_COLS);
@@ -420,54 +492,8 @@ fn convert_html_table_to_pdf_block(
             if c_idx + colspan > MAX_TABLE_COLS {
                 return Ok(None);
             }
-            for dr in 0..rowspan {
-                let target_r = r_idx + dr;
-                if target_r >= MAX_TABLE_ROWS {
-                    return Ok(None);
-                }
-                while grid.len() <= target_r {
-                    grid.push(Vec::new());
-                    row_is_header.push(false);
-                }
-                if grid[target_r].len() < c_idx + colspan {
-                    grid[target_r].resize(c_idx + colspan, None);
-                }
-                for dc in 0..colspan {
-                    let text = if dr == 0 && dc == 0 {
-                        cell.text.clone()
-                    } else {
-                        String::new()
-                    };
-                    if grid[target_r][c_idx + dc].is_none() {
-                        grid[target_r][c_idx + dc] = Some(text);
-                    }
-                }
-            }
-            if col_aligns.len() < c_idx + colspan {
-                col_aligns.resize(c_idx + colspan, Alignment::None);
-            }
-            if cell.align != Alignment::None && col_aligns[c_idx] == Alignment::None {
-                col_aligns[c_idx] = cell.align;
-            }
-            c_idx += colspan;
-        }
-    }
-
-    let col_count = grid.iter().map(Vec::len).max().unwrap_or(0);
-    if col_count == 0 || col_count > MAX_TABLE_COLS {
-        return Ok(None);
-    }
-    col_aligns.resize(col_count, Alignment::None);
-
-    let mut pdf_rows: Vec<Vec<Vec<Inline>>> = Vec::with_capacity(grid.len());
-    for mut row in grid {
-        row.resize(col_count, None);
-        let mut cells = Vec::with_capacity(col_count);
-        for slot in row {
-            budget.cell()?;
-            let text = slot.unwrap_or_default();
             let mut inlines = Vec::new();
-            for (line_idx, part) in text.split('\n').enumerate() {
+            for (line_idx, part) in cell.text.split('\n').enumerate() {
                 if line_idx > 0 {
                     inlines.push(Inline::Break);
                 }
@@ -475,20 +501,169 @@ fn convert_html_table_to_pdf_block(
                     push_text(&mut inlines, part, Style::default(), budget)?;
                 }
             }
-            cells.push(inlines);
+            let cell_align = (cell.align != Alignment::None).then_some(cell.align);
+            // Measure how many consecutive rows we can actually claim without colliding
+            // with an earlier rowspan slot.
+            let mut actual_rowspan = 0usize;
+            for dr in 0..rowspan {
+                let target_r = r_idx + dr;
+                if target_r >= MAX_TABLE_ROWS {
+                    return Ok(None);
+                }
+                while raw_grid.len() <= target_r {
+                    raw_grid.push(Vec::new());
+                    row_all_headers.push(false);
+                }
+                if raw_grid[target_r].len() < c_idx + colspan {
+                    raw_grid[target_r].resize(c_idx + colspan, None);
+                }
+                if (0..colspan).any(|dc| raw_grid[target_r][c_idx + dc].is_some()) {
+                    if dr == 0 {
+                        // Overlap on the origin row itself: shrink colspan if needed.
+                        break;
+                    }
+                    break;
+                }
+                actual_rowspan += 1;
+            }
+            let actual_rowspan = actual_rowspan.max(1);
+            let mut actual_colspan = 0usize;
+            for dc in 0..colspan {
+                if raw_grid[r_idx][c_idx + dc].is_none() {
+                    actual_colspan += 1;
+                } else {
+                    break;
+                }
+            }
+            if actual_colspan == 0 {
+                continue;
+            }
+            budget.cell()?;
+            raw_grid[r_idx][c_idx] = Some(GridSlot::Origin(TableCell {
+                inlines,
+                colspan: actual_colspan,
+                rowspan: actual_rowspan,
+                is_header: cell.is_header,
+                align: cell_align,
+            }));
+            for dr in 0..actual_rowspan {
+                for dc in 0..actual_colspan {
+                    if dr == 0 && dc == 0 {
+                        continue;
+                    }
+                    raw_grid[r_idx + dr][c_idx + dc] = Some(GridSlot::Covered {
+                        origin_row: r_idx,
+                        origin_col: c_idx,
+                    });
+                }
+            }
+            if col_aligns.len() < c_idx + actual_colspan {
+                col_aligns.resize(c_idx + actual_colspan, Alignment::None);
+            }
+            if actual_colspan == 1
+                && cell.align != Alignment::None
+                && col_aligns[c_idx] == Alignment::None
+            {
+                col_aligns[c_idx] = cell.align;
+            }
+            c_idx += actual_colspan;
         }
-        pdf_rows.push(cells);
     }
 
-    let header = if row_is_header.first().copied().unwrap_or(false) {
-        pdf_rows.remove(0)
-    } else {
-        Vec::new()
-    };
+    let col_count = raw_grid.iter().map(Vec::len).max().unwrap_or(0);
+    if col_count == 0 || col_count > MAX_TABLE_COLS {
+        return Ok(None);
+    }
+    col_aligns.resize(col_count, Alignment::None);
+
+    // Count contiguous leading rows whose origin cells are all `<th>`.
+    let mut header_rows = 0usize;
+    for (r_idx, row) in raw_grid.iter().enumerate() {
+        let has_origin = row
+            .iter()
+            .any(|slot| matches!(slot, Some(GridSlot::Origin(_))));
+        let all_origin_headers = row.iter().all(|slot| match slot {
+            Some(GridSlot::Origin(cell)) => cell.is_header,
+            Some(GridSlot::Covered {
+                origin_row,
+                origin_col,
+            }) => {
+                *origin_row <= r_idx
+                    && matches!(
+                        raw_grid.get(*origin_row).and_then(|r| r.get(*origin_col)),
+                        Some(Some(GridSlot::Origin(origin))) if origin.is_header
+                    )
+            }
+            None => true,
+        });
+        if (row_all_headers[r_idx] || (has_origin && all_origin_headers)) && all_origin_headers {
+            header_rows += 1;
+        } else {
+            break;
+        }
+    }
+
+    let total_rows = raw_grid.len();
+    let mut grid: Vec<Vec<GridSlot>> = Vec::with_capacity(total_rows);
+    for mut row in raw_grid {
+        row.resize(col_count, None);
+        let mut out_row = Vec::with_capacity(col_count);
+        for slot in row {
+            match slot {
+                Some(s) => out_row.push(s),
+                None => {
+                    budget.cell()?;
+                    out_row.push(GridSlot::Origin(TableCell {
+                        inlines: Vec::new(),
+                        colspan: 1,
+                        rowspan: 1,
+                        is_header: false,
+                        align: None,
+                    }));
+                }
+            }
+        }
+        grid.push(out_row);
+    }
+
+    // Clamp any header cell whose rowspan crosses into the body so header repetition
+    // never splits a merged cell across header/body boundaries.
+    if header_rows > 0 && header_rows < total_rows {
+        for r in 0..header_rows {
+            for c in 0..col_count {
+                let overflow = match &mut grid[r][c] {
+                    GridSlot::Origin(cell) if r + cell.rowspan > header_rows => {
+                        let old = cell.rowspan;
+                        cell.rowspan = header_rows - r;
+                        Some((cell.colspan, old))
+                    }
+                    _ => None,
+                };
+                if let Some((cspan, old_rspan)) = overflow {
+                    for row in grid
+                        .iter_mut()
+                        .take((r + old_rspan).min(total_rows))
+                        .skip(header_rows)
+                    {
+                        for slot in row.iter_mut().take((c + cspan).min(col_count)).skip(c) {
+                            *slot = GridSlot::Origin(TableCell {
+                                inlines: Vec::new(),
+                                colspan: 1,
+                                rowspan: 1,
+                                is_header: false,
+                                align: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     Ok(Some(Block::Table {
         aligns: col_aligns,
-        header,
-        rows: pdf_rows,
+        header_rows,
+        grid,
     }))
 }
 
@@ -556,7 +731,15 @@ fn inline_run(
         match event {
             Event::End(end) if Some(end) == stop => return Ok(out),
             Event::End(_) => return Err(invalid_data("unbalanced markdown events")),
-            Event::Text(text) => push_markdown_text(&mut out, &text, budget)?,
+            Event::Text(text) => {
+                let mut combined = text.into_string();
+                while let Some(Event::Text(_)) = events.peek() {
+                    if let Some(Event::Text(more)) = events.next() {
+                        combined.push_str(&more);
+                    }
+                }
+                push_markdown_text(&mut out, &combined, budget)?;
+            }
             Event::Code(text) => {
                 budget.text(&text)?;
                 let text = sanitize_inline(&text);
@@ -660,6 +843,15 @@ fn inline_run(
                             Style::default(),
                             budget,
                         )?,
+                        "b" | "strong" | "i" | "em" | "u" | "ins" | "mark" | "sub" | "sup"
+                        | "kbd" | "code" | "samp" | "tt" | "s" | "del" | "strike"
+                            if !tag.self_closing =>
+                        {
+                            let mut inner =
+                                collect_inline_html_tag(events, budget, &tag.name, depth + 1)?;
+                            apply_inline_html_style(&mut inner, &tag.name);
+                            out.extend(inner);
+                        }
                         _ => {}
                     }
                 }
@@ -668,6 +860,157 @@ fn inline_run(
         }
     }
     Ok(out)
+}
+
+/// Collect inline content nested inside an opening inline HTML tag (e.g. `<b>...</b>`)
+/// until the matching closing tag is encountered or the enclosing block/inline container ends.
+fn collect_inline_html_tag(
+    events: &mut Events<'_>,
+    budget: &mut Budget,
+    tag_name: &str,
+    depth: usize,
+) -> io::Result<Vec<Inline>> {
+    if depth > MAX_INLINE_NESTING {
+        return Err(invalid_input("markdown inline nesting exceeds the limit"));
+    }
+    let mut out = Vec::new();
+    while let Some(peeked) = events.peek() {
+        match peeked {
+            Event::End(_) | Event::Rule => break,
+            Event::Start(tag) if !is_inline_event(&Event::Start(tag.clone())) => break,
+            Event::Html(raw) | Event::InlineHtml(raw) if is_matching_close_tag(raw, tag_name) => {
+                events.next();
+                break;
+            }
+            _ => {}
+        }
+        let Some(event) = events.next() else {
+            break;
+        };
+        match event {
+            Event::Text(text) => {
+                let mut combined = text.into_string();
+                while let Some(Event::Text(_)) = events.peek() {
+                    if let Some(Event::Text(more)) = events.next() {
+                        combined.push_str(&more);
+                    }
+                }
+                push_markdown_text(&mut out, &combined, budget)?;
+            }
+            Event::Code(text) => {
+                budget.text(&text)?;
+                let text = sanitize_inline(&text);
+                if !text.is_empty() {
+                    out.push(Inline::Text {
+                        text,
+                        style: Style {
+                            code: true,
+                            ..Style::default()
+                        },
+                    });
+                }
+            }
+            Event::SoftBreak => out.push(Inline::Text {
+                text: " ".to_string(),
+                style: Style::default(),
+            }),
+            Event::HardBreak => out.push(Inline::Break),
+            Event::Start(Tag::Emphasis) => {
+                let mut inner = collect_inlines(events, budget, TagEnd::Emphasis, depth + 1)?;
+                apply_style(&mut inner, |style| style.italic = true);
+                out.extend(inner);
+            }
+            Event::Start(Tag::Strong) => {
+                let mut inner = collect_inlines(events, budget, TagEnd::Strong, depth + 1)?;
+                apply_style(&mut inner, |style| style.bold = true);
+                out.extend(inner);
+            }
+            Event::Start(Tag::Strikethrough) => {
+                let mut inner = collect_inlines(events, budget, TagEnd::Strikethrough, depth + 1)?;
+                apply_style(&mut inner, |style| style.strike = true);
+                out.extend(inner);
+            }
+            Event::Start(Tag::Link { .. }) => {
+                let inner = collect_inlines(events, budget, TagEnd::Link, depth + 1)?;
+                out.extend(inner);
+            }
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                let inner = collect_inlines(events, budget, TagEnd::Image, depth + 1)?;
+                budget.image()?;
+                out.push(Inline::Image {
+                    dest: dest_url.to_string(),
+                    alt: flatten_text(&inner),
+                });
+            }
+            Event::Start(Tag::Superscript) => {
+                let mut inner = collect_inlines(events, budget, TagEnd::Superscript, depth + 1)?;
+                apply_style(&mut inner, |style| style.script = Some(Script::Super));
+                out.extend(inner);
+            }
+            Event::Start(Tag::Subscript) => {
+                let mut inner = collect_inlines(events, budget, TagEnd::Subscript, depth + 1)?;
+                apply_style(&mut inner, |style| style.script = Some(Script::Sub));
+                out.extend(inner);
+            }
+            Event::InlineMath(src) if !budget.dialect.enable_inline_math => {
+                push_text(&mut out, &format!("${src}$"), Style::default(), budget)?
+            }
+            Event::InlineMath(src) => {
+                budget.text(&src)?;
+                out.push(Inline::Rich(crate::rich::Kind::Inline, src.to_string()));
+            }
+            Event::FootnoteReference(label) => {
+                push_text(&mut out, &format!("[^{label}]"), Style::default(), budget)?;
+            }
+            Event::Html(raw) | Event::InlineHtml(raw) => {
+                if let Some(tag) = papyrus_markdown::html_block::parse_open_tag(&raw) {
+                    match tag.name.as_str() {
+                        "br" => out.push(Inline::Break),
+                        "img" => push_text(
+                            &mut out,
+                            tag.alt.or(tag.src).as_deref().unwrap_or("[image]"),
+                            Style::default(),
+                            budget,
+                        )?,
+                        "b" | "strong" | "i" | "em" | "u" | "ins" | "mark" | "sub" | "sup"
+                        | "kbd" | "code" | "samp" | "tt" | "s" | "del" | "strike"
+                            if !tag.self_closing =>
+                        {
+                            let mut inner =
+                                collect_inline_html_tag(events, budget, &tag.name, depth + 1)?;
+                            apply_inline_html_style(&mut inner, &tag.name);
+                            out.extend(inner);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+fn is_matching_close_tag(raw: &str, expected: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix("</").and_then(|s| s.strip_suffix('>')) else {
+        return false;
+    };
+    rest.trim().eq_ignore_ascii_case(expected)
+}
+
+fn apply_inline_html_style(inlines: &mut [Inline], tag_name: &str) {
+    match tag_name {
+        "b" | "strong" => apply_style(inlines, |s| s.bold = true),
+        "i" | "em" => apply_style(inlines, |s| s.italic = true),
+        "u" | "ins" => apply_style(inlines, |s| s.underline = true),
+        "mark" => apply_style(inlines, |s| s.highlight = true),
+        "sub" => apply_style(inlines, |s| s.script = Some(Script::Sub)),
+        "sup" => apply_style(inlines, |s| s.script = Some(Script::Super)),
+        "kbd" | "code" | "samp" | "tt" => apply_style(inlines, |s| s.code = true),
+        "s" | "del" | "strike" => apply_style(inlines, |s| s.strike = true),
+        _ => {}
+    }
 }
 
 /// Skip a container whose start tag was already consumed.
@@ -695,9 +1038,12 @@ fn expect_end(events: &mut Events<'_>, matches: impl Fn(&TagEnd) -> bool) -> io:
     }
 }
 
-/// Intraword scripts (H~2~O, x^2^) and highlights (==mark==) are plain text
-/// in pulldown-cmark. Only scan ordinary Markdown text, never code, URLs, math or HTML.
+/// Intraword scripts (H~2~O, x^2^), highlights (==mark==), and wiki-links
+/// (`[[target|alias]]`) are plain text in pulldown-cmark. Only scan ordinary
+/// Markdown text, never code, URLs, math or HTML.
 fn push_markdown_text(out: &mut Vec<Inline>, text: &str, budget: &mut Budget) -> io::Result<()> {
+    let expanded = strip_wiki_link_delimiters(text);
+    let text = expanded.as_ref();
     use papyrus_markdown::dialect_scan::{InlineExtKind, scan_text_extensions};
     let mut start = 0;
     if (budget.dialect.enable_subscript && text.contains('~'))
@@ -726,6 +1072,48 @@ fn push_markdown_text(out: &mut Vec<Inline>, text: &str, budget: &mut Budget) ->
         }
     }
     push_text(out, &text[start..], Style::default(), budget)
+}
+
+/// Convert `[[target#heading|alias]]` wiki-links in plain text to readable display text.
+fn strip_wiki_link_delimiters(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("[[") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut changed = false;
+    while let Some(open) = rest.find("[[") {
+        // Leave transclusions `![[...]]` untouched if preceded by `!`.
+        if open > 0 && rest.as_bytes()[open - 1] == b'!' {
+            out.push_str(&rest[..open + 2]);
+            rest = &rest[open + 2..];
+            continue;
+        }
+        let after_open = &rest[open + 2..];
+        let Some(close) = after_open.find("]]") else {
+            break;
+        };
+        let inner = &after_open[..close];
+        if inner.is_empty() || inner.contains('\n') || inner.contains('[') {
+            out.push_str(&rest[..open + 2]);
+            rest = after_open;
+            continue;
+        }
+        out.push_str(&rest[..open]);
+        let display = match inner.split_once('|') {
+            Some((_, alias)) if !alias.trim().is_empty() => alias.trim(),
+            Some((target, _)) => target.trim(),
+            None => inner.trim(),
+        };
+        out.push_str(display);
+        rest = &after_open[close + 2..];
+        changed = true;
+    }
+    if !changed {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
 }
 
 fn push_text(

@@ -40,6 +40,7 @@ flowchart TD
     Config --> Platform
     Media --> Diagram[papyrus-diagram]
     Media --> MD
+    Media --> Typeset
     Media --> Config
     MD --> Core
     MD --> Config

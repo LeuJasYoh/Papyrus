@@ -4418,6 +4418,7 @@ dependencies = [
  "papyrus-core",
  "papyrus-diagram",
  "papyrus-markdown",
+ "papyrus-typeset",
  "pulldown-cmark",
  "ratex-font",
  "ratex-layout",

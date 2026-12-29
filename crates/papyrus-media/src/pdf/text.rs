@@ -118,7 +118,7 @@ impl Measurer {
         let width = if measured > 0.0 {
             measured
         } else {
-            estimate_width(text, spec.size)
+            estimate_width(text, spec.size, spec.mono)
         };
         self.cache.insert(key, width);
         Ok(width)
@@ -126,13 +126,13 @@ impl Measurer {
 }
 
 /// Conservative fallback advance estimate used when shaping yields nothing.
-fn estimate_width(text: &str, size: f32) -> f32 {
+fn estimate_width(text: &str, size: f32, mono: bool) -> f32 {
     text.chars()
         .map(|c| {
             if is_wide(c) {
                 size
             } else if c == ' ' {
-                size * 0.3
+                if mono { size * 0.55 } else { size * 0.3 }
             } else {
                 size * 0.55
             }

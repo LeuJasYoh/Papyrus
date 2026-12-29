@@ -138,7 +138,7 @@ pub(super) const MAX_BLOCKS: usize = 20_000;
 /// Maximum total text characters parsed.
 pub(super) const MAX_TEXT_CHARS: usize = 500_000;
 /// Maximum number of image references parsed.
-pub(super) const MAX_IMAGES: usize = 64;
+pub(super) const MAX_IMAGES: usize = 256;
 /// Maximum number of text-measurement parses (cache misses).
 pub(super) const MAX_MEASUREMENTS: usize = 40_000;
 /// Maximum SVG elements emitted per page.
@@ -654,7 +654,7 @@ mod tests {
         );
         let large = format!("<svg>\n<!--{}-->\n</svg>", "x".repeat(65536));
         let blocks = parse_document(&large).unwrap();
-        assert!(matches!(&blocks[..], [Block::Code(s)] if s.trim() == large));
+        assert!(matches!(&blocks[..], [Block::Code { text: s, .. }] if s.trim() == large));
     }
 
     #[test]
@@ -963,5 +963,37 @@ mod tests {
             "canceled PDF export must leave zero temp files behind"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pdf_highlights_fenced_code_and_preserves_inline_html_and_wikilinks() {
+        let source = "\
+段落含 <u>下划线</u>、<kbd>Ctrl+S</kbd>、<mark>重点</mark> 与 [[docs/spec|规范文档]]。
+
+```rs
+// comment
+fn greet(name: &str) -> usize {
+    let msg = \"hello\";
+    name.len() + msg.len()
+}
+```
+
+```unknownlang
+plain <raw> & text
+```
+";
+        let blocks = parse_document(source).unwrap();
+        let mut measurer = Measurer::new(system_fontdb());
+        let pages = paginate(&blocks, &mut measurer, None, PageSize::A4).unwrap();
+        assert_eq!(pages.len(), 1);
+        let svg = &pages[0];
+        assert!(svg.contains("text-decoration=\"underline\">下划线"));
+        assert!(svg.contains("Ctrl+S"));
+        assert!(svg.contains("fill=\"#854D0E\">重点"));
+        assert!(svg.contains("规范文档") && !svg.contains("[[docs/spec"));
+        assert!(svg.contains("fill=\"#CF222E\">fn</tspan>"));
+        assert!(svg.contains("fill=\"#6E7781\">// comment</tspan>"));
+        assert!(svg.contains("fill=\"#0A3069\">&quot;hello&quot;</tspan>"));
+        assert!(svg.contains("plain &lt;raw&gt; &amp; text"));
     }
 }
