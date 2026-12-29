@@ -243,11 +243,82 @@ impl FontSlot {
     }
 }
 
+/// Maps `(subset_gid, unicode_text)` pairs to distinct PDF CIDs (`1..=u16::MAX-1`),
+/// keeping CID `0` strictly reserved for `.notdef` while deduplicating glyph outlines
+/// in the subsetted TrueType font.
+struct CidTable {
+    by_key: HashMap<(u16, String), u16>,
+    cid_to_gid: Vec<u16>,
+    cid_widths_1000: Vec<u16>,
+    to_unicode: BTreeMap<u16, String>,
+    referenced: bool,
+}
+
+impl CidTable {
+    fn new(notdef_w_1000: u16) -> Self {
+        Self {
+            by_key: HashMap::new(),
+            cid_to_gid: vec![0],
+            cid_widths_1000: vec![notdef_w_1000],
+            to_unicode: BTreeMap::new(),
+            referenced: false,
+        }
+    }
+
+    /// Allocate or reuse a PDF CID for `(subset_gid, unicode_text)`.
+    /// Returns `InvalidData` on CID overflow instead of truncating or wrapping.
+    fn allocate(&mut self, subset_gid: u16, unicode: &str, width_1000: u16) -> io::Result<u16> {
+        self.referenced = true;
+        if subset_gid == 0 && unicode.is_empty() {
+            return Ok(0);
+        }
+        let key = (subset_gid, unicode.to_owned());
+        if let Some(&cid) = self.by_key.get(&key) {
+            return Ok(cid);
+        }
+        if self.cid_to_gid.len() >= usize::from(u16::MAX) {
+            return Err(invalid_data("PDF CID table overflow (> 65534 entries)"));
+        }
+        let cid = self.cid_to_gid.len() as u16;
+        self.cid_to_gid.push(subset_gid);
+        self.cid_widths_1000.push(width_1000);
+        if !unicode.is_empty() {
+            self.to_unicode.insert(cid, unicode.to_owned());
+        }
+        self.by_key.insert(key, cid);
+        Ok(cid)
+    }
+
+    fn is_identity(&self) -> bool {
+        self.cid_to_gid
+            .iter()
+            .enumerate()
+            .all(|(cid, &gid)| cid == usize::from(gid))
+    }
+
+    fn cid_to_gid_be_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.cid_to_gid.len() * 2);
+        for &gid in &self.cid_to_gid {
+            out.extend_from_slice(&gid.to_be_bytes());
+        }
+        out
+    }
+
+    fn widths_map(&self) -> BTreeMap<u16, u16> {
+        self.cid_widths_1000
+            .iter()
+            .enumerate()
+            .map(|(cid, &w)| (cid as u16, w))
+            .collect()
+    }
+}
+
 struct LoadedFont {
     raw_data: Vec<u8>,
     face_index: u32,
     pdf_name: String,
     units_per_em: u16,
+    notdef_w_1000: u16,
     ascent_1000: i32,
     descent_1000: i32,
     cap_height_1000: i32,
@@ -256,9 +327,9 @@ struct LoadedFont {
     is_bold: bool,
     is_italic: bool,
     remapper: GlyphRemapper,
-    widths_1000: BTreeMap<u16, u16>,
-    to_unicode: BTreeMap<u16, char>,
-    char_cache: HashMap<char, Option<(u16, f32)>>,
+    cids: CidTable,
+    /// Read-only lookup cache: `ch -> Option<(orig_gid, width_1000, advance_em)>`.
+    orig_cache: HashMap<char, Option<(u16, u16, f32)>>,
 }
 
 impl LoadedFont {
@@ -293,14 +364,12 @@ impl LoadedFont {
         );
 
         let mut remapper = GlyphRemapper::new();
-        // Always retain `.notdef` at GID 0.
+        // Always retain `.notdef` at subset GID 0.
         remapper.remap(0);
-        let mut widths_1000 = BTreeMap::new();
-        let notdef_w = face
+        let notdef_w_1000 = face
             .glyph_hor_advance(ttf_parser::GlyphId(0))
             .map(|a| ((f64::from(a) * 1000.0) / f64::from(upem)).round() as u16)
             .unwrap_or(500);
-        widths_1000.insert(0, notdef_w);
 
         let italic_angle = face.italic_angle();
         let is_bold = face.is_bold();
@@ -311,6 +380,7 @@ impl LoadedFont {
             face_index,
             pdf_name,
             units_per_em: upem,
+            notdef_w_1000,
             ascent_1000,
             descent_1000,
             cap_height_1000,
@@ -324,37 +394,80 @@ impl LoadedFont {
             is_bold,
             is_italic,
             remapper,
-            widths_1000,
-            to_unicode: BTreeMap::new(),
-            char_cache: HashMap::new(),
+            cids: CidTable::new(notdef_w_1000),
+            orig_cache: HashMap::new(),
         })
     }
 
-    /// Map `ch` to `(subset_gid, advance_in_em)` if this font has a real glyph for `ch`.
-    fn map_char(&mut self, ch: char) -> Option<(u16, f32)> {
-        if let Some(&cached) = self.char_cache.get(&ch) {
+    /// Pure read-only lookup of `(orig_gid, width_1000, advance_em)` without allocating
+    /// any subset GID or PDF CID (used by measurement so measuring never steals semantics).
+    fn lookup_orig_glyph_readonly(&self, ch: char) -> Option<(u16, u16, f32)> {
+        if let Some(&cached) = self.orig_cache.get(&ch) {
             return cached;
         }
         let face = ttf_parser::Face::parse(&self.raw_data, self.face_index).ok()?;
         let orig = face.glyph_index(ch)?;
         if orig.0 == 0 {
-            self.char_cache.insert(ch, None);
             return None;
         }
-        let new_gid = self.remapper.remap(orig.0);
         let adv_units = face.glyph_hor_advance(orig).unwrap_or(self.units_per_em);
         let w_1000 = ((f64::from(adv_units) * 1000.0) / f64::from(self.units_per_em))
             .round()
             .clamp(0.0, 65535.0) as u16;
-        self.widths_1000.entry(new_gid).or_insert(w_1000);
-        self.to_unicode.entry(new_gid).or_insert(ch);
         let adv_em = f32::from(adv_units) / f32::from(self.units_per_em);
-        self.char_cache.insert(ch, Some((new_gid, adv_em)));
-        Some((new_gid, adv_em))
+        Some((orig.0, w_1000, adv_em))
+    }
+
+    fn lookup_orig_glyph_cached(&mut self, ch: char) -> Option<(u16, u16, f32)> {
+        if let Some(&cached) = self.orig_cache.get(&ch) {
+            return cached;
+        }
+        let found = self.lookup_orig_glyph_readonly(ch);
+        self.orig_cache.insert(ch, found);
+        found
+    }
+
+    /// Emit `ch` in this font: deduplicate its outline via `GlyphRemapper` and allocate
+    /// a distinct PDF CID for `(subset_gid, ch)` so homoglyphs sharing a GID never alias.
+    fn emit_char(&mut self, ch: char) -> io::Result<Option<(u16, f32)>> {
+        let Some((orig_gid, w_1000, adv_em)) = self.lookup_orig_glyph_cached(ch) else {
+            return Ok(None);
+        };
+        let subset_gid = self.remapper.remap(orig_gid);
+        let mut buf = [0u8; 4];
+        let text = ch.encode_utf8(&mut buf);
+        let cid = self.cids.allocate(subset_gid, text, w_1000)?;
+        Ok(Some((cid, adv_em)))
+    }
+
+    /// Emit a zero-width invisible glyph (e.g. U+200B ZWSP) preserving its Unicode scalar
+    /// in `/ToUnicode` without advancing the cursor or drawing a visible `.notdef` box.
+    fn emit_zero_width_char(&mut self, ch: char) -> io::Result<(u16, f32)> {
+        let subset_gid = if let Some((orig_gid, _, _)) = self.lookup_orig_glyph_cached(ch) {
+            self.remapper.remap(orig_gid)
+        } else if let Some((space_gid, _, _)) = self.lookup_orig_glyph_cached(' ') {
+            self.remapper.remap(space_gid)
+        } else {
+            0
+        };
+        let mut buf = [0u8; 4];
+        let text = ch.encode_utf8(&mut buf);
+        let cid = self.cids.allocate(subset_gid, text, 0)?;
+        Ok((cid, 0.0))
+    }
+
+    /// Emit a fallback `.notdef` glyph (subset GID 0) while preserving `ch` in `/ToUnicode`
+    /// and marking this font as referenced so the PDF always declares its `/F{idx}` resource.
+    fn emit_missing_char(&mut self, ch: char) -> io::Result<(u16, f32)> {
+        let mut buf = [0u8; 4];
+        let text = ch.encode_utf8(&mut buf);
+        let cid = self.cids.allocate(0, text, self.notdef_w_1000)?;
+        let adv_em = f32::from(self.notdef_w_1000) / 1000.0;
+        Ok((cid, adv_em))
     }
 
     fn is_used(&self) -> bool {
-        !self.to_unicode.is_empty()
+        self.cids.referenced
     }
 }
 
@@ -450,8 +563,11 @@ impl FontRegistry {
         Some(idx)
     }
 
-    /// Resolve a single character for `spec` into `(font_idx, subset_gid, advance_em, faux_bold, faux_italic)`.
-    fn resolve_char(&mut self, ch: char, spec: FontSpec) -> (usize, u16, f32, bool, bool) {
+    /// Pure read-only measurement of `ch` advance in em without allocating CIDs or mutating fonts.
+    fn measure_char_advance(&self, ch: char, spec: FontSpec) -> f32 {
+        if matches!(ch, '\u{200B}' | '\u{FEFF}') {
+            return 0.0;
+        }
         let primary_slot = FontSlot::from_spec(spec);
         let primary_idx = self
             .slots
@@ -460,22 +576,59 @@ impl FontRegistry {
             .or_else(|| self.fallback_chain.first().copied())
             .unwrap_or(0);
 
+        if let Some((_, _, adv)) = self.fonts[primary_idx].lookup_orig_glyph_readonly(ch) {
+            return adv;
+        }
+        if spec.bold
+            && let Some(&sb_idx) = self.slots.get(&FontSlot::SansBold)
+            && sb_idx != primary_idx
+            && let Some((_, _, adv)) = self.fonts[sb_idx].lookup_orig_glyph_readonly(ch)
+        {
+            return adv;
+        }
+        for &idx in &self.fallback_chain {
+            if idx == primary_idx {
+                continue;
+            }
+            if let Some((_, _, adv)) = self.fonts[idx].lookup_orig_glyph_readonly(ch) {
+                return adv;
+            }
+        }
+        f32::from(self.fonts[primary_idx].notdef_w_1000) / 1000.0
+    }
+
+    /// Resolve and emit a single character for `spec` into `(font_idx, pdf_cid, advance_em, faux_bold, faux_italic)`.
+    fn emit_char(&mut self, ch: char, spec: FontSpec) -> io::Result<(usize, u16, f32, bool, bool)> {
+        let primary_slot = FontSlot::from_spec(spec);
+        let primary_idx = self
+            .slots
+            .get(&primary_slot)
+            .copied()
+            .or_else(|| self.fallback_chain.first().copied())
+            .unwrap_or(0);
+
+        // Preserve explicit zero-width characters (e.g. ZWSP) with zero advance and exact ToUnicode.
+        if ch == '\u{200B}' {
+            let (cid, adv) = self.fonts[primary_idx].emit_zero_width_char(ch)?;
+            return Ok((primary_idx, cid, adv, false, false));
+        }
+
         // Try primary font first.
-        if let Some((gid, adv)) = self.fonts[primary_idx].map_char(ch) {
+        if let Some((cid, adv)) = self.fonts[primary_idx].emit_char(ch)? {
             let fb = spec.bold && !self.fonts[primary_idx].is_bold;
             let fi = spec.italic && !self.fonts[primary_idx].is_italic;
-            return (primary_idx, gid, adv, fb, fi);
+            return Ok((primary_idx, cid, adv, fb, fi));
         }
 
         // For bold non-mono runs where primary lacked the char, try SansBold before regular fallbacks.
         if spec.bold
             && let Some(&sb_idx) = self.slots.get(&FontSlot::SansBold)
             && sb_idx != primary_idx
-            && let Some((gid, adv)) = self.fonts[sb_idx].map_char(ch)
+            && let Some((cid, adv)) = self.fonts[sb_idx].emit_char(ch)?
         {
             let fb = !self.fonts[sb_idx].is_bold;
             let fi = spec.italic && !self.fonts[sb_idx].is_italic;
-            return (sb_idx, gid, adv, fb, fi);
+            return Ok((sb_idx, cid, adv, fb, fi));
         }
 
         // Walk fallback chain (handles CJK inside Consolas, symbols, etc.).
@@ -484,15 +637,17 @@ impl FontRegistry {
             if idx == primary_idx {
                 continue;
             }
-            if let Some((gid, adv)) = self.fonts[idx].map_char(ch) {
+            if let Some((cid, adv)) = self.fonts[idx].emit_char(ch)? {
                 let fb = spec.bold && !self.fonts[idx].is_bold;
                 let fi = spec.italic && !self.fonts[idx].is_italic;
-                return (idx, gid, adv, fb, fi);
+                return Ok((idx, cid, adv, fb, fi));
             }
         }
 
-        // Fallback `.notdef` in primary font.
-        (primary_idx, 0, 0.5, false, false)
+        // Fallback `.notdef` in primary font: still allocates a distinct CID with exact ToUnicode
+        // and marks the font referenced so `/Resources` always declares `/F{primary_idx}`.
+        let (cid, adv) = self.fonts[primary_idx].emit_missing_char(ch)?;
+        Ok((primary_idx, cid, adv, false, false))
     }
 }
 
@@ -665,7 +820,7 @@ where
                                     page_h - eff_baseline,
                                     spec,
                                     run_rgb,
-                                );
+                                )?;
                                 cursor_x += advance;
                                 if style.underline && advance > 0.2 {
                                     let uy = page_h - (eff_baseline + spec.size * 0.14);
@@ -695,7 +850,7 @@ where
                     rgb,
                     text,
                 } => {
-                    let measured_w = measure_text_run_width(&mut fonts, text, *font);
+                    let measured_w = measure_text_run_width(&fonts, text, *font);
                     let start_x = match anchor {
                         TextAnchor::Middle => x - measured_w * 0.5,
                         TextAnchor::End => x - measured_w,
@@ -709,7 +864,7 @@ where
                         page_h - baseline,
                         *font,
                         *rgb,
-                    );
+                    )?;
                 }
             }
         }
@@ -818,13 +973,17 @@ fn rgb_f32(rgb: [u8; 3]) -> (f32, f32, f32) {
     )
 }
 
-fn measure_text_run_width(fonts: &mut FontRegistry, text: &str, spec: FontSpec) -> f32 {
+fn measure_text_run_width(fonts: &FontRegistry, text: &str, spec: FontSpec) -> f32 {
     let mut total = 0.0f32;
     for ch in text.chars() {
-        if ch == '\u{200B}' || ch == '\u{FEFF}' || ch.is_control() {
+        if ch == '\u{FEFF}' || (ch.is_control() && ch != '\t') {
             continue;
         }
-        let (_, _, adv_em, _, _) = fonts.resolve_char(ch, spec);
+        let adv_em = if ch == '\t' {
+            fonts.measure_char_advance(' ', spec) * 4.0
+        } else {
+            fonts.measure_char_advance(ch, spec)
+        };
         total += adv_em * spec.size;
     }
     total
@@ -842,22 +1001,46 @@ fn emit_text_run(
     pdf_baseline_y: f32,
     spec: FontSpec,
     rgb: [u8; 3],
-) -> f32 {
-    struct GlyphBatch {
+) -> io::Result<f32> {
+    struct CidBatch {
         font_idx: usize,
         faux_bold: bool,
         faux_italic: bool,
         x: f32,
-        gids: Vec<u16>,
+        cids: Vec<u16>,
     }
 
-    let mut batches: Vec<GlyphBatch> = Vec::new();
+    let mut batches: Vec<CidBatch> = Vec::new();
     let mut cursor_x = start_x;
     for ch in text.chars() {
-        if ch == '\u{200B}' || ch == '\u{FEFF}' || ch.is_control() {
+        if ch == '\u{FEFF}' || (ch.is_control() && ch != '\t') {
             continue;
         }
-        let (font_idx, gid, adv_em, faux_bold, faux_italic) = fonts.resolve_char(ch, spec);
+        let (font_idx, cid, adv_em, faux_bold, faux_italic) = if ch == '\t' {
+            let primary_slot = FontSlot::from_spec(spec);
+            let primary_idx = fonts
+                .slots
+                .get(&primary_slot)
+                .copied()
+                .or_else(|| fonts.fallback_chain.first().copied())
+                .unwrap_or(0);
+            let space_info = fonts.fonts[primary_idx].lookup_orig_glyph_cached(' ');
+            let (subset_gid, w_1000, adv_em) = if let Some((orig, w, adv)) = space_info {
+                (
+                    fonts.fonts[primary_idx].remapper.remap(orig),
+                    w.saturating_mul(4),
+                    adv * 4.0,
+                )
+            } else {
+                (0, 1000, 1.0)
+            };
+            let cid = fonts.fonts[primary_idx]
+                .cids
+                .allocate(subset_gid, "\t", w_1000)?;
+            (primary_idx, cid, adv_em, false, false)
+        } else {
+            fonts.emit_char(ch, spec)?
+        };
         if !page_fonts.contains(&font_idx) {
             page_fonts.push(font_idx);
         }
@@ -865,21 +1048,21 @@ fn emit_text_run(
             b.font_idx == font_idx && b.faux_bold == faux_bold && b.faux_italic == faux_italic
         });
         if can_append {
-            batches.last_mut().expect("non-empty").gids.push(gid);
+            batches.last_mut().expect("non-empty").cids.push(cid);
         } else {
-            batches.push(GlyphBatch {
+            batches.push(CidBatch {
                 font_idx,
                 faux_bold,
                 faux_italic,
                 x: cursor_x,
-                gids: vec![gid],
+                cids: vec![cid],
             });
         }
         cursor_x += adv_em * spec.size;
     }
 
     if batches.is_empty() {
-        return 0.0;
+        return Ok(0.0);
     }
 
     let (r, g, b) = rgb_f32(rgb);
@@ -896,8 +1079,8 @@ fn emit_text_run(
             "1 0 {slant} 1 {:.2} {:.2} Tm <",
             batch.x, pdf_baseline_y
         ));
-        for gid in batch.gids {
-            stream.push_str(&format!("{gid:04X}"));
+        for cid in batch.cids {
+            stream.push_str(&format!("{cid:04X}"));
         }
         stream.push_str("> Tj ");
         if batch.faux_bold {
@@ -905,7 +1088,7 @@ fn emit_text_run(
         }
         stream.push_str("ET\n");
     }
-    cursor_x - start_x
+    Ok(cursor_x - start_x)
 }
 
 fn embed_png_xobject(
@@ -969,19 +1152,32 @@ fn write_subsetted_cid_font(pdf: &mut RawPdfWriter, font: &LoadedFont) -> io::Re
     );
     pdf.write_object(desc_id, desc_obj.as_bytes())?;
 
-    // 3. Compact `/W` glyph width array
-    let w_array = build_cid_widths_array(&font.widths_1000);
+    // 3. Compact `/W` glyph width array (indexed strictly by PDF CID) + `/CIDToGIDMap`
+    let cid_to_gid_entry = if font.cids.is_identity() {
+        "/Identity".to_owned()
+    } else {
+        let map_bytes = font.cids.cid_to_gid_be_bytes();
+        let compressed_map = zlib_compress(&map_bytes)?;
+        let map_id = pdf.alloc_id();
+        let map_dict = format!(
+            "<< /Filter /FlateDecode /Length {} >>",
+            compressed_map.len()
+        );
+        pdf.write_stream_object(map_id, &map_dict, &compressed_map)?;
+        format!("{map_id} 0 R")
+    };
+    let w_array = build_cid_widths_array(&font.cids.widths_map());
     let cid_id = pdf.alloc_id();
     let cid_obj = format!(
         "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{} \
          /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> \
-         /FontDescriptor {desc_id} 0 R /DW 1000 /W {w_array} /CIDToGIDMap /Identity >>",
+         /FontDescriptor {desc_id} 0 R /DW 1000 /W {w_array} /CIDToGIDMap {cid_to_gid_entry} >>",
         font.pdf_name,
     );
     pdf.write_object(cid_id, cid_obj.as_bytes())?;
 
     // 4. `/ToUnicode` CMap stream (chunked <= 100 entries per `beginbfchar` block)
-    let cmap = build_tounicode_cmap(&font.to_unicode);
+    let cmap = build_tounicode_cmap(&font.cids.to_unicode);
     let compressed_cmap = zlib_compress(cmap.as_bytes())?;
     let cmap_id = pdf.alloc_id();
     let cmap_dict = format!(
@@ -1022,7 +1218,7 @@ fn build_cid_widths_array(widths: &BTreeMap<u16, u16>) -> String {
     out
 }
 
-fn build_tounicode_cmap(map: &BTreeMap<u16, char>) -> String {
+fn build_tounicode_cmap(map: &BTreeMap<u16, String>) -> String {
     let mut out = String::from(
         "/CIDInit /ProcSet findresource begin\n\
          12 dict begin\n\
@@ -1034,15 +1230,13 @@ fn build_tounicode_cmap(map: &BTreeMap<u16, char>) -> String {
          <0000> <FFFF>\n\
          endcodespacerange\n",
     );
-    let entries: Vec<(u16, char)> = map.iter().map(|(&g, &c)| (g, c)).collect();
+    let entries: Vec<(u16, &str)> = map.iter().map(|(&c, s)| (c, s.as_str())).collect();
     for chunk in entries.chunks(100) {
         out.push_str(&format!("{} beginbfchar\n", chunk.len()));
-        for &(gid, ch) in chunk {
-            let mut buf = [0u16; 2];
-            let units = ch.encode_utf16(&mut buf);
-            out.push_str(&format!("<{gid:04X}> <"));
-            for u in units {
-                out.push_str(&format!("{u:04X}"));
+        for &(cid, text) in chunk {
+            out.push_str(&format!("<{cid:04X}> <"));
+            for unit in text.encode_utf16() {
+                out.push_str(&format!("{unit:04X}"));
             }
             out.push_str(">\n");
         }
@@ -1132,5 +1326,120 @@ impl RawPdfWriter {
             file.sync_all()?;
         }
         temp_path.persist_noclobber(target).map_err(|e| e.error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pdf::text::system_fontdb;
+
+    #[test]
+    fn cid_table_separates_homoglyphs_sharing_one_subset_gid_in_both_orders() {
+        for order in [
+            ["\u{00B7}", "\u{2219}", "\u{2022}"],
+            ["\u{2022}", "\u{2219}", "\u{00B7}"],
+        ] {
+            let mut tbl = CidTable::new(500);
+            assert!(tbl.is_identity());
+            assert!(!tbl.referenced);
+
+            // Three distinct Unicode scalars all share subset GID 7.
+            let c1 = tbl.allocate(7, order[0], 333).unwrap();
+            let c2 = tbl.allocate(7, order[1], 333).unwrap();
+            let c3 = tbl.allocate(7, order[2], 333).unwrap();
+            // Repeated allocation reuses the exact same CID.
+            assert_eq!(tbl.allocate(7, order[1], 333).unwrap(), c2);
+            // Non-BMP scalar and multi-scalar combining cluster also get distinct CIDs.
+            let c_bmp2 = tbl.allocate(12, "𠮷", 1000).unwrap();
+            let c_comb = tbl.allocate(15, "e\u{0301}", 550).unwrap();
+
+            assert_eq!((c1, c2, c3, c_bmp2, c_comb), (1, 2, 3, 4, 5));
+            assert!(!tbl.is_identity());
+
+            // Explicit 2-byte big-endian CIDToGIDMap maps CIDs 1, 2, 3 all to subset GID 7.
+            let be = tbl.cid_to_gid_be_bytes();
+            assert_eq!(be.len(), 6 * 2);
+            let mapped: Vec<u16> = be
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| u16::from_be_bytes(*b))
+                .collect();
+            assert_eq!(mapped, vec![0, 7, 7, 7, 12, 15]);
+
+            // Widths are indexed strictly by CID.
+            let widths = tbl.widths_map();
+            assert_eq!(widths.get(&0), Some(&500));
+            assert_eq!(widths.get(&1), Some(&333));
+            assert_eq!(widths.get(&2), Some(&333));
+            assert_eq!(widths.get(&3), Some(&333));
+            assert_eq!(widths.get(&4), Some(&1000));
+            assert_eq!(widths.get(&5), Some(&550));
+
+            // ToUnicode CMap preserves exact UTF-16BE sequences including surrogate pairs & combining marks.
+            let cmap = build_tounicode_cmap(&tbl.to_unicode);
+            let hex = |s: &str| {
+                s.encode_utf16()
+                    .map(|u| format!("{u:04X}"))
+                    .collect::<String>()
+            };
+            assert!(cmap.contains(&format!("<0001> <{}>", hex(order[0]))));
+            assert!(cmap.contains(&format!("<0002> <{}>", hex(order[1]))));
+            assert!(cmap.contains(&format!("<0003> <{}>", hex(order[2]))));
+            assert!(cmap.contains("<0004> <D842DFB7>")); // U+20BB7 𠮷
+            assert!(cmap.contains("<0005> <00650301>")); // e + U+0301
+        }
+    }
+
+    #[test]
+    fn cid_table_rejects_overflow_without_wrapping() {
+        let mut tbl = CidTable::new(500);
+        // Fast-forward table to max capacity (65535 entries: CIDs 0..=65534).
+        tbl.cid_to_gid.resize(usize::from(u16::MAX), 1);
+        tbl.cid_widths_1000.resize(usize::from(u16::MAX), 500);
+        let err = tbl.allocate(2, "X", 500).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn readonly_measurement_does_not_mutate_cid_table_or_mark_font_used() {
+        let db = system_fontdb();
+        let Some(fonts) = FontRegistry::new(&db) else {
+            return;
+        };
+        let spec = FontSpec {
+            size: 10.5,
+            bold: false,
+            italic: false,
+            mono: false,
+            serif: false,
+        };
+        let w = measure_text_run_width(&fonts, "A·B∙C 123", spec);
+        assert!(w > 10.0);
+        assert!(
+            fonts
+                .fonts
+                .iter()
+                .all(|f| !f.is_used() && f.cids.cid_to_gid.len() == 1),
+            "measurement must never allocate CIDs or mark fonts used"
+        );
+    }
+
+    #[test]
+    fn zero_glyph_single_char_page_declares_font_resource_and_preserves_tounicode() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("pua-single.pdf");
+        // U+10FFFD is a non-character / unmapped code point guaranteed missing in system fonts.
+        crate::pdf::export("\u{10FFFD}", None, &target).expect("export single unmapped char");
+        let bytes = std::fs::read(&target).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        // The page's `/Resources` must declare `/Font << /F0 ... >>` whenever `/F0` is drawn.
+        assert!(
+            text.contains("/Font << /F0 "),
+            "unmapped single-char page must still declare its referenced font resource"
+        );
+        assert!(text.contains("/Subtype /Type0"));
+        assert!(text.contains("/ToUnicode "));
     }
 }
