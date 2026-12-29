@@ -557,7 +557,9 @@ fn layout_paragraph(
     let mut run: Vec<Inline> = Vec::new();
     for inline in inlines {
         match inline {
-            Inline::Rich(crate::rich::Kind::Inline, _) => run.push(inline.clone()),
+            Inline::Rich(crate::rich::Kind::Inline | crate::rich::Kind::InlineSvg, _) => {
+                run.push(inline.clone())
+            }
             Inline::Rich(kind, src) => {
                 if let Some(image) = resolve_rich(ctx.images, *kind, src)? {
                     flush_paragraph_run(paginator, ctx, flow, &run, base)?;

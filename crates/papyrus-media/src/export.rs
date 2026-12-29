@@ -39,7 +39,7 @@ const MAX_EMBED_BYTES: u64 = 4 * 1024 * 1024;
 /// Maximum total embedded image bytes per export (16 MiB).
 const MAX_EMBED_TOTAL: u64 = 16 * 1024 * 1024;
 /// Maximum number of embedded images per export.
-const MAX_EMBED_COUNT: usize = 64;
+const MAX_EMBED_COUNT: usize = 256;
 /// Maximum side of an SVG rasterized for embedding.
 pub(crate) const MAX_SVG_EXPORT_SIDE: u32 = 1024;
 /// Maximum pixel count of an SVG rasterized for embedding.

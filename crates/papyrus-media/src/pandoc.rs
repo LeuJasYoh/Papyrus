@@ -140,12 +140,13 @@ pub(crate) fn prepare_markdown(
                         matches!(e, Event::End(TagEnd::Paragraph))
                     });
                     if crate::rich::is_standalone_svg(raw_para)
-                        && let Some((rgba, _)) =
+                        && let Some((rgba, (w, _))) =
                             crate::rich::standalone_svg_at_density(raw_para, 2.0)
                         && let Ok(name) = assets.write_png("svg", &rgba)
                     {
                         let prefix = line_container_prefix(source, range.start);
-                        edits.push((range.clone(), format!("{prefix}![SVG 图形]({name})")));
+                        let attr = image_width_attr(w, target_format);
+                        edits.push((range.clone(), format!("{prefix}![]({name}){attr}")));
                     } else {
                         let fenced = fence_safe_text(raw_para);
                         edits.push((range.clone(), fenced));
@@ -171,22 +172,21 @@ pub(crate) fn prepare_markdown(
                     let prefix = line_container_prefix(source, block_range.start);
                     match rich_kind {
                         crate::rich::Kind::Mermaid => {
-                            if let Some((rgba, _)) =
+                            if let Some((rgba, (w, _))) =
                                 crate::rich::diagram_preview_at_density(&body, false, 2.0)
                                 && let Ok(name) = assets.write_png("mermaid", &rgba)
                             {
-                                edits.push((
-                                    block_range,
-                                    format!("{prefix}![Mermaid 图表]({name})"),
-                                ));
+                                let attr = image_width_attr(w, target_format);
+                                edits.push((block_range, format!("{prefix}![]({name}){attr}")));
                             }
                         }
                         crate::rich::Kind::Svg => {
-                            if let Some((rgba, _)) =
+                            if let Some((rgba, (w, _))) =
                                 crate::rich::standalone_svg_at_density(&body, 2.0)
                                 && let Ok(name) = assets.write_png("svg", &rgba)
                             {
-                                edits.push((block_range, format!("{prefix}![SVG 图形]({name})")));
+                                let attr = image_width_attr(w, target_format);
+                                edits.push((block_range, format!("{prefix}![]({name}){attr}")));
                             }
                         }
                         crate::rich::Kind::Display => {
@@ -254,10 +254,11 @@ pub(crate) fn prepare_markdown(
                 }
                 let prefix = line_container_prefix(source, block_range.start);
                 if crate::rich::is_standalone_svg(&raw) {
-                    if let Some((rgba, _)) = crate::rich::standalone_svg_at_density(&raw, 2.0)
+                    if let Some((rgba, (w, _))) = crate::rich::standalone_svg_at_density(&raw, 2.0)
                         && let Ok(name) = assets.write_png("svg", &rgba)
                     {
-                        edits.push((block_range, format!("{prefix}![SVG 图形]({name})\n")));
+                        let attr = image_width_attr(w, target_format);
+                        edits.push((block_range, format!("{prefix}![]({name}){attr}\n")));
                     }
                 } else if crate::rich::has_standalone_svg_wrapper(&raw)
                     || papyrus_markdown::html_block::is_svg_html_block(&raw)
@@ -327,7 +328,7 @@ pub(crate) fn prepare_markdown(
                         && let Ok(name) = assets.write_png("inlinesvg", &rgba)
                     {
                         let height_attr = if h <= 36.0 { "{height=1.2em}" } else { "" };
-                        edits.push((start_byte..end_byte, format!("![SVG]({name}){height_attr}")));
+                        edits.push((start_byte..end_byte, format!("![]({name}){height_attr}")));
                     } else if contains_unsafe_active_html(&svg_buf) {
                         edits.push((start_byte..end_byte, String::new()));
                     }
@@ -335,6 +336,13 @@ pub(crate) fn prepare_markdown(
                     continue;
                 } else if contains_unsafe_active_html(raw) {
                     edits.push((range.clone(), String::new()));
+                } else if target_format != "html"
+                    && let Some((span_end_idx, byte_end, rewritten)) =
+                        rewrite_inline_html_formatting(source, &raw_events, idx)
+                {
+                    edits.push((range.start..byte_end, rewritten));
+                    idx = span_end_idx + 1;
+                    continue;
                 }
                 idx += 1;
             }
@@ -550,9 +558,11 @@ fn format_math_for_pandoc(
             && let Ok(name) = assets.write_png("math", &rgba)
         {
             return if display {
-                Some(format!("{prefix}![公式]({name})"))
+                let logical_w = rgba.width() as f32 * kind.export_scale();
+                let attr = image_width_attr(logical_w, target_format);
+                Some(format!("{prefix}![]({name}){attr}"))
             } else {
-                Some(format!("![公式]({name}){{height=1.2em}}"))
+                Some(format!("![]({name}){{height=1.2em}}"))
             };
         }
     }
@@ -817,6 +827,69 @@ fn percent_decode_simple(text: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Format an explicit logical physical width attribute (`{width=Xpt}`) so 2x-density
+/// PNG diagrams, SVGs, and fallback math match Papyrus's logical preview dimensions in
+/// Word/ODT/LaTeX instead of being blown up at 72 DPI.
+fn image_width_attr(logical_css_px: f32, target_format: &str) -> String {
+    if !logical_css_px.is_finite() || logical_css_px <= 0.0 || target_format == "html" {
+        return String::new();
+    }
+    // 1 CSS px = 0.75 pt; cap at standard 450pt (~6.25in) printable text width.
+    let pt = (logical_css_px * 0.75).clamp(18.0, 450.0);
+    format!("{{width={pt:.1}pt}}")
+}
+
+/// Convert safe inline HTML formatting tags (`<br>`, `<sub>`, `<sup>`, `<mark>`,
+/// `<u>`, `<ins>`, `<kbd>`) into Pandoc native inline syntax for non-HTML targets
+/// so DOCX/ODT/LaTeX preserve subscript, superscript, highlight, underline, and breaks.
+fn rewrite_inline_html_formatting(
+    source: &str,
+    events: &[(Event<'_>, Range<usize>)],
+    idx: usize,
+) -> Option<(usize, usize, String)> {
+    let Event::InlineHtml(raw) = &events[idx].0 else {
+        return None;
+    };
+    let tag_lower = raw.trim().to_ascii_lowercase();
+    if matches!(tag_lower.as_str(), "<br>" | "<br/>" | "<br />") {
+        return Some((idx, events[idx].1.end, "  \n".to_owned()));
+    }
+    let (open_name, wrap_prefix, wrap_suffix) = match tag_lower.as_str() {
+        "<sub>" => ("sub", "~", "~"),
+        "<sup>" => ("sup", "^", "^"),
+        "<mark>" => ("mark", "[", "]{.mark}"),
+        "<u>" | "<ins>" => (
+            if tag_lower == "<u>" { "u" } else { "ins" },
+            "[",
+            "]{.underline}",
+        ),
+        "<kbd>" => ("kbd", "`", "`"),
+        _ => return None,
+    };
+    let close_needle = format!("</{open_name}>");
+    let mut j = idx + 1;
+    let inner_start = events[idx].1.end;
+    while j < events.len() && j <= idx + 16 {
+        match &events[j].0 {
+            Event::InlineHtml(end_raw) if end_raw.trim().eq_ignore_ascii_case(&close_needle) => {
+                let inner_end = events[j].1.start;
+                let inner = source.get(inner_start..inner_end)?;
+                if inner.contains('\n') || inner.contains('<') {
+                    return None;
+                }
+                return Some((
+                    j,
+                    events[j].1.end,
+                    format!("{wrap_prefix}{inner}{wrap_suffix}"),
+                ));
+            }
+            Event::Text(_) | Event::Code(_) => j += 1,
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn contains_unsafe_active_html(raw: &str) -> bool {
@@ -1448,15 +1521,12 @@ flowchart LR
             prep.markdown
                 .contains("// Do not touch [[wiki]] or ==mark== or $x^2$ inside code!")
         );
-        assert!(
-            prep.markdown
-                .contains("![Mermaid 图表](papyrus-mermaid-1.png)")
-        );
+        assert!(prep.markdown.contains("![](papyrus-mermaid-1.png)"));
         assert!(!prep.markdown.contains("flowchart LR"));
         assert!(prep.markdown.contains("规范") && !prep.markdown.contains("[[guide/a"));
         assert!(prep.markdown.contains("[高亮]{.mark}"));
         assert!(prep.markdown.contains("$x^2$"));
-        assert!(prep.markdown.contains("![公式](papyrus-math-2.png)"));
+        assert!(prep.markdown.contains("![](papyrus-math-2.png)"));
         let asset_dir = prep.asset_dir.as_ref().expect("temp asset dir created");
         assert!(asset_dir.path().join("papyrus-mermaid-1.png").is_file());
         assert!(asset_dir.path().join("papyrus-math-2.png").is_file());

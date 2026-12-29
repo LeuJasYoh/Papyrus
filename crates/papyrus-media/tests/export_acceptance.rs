@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use papyrus_config::DialectOptions;
 use papyrus_media::export::{
     html_with_sidebar, html_without_styles, pandoc_cancellable_with_program,
+    pandoc_with_options_cancellable,
 };
 use papyrus_media::pdf::{PageSize, export_with_paper_cancellable};
 
@@ -493,4 +494,354 @@ fn static_html_table_spans_inline_svg_and_complex_svg_export_consistently() {
     assert!(!safe_html.contains("<td "));
     assert!(safe_html.contains("&lt;svg"));
     assert!(safe_html.contains("&lt;table&gt;"));
+}
+
+fn resolve_real_pandoc() -> Option<String> {
+    if let Ok(path) = std::env::var("PAPYRUS_PANDOC_EXE") {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    let ok = std::process::Command::new("pandoc")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    ok.then(|| "pandoc".to_owned())
+}
+
+fn full_showcase_dialect() -> DialectOptions {
+    DialectOptions {
+        enable_inline_math: true,
+        enable_gitlab_math: true,
+        enable_legacy_math_delimiters: true,
+        enable_highlight: true,
+        enable_subscript: true,
+        enable_superscript: true,
+        enable_diagram: true,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn real_pandoc_showcase_exports_docx_epub_odt_latex_and_html() {
+    let Some(pandoc_exe) = resolve_real_pandoc() else {
+        return;
+    };
+    let doc_path = showcase_doc_path();
+    let original_bytes = fs::read(&doc_path).expect("read showcase bytes");
+    let source = String::from_utf8(original_bytes.clone()).expect("utf8 showcase");
+    let doc_dir = doc_path.parent().expect("showcase dir");
+    let dialect = full_showcase_dialect();
+    let never = AtomicBool::new(false);
+
+    let owned_temp;
+    let out_dir: PathBuf = match std::env::var("PAPYRUS_EXPORT_ACCEPTANCE_DIR") {
+        Ok(val) if !val.trim().is_empty() => {
+            let p = PathBuf::from(val.trim());
+            fs::create_dir_all(&p).expect("create acceptance dir");
+            for name in [
+                "showcase-styled.html",
+                "showcase-plain.html",
+                "showcase-a4.pdf",
+                "showcase-letter.pdf",
+                "showcase.docx",
+                "showcase.epub",
+                "showcase.odt",
+                "showcase.tex",
+            ] {
+                let _ = fs::remove_file(p.join(name));
+            }
+            p
+        }
+        _ => {
+            owned_temp = tempfile::tempdir().unwrap();
+            owned_temp.path().to_path_buf()
+        }
+    };
+
+    // 1. Built-in Styled HTML (with TOC sidebar) & Plain HTML
+    let styled_html =
+        html_with_sidebar(&source, Some(&doc_path), &dialect, true).expect("styled HTML");
+    fs::write(out_dir.join("showcase-styled.html"), &styled_html).expect("write styled HTML");
+    let plain_html = html_without_styles(&source, Some(&doc_path), &dialect).expect("plain HTML");
+    fs::write(out_dir.join("showcase-plain.html"), &plain_html).expect("write plain HTML");
+
+    // 2. Built-in PDF (A4 & Letter)
+    let a4_pdf = out_dir.join("showcase-a4.pdf");
+    export_with_paper_cancellable(
+        &source,
+        Some(&doc_path),
+        &a4_pdf,
+        &dialect,
+        PageSize::A4,
+        &never,
+        |_, _| {},
+    )
+    .expect("A4 PDF");
+    let letter_pdf = out_dir.join("showcase-letter.pdf");
+    export_with_paper_cancellable(
+        &source,
+        Some(&doc_path),
+        &letter_pdf,
+        &dialect,
+        PageSize::LETTER,
+        &never,
+        |_, _| {},
+    )
+    .expect("Letter PDF");
+
+    // 3. Real Pandoc DOCX, EPUB, ODT, LaTeX via Papyrus's own export API
+    for filename in [
+        "showcase.docx",
+        "showcase.epub",
+        "showcase.odt",
+        "showcase.tex",
+    ] {
+        let target = out_dir.join(filename);
+        pandoc_with_options_cancellable(
+            &source,
+            &target,
+            Some(doc_dir),
+            Some(&pandoc_exe),
+            &dialect,
+            &never,
+            Duration::from_secs(120),
+        )
+        .unwrap_or_else(|e| panic!("real Pandoc export failed for {filename}: {e}"));
+        let bytes = fs::read(&target).unwrap();
+        assert!(!bytes.is_empty(), "{filename} must be non-empty");
+        if filename.ends_with(".docx") || filename.ends_with(".epub") || filename.ends_with(".odt")
+        {
+            assert!(
+                bytes.starts_with(b"PK\x03\x04"),
+                "{filename} must be a valid ZIP container"
+            );
+        } else if filename.ends_with(".tex") {
+            let tex = String::from_utf8_lossy(&bytes);
+            assert!(tex.contains("\\documentclass"));
+            assert!(tex.contains("\\begin{document}"));
+            assert!(tex.contains("\\end{document}"));
+        }
+    }
+
+    // Verify original showcase file is byte-for-byte untouched and zero temp files remain.
+    assert_eq!(fs::read(&doc_path).unwrap(), original_bytes);
+    let leftover: Vec<_> = fs::read_dir(&out_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".papyrus-"))
+        .collect();
+    assert!(leftover.is_empty(), "leftover pandoc temps: {leftover:?}");
+}
+
+#[test]
+fn real_pandoc_safety_overwrite_and_forced_kill_cleanup() {
+    let Some(pandoc_exe) = resolve_real_pandoc() else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let dialect = full_showcase_dialect();
+    let never = AtomicBool::new(false);
+
+    // 1. Existing target file must remain byte-for-byte unchanged.
+    let existing = dir.join("keep.docx");
+    let sentinel = b"EXISTING_DOCX_BYTES_UNMODIFIED";
+    fs::write(&existing, sentinel).unwrap();
+    let err = pandoc_with_options_cancellable(
+        "# 不会覆盖",
+        &existing,
+        Some(dir),
+        Some(&pandoc_exe),
+        &dialect,
+        &never,
+        Duration::from_secs(30),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(&existing).unwrap(), sentinel);
+
+    // 2. Unwritable target (directory colliding with target path) fails cleanly with zero temps.
+    let dir_target = dir.join("subdir.docx");
+    fs::create_dir(&dir_target).unwrap();
+    let err = pandoc_with_options_cancellable(
+        "# 目录冲突",
+        &dir_target,
+        Some(dir),
+        Some(&pandoc_exe),
+        &dialect,
+        &never,
+        Duration::from_secs(30),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+
+    // 2b. Missing / invalid Pandoc executable path reports NotFound and leaves zero temps.
+    let bad_path_target = dir.join("bad-exe.docx");
+    let err = pandoc_with_options_cancellable(
+        "# 无效路径",
+        &bad_path_target,
+        Some(dir),
+        Some(dir.join("no-such-pandoc-binary.exe").to_str().unwrap()),
+        &dialect,
+        &never,
+        Duration::from_secs(10),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    assert!(!bad_path_target.exists());
+
+    // 2c. Concurrent target creation while real Pandoc is running must NOT overwrite the new file.
+    {
+        let race_dir = temp.path().join("race-test");
+        fs::create_dir_all(&race_dir).unwrap();
+        let race_target = race_dir.join("raced.docx");
+        let race_target_worker = race_target.clone();
+        let race_dir_worker = race_dir.clone();
+        let exe_worker = pandoc_exe.clone();
+        let dialect_worker = dialect.clone();
+        let mut mid_doc = String::from("# 并发同名文件保护\n\n");
+        for i in 0..800 {
+            mid_doc.push_str(&format!(
+                "段落 {i}：验证导出中途出现同名目标文件时拒绝覆盖。\n\n"
+            ));
+        }
+        let worker = std::thread::spawn(move || {
+            let cancel = AtomicBool::new(false);
+            pandoc_with_options_cancellable(
+                &mid_doc,
+                &race_target_worker,
+                Some(&race_dir_worker),
+                Some(&exe_worker),
+                &dialect_worker,
+                &cancel,
+                Duration::from_secs(60),
+            )
+        });
+        // Wait briefly for Pandoc temp input to appear, then create the target file first.
+        let sentinel_race = b"CONCURRENTLY_CREATED_BY_USER";
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut created_before_finish = false;
+        while Instant::now() < deadline && !worker.is_finished() {
+            let has_temp = fs::read_dir(&race_dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .any(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with(".papyrus-pandoc-")
+                });
+            if has_temp {
+                if fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&race_target)
+                    .and_then(|mut f| std::io::Write::write_all(&mut f, sentinel_race))
+                    .is_ok()
+                {
+                    created_before_finish = true;
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let res = worker.join().expect("race worker did not panic");
+        if created_before_finish {
+            let err = res.expect_err("persist_noclobber must refuse overwriting concurrent target");
+            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read(&race_target).unwrap(), sentinel_race);
+        }
+        let leftover_race: Vec<_> = fs::read_dir(&race_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".papyrus-"))
+            .collect();
+        assert!(
+            leftover_race.is_empty(),
+            "race test left temp files: {leftover_race:?}"
+        );
+    }
+
+    // 3. Forced termination of our own spawned real `pandoc.exe` child process leaves no
+    //    partial target and cleans up all `.papyrus-pandoc-*` files & temp asset dirs.
+    #[cfg(windows)]
+    {
+        let mut heavy = String::from(
+            "# 大文档强杀恢复测试\n\n```mermaid\nflowchart LR\n  A[开始] --> B[强杀清理]\n```\n\n",
+        );
+        for i in 0..8000 {
+            heavy.push_str(&format!(
+                "第 {i} 段：用于确保真实 Pandoc 子进程持续运行足够时间以验证外部强制终止时的清理行为。\n\n| A | B |\n|---|---|\n| {i} | $x^{i} + y^{i}$ |\n\n"
+            ));
+        }
+        let kill_dir = temp.path().join("kill-test");
+        fs::create_dir_all(&kill_dir).unwrap();
+        let kill_target = kill_dir.join("killed.docx");
+        let kill_target_worker = kill_target.clone();
+        let kill_dir_worker = kill_dir.clone();
+        let exe_worker = pandoc_exe.clone();
+        let dialect_worker = dialect.clone();
+        let my_pid = std::process::id();
+
+        let worker = std::thread::spawn(move || {
+            let cancel = AtomicBool::new(false);
+            pandoc_with_options_cancellable(
+                &heavy,
+                &kill_target_worker,
+                Some(&kill_dir_worker),
+                Some(&exe_worker),
+                &dialect_worker,
+                &cancel,
+                Duration::from_secs(60),
+            )
+        });
+
+        // One PowerShell watcher loop polls specifically for a `pandoc.exe` child whose
+        // ParentProcessId == our test PID (never touching any unrelated process) and kills it.
+        let ps_cmd = format!(
+            "$end = (Get-Date).AddSeconds(20); while ((Get-Date) -lt $end) {{ $p = Get-CimInstance Win32_Process -Filter \"ParentProcessId = {my_pid} AND Name = 'pandoc.exe'\" -ErrorAction SilentlyContinue; if ($p) {{ foreach ($c in $p) {{ Stop-Process -Id $c.ProcessId -Force -ErrorAction SilentlyContinue; Write-Output $c.ProcessId }}; break }}; Start-Sleep -Milliseconds 30 }}"
+        );
+        let killed_pid = std::process::Command::new("pwsh")
+            .args(["-NoProfile", "-Command", &ps_cmd])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .unwrap_or_default();
+
+        let res = worker.join().expect("worker did not panic");
+        assert!(
+            killed_pid.chars().any(|c| c.is_ascii_digit()),
+            "watcher must have caught and terminated our spawned real pandoc.exe child"
+        );
+        eprintln!("KILLED_REAL_PANDOC_PID={killed_pid}");
+        assert!(
+            res.is_err(),
+            "externally terminated Pandoc child must report error, not succeed"
+        );
+        assert!(
+            !kill_target.exists(),
+            "killed export must never publish partial target"
+        );
+        let leftover_kill: Vec<_> = fs::read_dir(&kill_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".papyrus-"))
+            .collect();
+        assert!(
+            leftover_kill.is_empty(),
+            "killed real Pandoc left temp entries behind: {leftover_kill:?}"
+        );
+    }
+
+    let leftover: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".papyrus-"))
+        .collect();
+    assert!(leftover.is_empty(), "leftover pandoc temps: {leftover:?}");
 }
