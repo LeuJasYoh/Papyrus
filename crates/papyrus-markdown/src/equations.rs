@@ -10,9 +10,9 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 /// Maximum number of document-level macro definitions tracked per document.
-const MAX_DOC_MACROS: usize = 128;
+const MAX_DOC_MACROS: usize = 256;
 /// Maximum byte length of a single document-level macro definition.
-const MAX_MACRO_DEF_BYTES: usize = 512;
+const MAX_MACRO_DEF_BYTES: usize = 2048;
 
 /// Structured diagnostic category emitted during document-scoped math resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +98,9 @@ pub(crate) fn document_needs_pass(text: &str) -> bool {
         r"\providecommand",
         r"\DeclareMathOperator",
         r"\def\",
+        r"\def ",
+        r"\gdef\",
+        r"\gdef ",
         r"\begin{equation",
         r"\begin{align",
         r"\begin{gather",
@@ -116,6 +119,9 @@ pub(crate) fn doc_has_macros(text: &str) -> bool {
         r"\providecommand",
         r"\DeclareMathOperator",
         r"\def\",
+        r"\def ",
+        r"\gdef\",
+        r"\gdef ",
     ]
     .iter()
     .any(|needle| text.contains(needle))
@@ -151,6 +157,9 @@ pub(crate) fn window_requires_full_reparse(
             r"\providecommand",
             r"\DeclareMathOperator",
             r"\def\",
+            r"\def ",
+            r"\gdef\",
+            r"\gdef ",
             r"\begin{equation",
             r"\begin{align",
             r"\begin{gather",
@@ -191,32 +200,63 @@ fn definition(s: &str) -> Option<(&str, &str, Option<&str>)> {
         Some((f, t)) => (f.trim_end(), Some(argument(t, "")?)),
         None => (body, None),
     };
-    // A trailing label inside an incomplete group is not a definition.
-    let mut depth = 0usize;
-    let mut chars = formula.chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\\' => {
-                chars.next()?;
+    // A trailing label inside an incomplete group or unclosed environment is not a definition.
+    let mut brace_depth = 0usize;
+    let mut env_depth = 0usize;
+    let bytes = formula.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
             }
-            '{' => depth += 1,
-            '}' => depth = depth.checked_sub(1)?,
+            b'\\' => {
+                if formula[i..].starts_with(r"\begin{")
+                    && let Some(close) = find_matching_brace(formula, i + r"\begin".len())
+                {
+                    let env_name = &formula[i + r"\begin{".len()..close];
+                    // Numbered/multiline outer environments handle their own labels and numbering.
+                    if classify_outer_env(env_name).is_some() {
+                        return None;
+                    }
+                    env_depth += 1;
+                    i = close + 1;
+                    continue;
+                }
+                if formula[i..].starts_with(r"\end{")
+                    && let Some(close) = find_matching_brace(formula, i + r"\end".len())
+                {
+                    env_depth = env_depth.checked_sub(1)?;
+                    i = close + 1;
+                    continue;
+                }
+                if i + 1 >= bytes.len() {
+                    return None;
+                }
+                i += 2;
+                continue;
+            }
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.checked_sub(1)?,
             _ => {}
         }
+        i += 1;
     }
-    if depth != 0
+    if brace_depth != 0
+        || env_depth != 0
         || formula.is_empty()
         || formula.ends_with('\\')
         || [
-            r"\begin",
             r"\tag",
             r"\newcommand",
             r"\renewcommand",
             r"\providecommand",
             r"\DeclareMathOperator",
             r"\def",
-            "%",
-            r"\\",
+            r"\gdef",
         ]
         .iter()
         .any(|p| formula.contains(p))
@@ -339,7 +379,7 @@ fn parse_one_macro(
         "renewcommand" => MacroKind::Renew,
         "providecommand" => MacroKind::Provide,
         "DeclareMathOperator" => MacroKind::DeclareOp,
-        "def" => MacroKind::Def,
+        "def" | "gdef" => MacroKind::Def,
         _ => return None,
     };
     let mut pos = after_cmd;
@@ -440,12 +480,17 @@ fn parse_one_macro(
             }
             let close = find_matching_brace(s, cur)?;
             let end = close + 1;
+            let emitted = if cmd == "gdef" {
+                format!(r"\def{}", &s[after_cmd..end])
+            } else {
+                s[start..end].to_owned()
+            };
             Some((
                 MacroDef {
                     event_idx,
                     name: cs.to_owned(),
                     kind,
-                    emitted: s[start..end].to_owned(),
+                    emitted,
                 },
                 end,
             ))

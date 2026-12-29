@@ -9,7 +9,7 @@ pub(super) fn svg(source: &str, dark: bool) -> Option<String> {
     if source.lines().count() > 1024
         || source.matches("->").count() > 512
         || (source.contains("$$")
-            && (source.matches("$$").count() > 128 || source.matches('{').count() > 256))
+            && (source.matches("$$").count() > 128 || exceeds_brace_nesting(source, 128)))
     {
         return None;
     }
@@ -350,6 +350,30 @@ fn round_merman_node_rects(svg: &str, card_fill_hex: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+fn exceeds_brace_nesting(source: &str, max_depth: usize) -> bool {
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'{' => {
+                depth += 1;
+                if depth > max_depth {
+                    return true;
+                }
+            }
+            b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 struct ParsedSource<'a> {

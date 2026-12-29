@@ -326,3 +326,16 @@ fn official_mermaid_grammar_extensions_render_in_both_themes() {
         assert_valid_raster(&format!("{name}_dark"), &dark);
     }
 }
+
+#[test]
+fn mermaid_embedded_math_allows_many_shallow_braces_without_cumulative_false_positive() {
+    // 140 shallow \frac{a}{b} pairs => >280 `{` chars total, nesting depth <= 2.
+    let terms = (0..140)
+        .map(|i| format!(r"\frac{{{i}}}{{2}}"))
+        .collect::<Vec<_>>()
+        .join("+");
+    let chart = format!("flowchart LR\nA[\"$$x = {terms}$$\"] --> B[Done]");
+    assert!(chart.matches('{').count() > 256);
+    let img = diagram_preview(&chart, false).expect("shallow braces in mermaid math must render");
+    assert_valid_raster("mermaid_many_shallow_braces", &img);
+}

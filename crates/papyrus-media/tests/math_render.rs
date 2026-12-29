@@ -101,6 +101,42 @@ fn oversized_unicode_source_reports_a_sliceable_range() {
 }
 
 #[test]
+fn complex_matrices_nested_fractions_delimiters_and_macros_export_cleanly() {
+    use papyrus_media::export::html;
+    // Deep continued fraction (12 nested \cfrac levels) + multi-layer delimiters
+    let mut cfrac = "x".to_owned();
+    for k in (1..=12).rev() {
+        cfrac = format!(r"\cfrac{{1}}{{{k} + {cfrac}}}");
+    }
+    let nested_delims = r"\left[\left(\left\{\sum_{k=1}^{n}\left|\frac{a_k}{b_k}\right|^2\right\}^{\frac{1}{2}}\right)\right]";
+    let commented =
+        "\\begin{aligned}\na &= b + c % { comment brace\n\\\\ d &= e + f\n\\end{aligned}";
+    for expr in [&cfrac, nested_delims, commented] {
+        display(expr);
+    }
+
+    // Document-scoped \gdef and labeled matrix with \eqref in HTML export
+    let doc = concat!(
+        "$$\n\\gdef\\R{\\mathbb{R}}\n$$\n\n",
+        "$$\nM = \\begin{pmatrix} 1 & 0 \\\\ 0 & 1 \\end{pmatrix} \\in \\R^{2 \\times 2} \\label{eq:id}\n$$\n\n",
+        "见公式 $\\eqref{eq:id}$ 与 $\\R^n$。\n",
+    );
+    let out = html(doc, None).expect("html export");
+    assert!(
+        out.contains("data:image/png;base64,"),
+        "expected rasterized math in HTML export"
+    );
+    assert!(
+        !out.contains(r"\gdef"),
+        "macro-only block must not leak into HTML export"
+    );
+    assert!(
+        !out.contains(r"\eqref{eq:id}"),
+        "equation reference must resolve in HTML export"
+    );
+}
+
+#[test]
 fn unresolved_references_errors_and_limits_signal_text_fallback() {
     for s in [
         r"x\label{a}",

@@ -212,7 +212,7 @@ fn measure_ratex_em(expr: &str) -> Option<(f64, f64, f64)> {
     ratex_layout::validate_layout(&root).ok()?;
     let list = ratex_layout::to_display_list(&root);
     if list.items.is_empty()
-        || list.items.len() > 2048
+        || list.items.len() > 8192
         || !list.width.is_finite()
         || !list.height.is_finite()
         || !list.depth.is_finite()

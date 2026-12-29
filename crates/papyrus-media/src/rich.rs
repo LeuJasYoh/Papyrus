@@ -173,7 +173,7 @@ fn math_svg(source: &str, display: bool, rgb: [u8; 3]) -> Option<String> {
     {
         return None;
     }
-    if list.items.is_empty() || list.items.len() > 4096 {
+    if list.items.is_empty() || list.items.len() > crate::math::MAX_ITEMS {
         return None;
     }
     let opts = SvgOptions {

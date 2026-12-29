@@ -271,6 +271,13 @@ pub fn check_nesting_depth(source: &str) -> Result<(), Error> {
     let mut prefix_chain = 0usize;
     while index < bytes.len() {
         let byte = bytes[index];
+        if byte == b'%' {
+            while index < bytes.len() && bytes[index] != b'\n' {
+                index += 1;
+            }
+            prefix_chain = 0;
+            continue;
+        }
         if byte == b'\\' {
             index += 1;
             if index >= bytes.len() {
