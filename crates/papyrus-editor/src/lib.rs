@@ -258,6 +258,8 @@ pub struct Editor {
     pub zoom: papyrus_theme::ViewZoom,
     pub custom_font_size: Option<u8>,
     pub zoom_by_ctrl_wheel: bool,
+    wheel_zoom_accum: f32,
+    wheel_zoom_at: Option<std::time::Instant>,
     pub indent_size: u8,
     pub align_list_indent: bool,
     pub auto_pair_brackets: bool,
@@ -322,6 +324,8 @@ impl Editor {
             zoom: papyrus_theme::ViewZoom::default(),
             custom_font_size: None,
             zoom_by_ctrl_wheel: true,
+            wheel_zoom_accum: 0.0,
+            wheel_zoom_at: None,
             indent_size: 2,
             align_list_indent: false,
             auto_pair_brackets: false,
@@ -774,10 +778,19 @@ impl Editor {
         if self.zoom != zoom {
             let old_factor = self.zoom.factor();
             let new_factor = zoom.factor();
+            let anchor = self.viewport_anchor();
             self.zoom = zoom;
             self.pin = None;
             if old_factor > 0. {
-                self.skip *= new_factor / old_factor;
+                let ratio = new_factor / old_factor;
+                self.skip *= ratio;
+                self.horizontal = px(f32::from(self.horizontal) * ratio);
+                if let Some((start, scroll)) = self.table_scroll {
+                    self.table_scroll = Some((start, scroll * ratio));
+                }
+            }
+            if anchor > 0.0 {
+                self.align_viewport(anchor, cx);
             }
             for g in &mut self.grid.0 {
                 g.metrics = None;

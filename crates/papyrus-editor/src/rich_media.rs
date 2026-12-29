@@ -269,6 +269,7 @@ fn paint_outline_commands(
 fn paint_scene_commands(
     commands: &[rich_math::Command],
     fill: bool,
+    stroke_px: f32,
     map: impl Fn(f64, f64) -> Point<Pixels>,
     color: Hsla,
     window: &mut Window,
@@ -276,7 +277,7 @@ fn paint_scene_commands(
     let mut builder = if fill {
         PathBuilder::fill()
     } else {
-        PathBuilder::stroke(px(1.))
+        PathBuilder::stroke(px(stroke_px.max(0.75)))
     };
     for cmd in commands {
         match *cmd {
@@ -402,6 +403,7 @@ fn paint_math_scene(
                 paint_scene_commands(
                     commands,
                     *is_fill,
+                    (fs * 0.055).max(0.85),
                     |px_, py_| at(x + px_, y + py_),
                     tint,
                     window,
@@ -665,7 +667,14 @@ impl Media {
         }
     }
 }
-fn shape(w: &Window, text: &str, size: f32, math: bool, color: Rgba) -> ShapedLine {
+fn shape_weighted(
+    w: &Window,
+    text: &str,
+    size: f32,
+    math: bool,
+    bold: bool,
+    color: Rgba,
+) -> ShapedLine {
     let mut font = w.text_style().font();
     if math {
         font.family = "Cambria Math".into();
@@ -674,6 +683,9 @@ fn shape(w: &Window, text: &str, size: f32, math: bool, color: Rgba) -> ShapedLi
             "Source Han Serif SC".into(),
             "Microsoft YaHei".into(),
         ]));
+    }
+    if bold {
+        font.weight = FontWeight::SEMIBOLD;
     }
     w.text_system().shape_line(
         text.to_owned().into(),
@@ -688,6 +700,9 @@ fn shape(w: &Window, text: &str, size: f32, math: bool, color: Rgba) -> ShapedLi
         }],
         None,
     )
+}
+fn shape(w: &Window, text: &str, size: f32, math: bool, color: Rgba) -> ShapedLine {
+    shape_weighted(w, text, size, math, false, color)
 }
 fn point_at(origin: Point<Pixels>, factor: f32, x: f32, y: f32) -> Point<Pixels> {
     origin + point(px(x * factor), px(y * factor))
@@ -763,7 +778,8 @@ pub(super) fn diagram_bitmap(
     zoom: f32,
     dark: bool,
 ) -> Media {
-    let mut media = block_bitmap(span, origin, width, img, dims, zoom * 0.5);
+    // `dims` holds the diagram's natural logical CSS size regardless of raster density.
+    let mut media = block_bitmap(span, origin, width, img, dims, zoom);
     media.hits = diagram_hit_regions(
         source,
         &media.source,
@@ -796,9 +812,10 @@ pub(super) fn block_bitmap(
     dims: Size<Pixels>,
     zoom: f32,
 ) -> Media {
-    let k = zoom.min(width / f32::from(dims.width));
+    let z = zoom.clamp(0.25, 4.0);
+    let k = z.min(width / f32::from(dims.width).max(1.));
     let bounds = Bounds::new(
-        origin + point(px((width - f32::from(dims.width) * k) * 0.5), px(10.)),
+        origin + point(px((width - f32::from(dims.width) * k) * 0.5), px(10. * z)),
         size(dims.width * k, dims.height * k),
     );
     Media {
@@ -851,17 +868,20 @@ pub(super) fn macro_definition_badge(
     w: &Window,
 ) -> Media {
     let label = format!("文档数学宏：{}", names.join("  "));
-    let fs = (font_size * 0.80).clamp(11.0, 13.5);
+    let fs = (font_size * 0.80).max(9.0);
+    let pad_x = (fs * 0.95).max(8.0);
+    let pad_y = (fs * 0.42).max(4.0);
     let ink = rgb(theme.text_muted.to_u32_rgb());
     let bg = rgb(theme.surface_bg.to_u32_rgb());
     let border = rgb(theme.border_color.to_u32_rgb());
     let shaped = shape(w, &label, fs, false, ink);
-    let card_w = (f32::from(shaped.width) + 24.0).clamp(140.0, width.max(140.0));
-    let card_h = (fs * 1.4 + 10.0).max(24.0);
+    let min_w = (110.0 * (font_size / 16.0)).clamp(90.0, width.max(90.0));
+    let card_w = (f32::from(shaped.width) + pad_x * 2.0).clamp(min_w, width.max(min_w));
+    let card_h = (fs * 1.4 + pad_y * 2.0).max(18.0);
     let x = origin.x + px(((width - card_w) * 0.5).max(0.0));
-    let y = origin.y + px(4.0);
+    let y = origin.y + px(pad_y * 0.8);
     let card_bounds = Bounds::new(point(x, y), size(px(card_w), px(card_h)));
-    let text_origin = point(x + px(12.0), y + px(5.0));
+    let text_origin = point(x + px(pad_x), y + px(pad_y));
     Media {
         bounds: card_bounds,
         source: span.clone(),
@@ -889,20 +909,26 @@ pub(super) fn diagnostic_card(
     w: &Window,
 ) -> Media {
     let text = format!("{prefix}{message}");
-    let fs = (font_size * 0.84).clamp(11.0, 14.0);
+    let fs = (font_size * 0.84).max(9.0);
+    let pad_x = (fs * 1.05).max(8.0);
+    let pad_y = (fs * 0.45).max(4.0);
     let accent = rgb(theme.alert_caution.to_u32_rgb());
     let ink = rgb(theme.text_primary.to_u32_rgb());
     let bg = rgb(theme.popover_bg.to_u32_rgb());
     let border = rgb(theme.border_color.to_u32_rgb());
     let shaped = shape(w, &text, fs, false, ink);
-    let card_w = (f32::from(shaped.width) + 28.0).clamp(140.0, width.max(140.0));
-    let card_h = (fs * 1.45 + 12.0).max(26.0);
+    let min_w = (120.0 * (font_size / 16.0)).clamp(100.0, width.max(100.0));
+    let card_w = (f32::from(shaped.width) + pad_x * 2.0).clamp(min_w, width.max(min_w));
+    let card_h = (fs * 1.45 + pad_y * 2.0).max(20.0);
     let card_bounds = Bounds::new(origin, size(px(card_w), px(card_h)));
     let accent_bar = Bounds::new(
         point(origin.x + px(1.0), origin.y + px(1.0)),
-        size(px(3.0), px((card_h - 2.0).max(1.0))),
+        size(
+            px((3.0 * (font_size / 16.0)).max(2.0)),
+            px((card_h - 2.0).max(1.0)),
+        ),
     );
-    let text_origin = point(origin.x + px(14.0), origin.y + px(6.0));
+    let text_origin = point(origin.x + px(pad_x), origin.y + px(pad_y));
     Media {
         bounds: card_bounds,
         source: span,
@@ -1009,25 +1035,28 @@ pub(super) fn formula_preview_card(
     let ink = rgb(theme.text_primary.to_u32_rgb());
     let bg = rgb(theme.popover_bg.to_u32_rgb());
     let border = rgb(theme.border_color.to_u32_rgb());
-    let inner_max_w = (width - 28.).max(80.);
+    let pad_x = (font_size * 0.85).max(8.);
+    let pad_y = (font_size * 0.6).max(6.);
+    let inner_max_w = (width - pad_x * 2.).max(64.);
     let inner = formula_at(
         source,
         span.clone(),
-        point(origin.x + px(14.), origin.y + px(10.)),
+        point(origin.x + px(pad_x), origin.y + px(pad_y)),
         inner_max_w,
         font_size,
         ink,
         w,
     )?;
-    let card_w = (f32::from(inner.bounds.size.width) + 28.).clamp(120., width.max(120.));
-    let card_h = f32::from(inner.bounds.size.height) + 20.;
+    let min_w = (100. * (font_size / 16.)).clamp(80., width.max(80.));
+    let card_w = (f32::from(inner.bounds.size.width) + pad_x * 2.).clamp(min_w, width.max(min_w));
+    let card_h = f32::from(inner.bounds.size.height) + pad_y * 2.;
     let card_x = origin.x + px(((width - card_w) * 0.5).max(0.));
     let card_bounds = Bounds::new(point(card_x, origin.y), size(px(card_w), px(card_h)));
     let math_x = card_x + px((card_w - f32::from(inner.bounds.size.width)) * 0.5);
     let centered = formula_at(
         source,
         span.clone(),
-        point(math_x, origin.y + px(10.)),
+        point(math_x, origin.y + px(pad_y)),
         inner_max_w,
         font_size,
         ink,
@@ -1158,12 +1187,14 @@ fn push_arrowhead(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn mermaid(
     source: &str,
     span: Range<u64>,
     body_start: u64,
     origin: Point<Pixels>,
     width: f32,
+    zoom: f32,
     dark: bool,
     w: &Window,
 ) -> Option<Media> {
@@ -1175,13 +1206,14 @@ pub(super) fn mermaid(
     {
         return None;
     }
-    let factor = (width / diagram.width).min(1.);
-    let bounds = Bounds::new(
-        origin,
-        size(px(diagram.width * factor), px(diagram.height * factor)),
-    );
+    let z = zoom.clamp(0.25, 4.0);
+    let factor = z.min(width / diagram.width);
+    let draw_w = diagram.width * factor;
+    let draw_h = diagram.height * factor;
+    let canvas_origin = origin + point(px(((width - draw_w) * 0.5).max(0.)), px(10. * z));
+    let bounds = Bounds::new(canvas_origin, size(px(draw_w), px(draw_h)));
     let mut shapes = vec![];
-    let p = |x: f32, y: f32| point_at(origin, factor, x, y);
+    let p = |x: f32, y: f32| point_at(canvas_origin, factor, x, y);
 
     for primitive in &diagram.items {
         match primitive {
@@ -1315,10 +1347,11 @@ pub(super) fn mermaid(
             Primitive::Text(span) => {
                 if span.color.a > 0.001 && !span.text.is_empty() {
                     let font_size = ((span.font_size as f32) * factor).max(5.);
-                    let line = shape(
+                    let line = shape_weighted(
                         w,
                         &span.text,
                         font_size,
+                        false,
                         span.font_weight >= 600,
                         diagram_rgba(span.color),
                     );

@@ -7,12 +7,19 @@ use std::{
 };
 /// In-memory decoded bitmap LRU budget (128 MiB holds ~40–120 screenshots warm).
 const BUDGET: usize = 128 * 1024 * 1024;
-const DECODE_MAX_WIDTH: u32 = 1200;
-const DECODE_MAX_HEIGHT: u32 = 900;
+const DECODE_MAX_WIDTH: u32 = 2400;
+const DECODE_MAX_HEIGHT: u32 = 1800;
 const MAX_REMOTE_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 /// Bound concurrent loads per editor, including speculative prefetches.
 const MAX_CONCURRENT_LOADS: usize = 12;
 const MAX_PREFETCH_KEYS: usize = 256;
+
+/// Quantizes `zoom * scale_factor` into half-step physical raster density buckets
+/// (`4` = 2.0× up to `12` = 6.0×) so zoomed diagrams and SVGs stay crisp on HiDPI.
+pub(super) fn density_bucket(zoom: f32, scale_factor: f32) -> u8 {
+    let target = (zoom * scale_factor).clamp(1.0, 6.0);
+    ((target * 2.0).ceil() as i32).clamp(4, 12) as u8
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum ImageSizing {
@@ -26,8 +33,8 @@ pub(super) enum ImageSizing {
 pub(super) enum ImageKey {
     Local(PathBuf),
     Remote(String),
-    Diagram(String, bool),
-    Svg(String),
+    Diagram(String, bool, u8),
+    Svg(String, u8),
 }
 
 impl ImageKey {
@@ -259,14 +266,55 @@ impl Pictures {
         &mut self,
         source: &str,
         dark: bool,
+        density_q: u8,
     ) -> Option<(Arc<RenderImage>, Size<Pixels>)> {
         if source.len() > 65536 {
             return None;
         }
-        self.visible_bitmap(ImageKey::Diagram(source.to_owned(), dark))
+        let key = ImageKey::Diagram(source.to_owned(), dark, density_q);
+        if let Some(hit) = self.visible_bitmap(key) {
+            return Some(hit);
+        }
+        // Zero-flicker fallback while the new zoom density bucket decodes in the background:
+        // reuse the highest-density already-loaded bucket for the same `(source, dark)`.
+        let fallback_key = self
+            .items
+            .iter()
+            .filter_map(|(k, e)| match k {
+                ImageKey::Diagram(s, d, q) if *d == dark && s == source && e.asset.is_some() => {
+                    Some((*q, k.clone()))
+                }
+                _ => None,
+            })
+            .max_by_key(|(q, _)| *q)
+            .map(|(_, k)| k)?;
+        let entry = self.items.get_mut(&fallback_key)?;
+        self.clock = self.clock.wrapping_add(1);
+        entry.last_access = self.clock;
+        Some((entry.bitmap()?, entry.size))
     }
-    pub(super) fn svg(&mut self, source: String) -> Option<(Arc<RenderImage>, Size<Pixels>)> {
-        self.visible_bitmap(ImageKey::Svg(source))
+    pub(super) fn svg(
+        &mut self,
+        source: String,
+        density_q: u8,
+    ) -> Option<(Arc<RenderImage>, Size<Pixels>)> {
+        let key = ImageKey::Svg(source.clone(), density_q);
+        if let Some(hit) = self.visible_bitmap(key) {
+            return Some(hit);
+        }
+        let fallback_key = self
+            .items
+            .iter()
+            .filter_map(|(k, e)| match k {
+                ImageKey::Svg(s, q) if *s == source && e.asset.is_some() => Some((*q, k.clone())),
+                _ => None,
+            })
+            .max_by_key(|(q, _)| *q)
+            .map(|(_, k)| k)?;
+        let entry = self.items.get_mut(&fallback_key)?;
+        self.clock = self.clock.wrapping_add(1);
+        entry.last_access = self.clock;
+        Some((entry.bitmap()?, entry.size))
     }
     fn visible_bitmap(&mut self, key: ImageKey) -> Option<(Arc<RenderImage>, Size<Pixels>)> {
         if !self.visible.contains(&key) {
@@ -803,7 +851,7 @@ mod stable_layout {
                         .pictures
                         .visible
                         .iter()
-                        .find(|k| matches!(k, ImageKey::Svg(_)))
+                        .find(|k| matches!(k, ImageKey::Svg(_, _)))
                         .expect("visible SVG must be queued for background decoding")
                         .clone();
                     let asset = super::pool::load(&key).expect("SVG should decode");
@@ -845,7 +893,7 @@ mod stable_layout {
                         .pictures
                         .visible
                         .iter()
-                        .find(|k| matches!(k, ImageKey::Svg(_)));
+                        .find(|k| matches!(k, ImageKey::Svg(_, _)));
                     if block == invalid {
                         assert!(
                             super::pool::load(key.expect("XML validation runs on worker"))
@@ -970,6 +1018,164 @@ mod stable_layout {
                 let ready = snapshot(e, w, cx, "finished");
                 assert_eq!(ready.0, 1);
             })
+        });
+    }
+
+    #[gpui::test]
+    fn zoom_scales_mermaid_svg_and_math_with_zero_flicker_density_fallback(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        let svg_block = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="24"><rect width="40" height="24" fill="#2563eb"/></svg>"##;
+        let md = format!(
+            "前文\n\n{svg_block}\n\n$$E = mc^2$$\n\n```mermaid\nflowchart LR\nA[输入] --> B[输出]\n```\n\n后文"
+        );
+        let svg_start = md.find(svg_block).unwrap() as u64;
+        let math_start = md.find("$$").unwrap() as u64;
+        let mermaid_start = md.find("```mermaid").unwrap() as u64;
+
+        cx.update(|w, cx| {
+            let editor = cx.new(|cx| Editor::new(Document::new(&md), cx));
+            editor.update(cx, |e, cx| {
+                e.request_parse(w, cx);
+                let bounds = Bounds::new(point(px(0.), px(0.)), size(px(1200.), px(900.)));
+                let s100 = e.layout_surface(bounds, w, cx);
+                // Decode initial 100% density buckets for SVG and Mermaid.
+                let svg_key = e
+                    .pictures
+                    .visible
+                    .iter()
+                    .find(|k| matches!(k, ImageKey::Svg(_, _)))
+                    .cloned()
+                    .expect("svg queued");
+                let diag_key = e
+                    .pictures
+                    .visible
+                    .iter()
+                    .find(|k| matches!(k, ImageKey::Diagram(_, _, _)))
+                    .cloned()
+                    .expect("diagram queued");
+                let svg_asset = super::pool::load(&svg_key).expect("svg decodes");
+                let diag_asset = super::pool::load(&diag_key).expect("diagram decodes");
+                e.pictures
+                    .items
+                    .insert(svg_key, Entry::loaded(svg_asset, 1));
+                e.pictures
+                    .items
+                    .insert(diag_key, Entry::loaded(diag_asset, 2));
+
+                let ready100 = e.layout_surface(bounds, w, cx);
+                let svg_h_100 = f32::from(
+                    ready100
+                        .media
+                        .iter()
+                        .find(|m| m.source.start == svg_start)
+                        .expect("svg at 100%")
+                        .bounds
+                        .size
+                        .height,
+                );
+                let math_h_100 = f32::from(
+                    s100.media
+                        .iter()
+                        .find(|m| m.source.start == math_start)
+                        .expect("math at 100%")
+                        .bounds
+                        .size
+                        .height,
+                );
+                let diag_h_100 = f32::from(
+                    ready100
+                        .media
+                        .iter()
+                        .find(|m| m.source.start == mermaid_start)
+                        .expect("mermaid at 100%")
+                        .bounds
+                        .size
+                        .height,
+                );
+
+                // Zoom in to 172% (+3 steps): even BEFORE new density bucket decodes,
+                // zero-flicker fallback must keep SVG & Mermaid visible AND scaled larger!
+                e.set_zoom(papyrus_theme::ViewZoom::new(3), cx);
+                let zoomed_in = e.layout_surface(bounds, w, cx);
+                let svg_h_172 = f32::from(
+                    zoomed_in
+                        .media
+                        .iter()
+                        .find(|m| m.source.start == svg_start)
+                        .expect("svg fallback at 172%")
+                        .bounds
+                        .size
+                        .height,
+                );
+                let math_h_172 = f32::from(
+                    zoomed_in
+                        .media
+                        .iter()
+                        .find(|m| m.source.start == math_start)
+                        .expect("math at 172%")
+                        .bounds
+                        .size
+                        .height,
+                );
+                let diag_h_172 = f32::from(
+                    zoomed_in
+                        .media
+                        .iter()
+                        .find(|m| m.source.start == mermaid_start)
+                        .expect("mermaid fallback at 172%")
+                        .bounds
+                        .size
+                        .height,
+                );
+                assert!(svg_h_172 > svg_h_100 * 1.5, "{svg_h_172} vs {svg_h_100}");
+                assert!(
+                    math_h_172 > math_h_100 * 1.4,
+                    "{math_h_172} vs {math_h_100}"
+                );
+                assert!(
+                    diag_h_172 > diag_h_100 * 1.3,
+                    "{diag_h_172} vs {diag_h_100}"
+                );
+
+                // Zoom out to 57% (-3 steps): math, SVG, and Mermaid must all shrink cleanly.
+                e.set_zoom(papyrus_theme::ViewZoom::new(-3), cx);
+                let zoomed_out = e.layout_surface(bounds, w, cx);
+                let svg_h_57 = f32::from(
+                    zoomed_out
+                        .media
+                        .iter()
+                        .find(|m| m.source.start == svg_start)
+                        .expect("svg at 57%")
+                        .bounds
+                        .size
+                        .height,
+                );
+                let math_h_57 = f32::from(
+                    zoomed_out
+                        .media
+                        .iter()
+                        .find(|m| m.source.start == math_start)
+                        .expect("math at 57%")
+                        .bounds
+                        .size
+                        .height,
+                );
+                let diag_h_57 = f32::from(
+                    zoomed_out
+                        .media
+                        .iter()
+                        .find(|m| m.source.start == mermaid_start)
+                        .expect("mermaid at 57%")
+                        .bounds
+                        .size
+                        .height,
+                );
+                assert!(svg_h_57 < svg_h_100 * 0.7, "{svg_h_57} vs {svg_h_100}");
+                assert!(math_h_57 < math_h_100 * 0.75, "{math_h_57} vs {math_h_100}");
+                assert!(diag_h_57 < diag_h_100 * 0.7, "{diag_h_57} vs {diag_h_100}");
+            });
         });
     }
 }

@@ -256,10 +256,11 @@ impl Render for Editor {
                         && !e.single_line
                         && !m.modifiers.shift
                         && let Some(row) = e.rows.iter().find(|r| {
+                            let hit_w = px(22. * e.zoom.factor());
                             m.position.y >= r.origin.y
                                 && m.position.y <= r.origin.y + r.height
-                                && m.position.x >= r.origin.x - px(4.)
-                                && m.position.x <= r.origin.x + px(22.)
+                                && m.position.x >= r.origin.x - px(4. * e.zoom.factor())
+                                && m.position.x <= r.origin.x + hit_w
                                 && (r.shape.text.starts_with("☐ ")
                                     || r.shape.text.starts_with("☑ "))
                         })
@@ -361,13 +362,36 @@ impl Render for Editor {
                     ScrollDelta::Lines(p) => (p.x * row_h, p.y * row_h * 1.4),
                     ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
                 };
-                if event.modifiers.control && e.zoom_by_ctrl_wheel && dy_px != 0. {
-                    let next = if dy_px > 0. {
-                        e.zoom_in(c)
-                    } else {
-                        e.zoom_out(c)
+                if event.modifiers.control && !e.single_line && e.zoom_by_ctrl_wheel && dy_px != 0.
+                {
+                    let now = std::time::Instant::now();
+                    let detent = match event.delta {
+                        ScrollDelta::Lines(p) => (p.y / 3.0).clamp(-3.0, 3.0),
+                        ScrollDelta::Pixels(p) => (f32::from(p.y) / 60.0).clamp(-3.0, 3.0),
                     };
-                    c.emit(ZoomChanged(next));
+                    if detent != 0.0 {
+                        let timed_out = e.wheel_zoom_at.is_some_and(|t| {
+                            now.duration_since(t) > std::time::Duration::from_millis(300)
+                        });
+                        if timed_out || e.wheel_zoom_accum.signum() * detent.signum() < 0.0 {
+                            e.wheel_zoom_accum = 0.0;
+                        }
+                        e.wheel_zoom_at = Some(now);
+                        e.wheel_zoom_accum += detent;
+                        let prev = e.zoom;
+                        let mut next = prev;
+                        while e.wheel_zoom_accum >= 1.0 {
+                            e.wheel_zoom_accum -= 1.0;
+                            next = e.zoom_in(c);
+                        }
+                        while e.wheel_zoom_accum <= -1.0 {
+                            e.wheel_zoom_accum += 1.0;
+                            next = e.zoom_out(c);
+                        }
+                        if next != prev {
+                            c.emit(ZoomChanged(next));
+                        }
+                    }
                     return;
                 }
                 if event.modifiers.shift || dx_px.abs() > dy_px.abs() {

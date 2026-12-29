@@ -164,6 +164,15 @@ pub fn standalone_svg(source: &str) -> Option<RgbaImage> {
     .ok()
 }
 
+/// Rasterizes a standalone `<svg>...</svg>` block at physical `density` (`1.0..=6.0`)
+/// and returns both straight-alpha RGBA pixels and the SVG's intrinsic CSS dimensions.
+pub fn standalone_svg_at_density(source: &str, density: f32) -> Option<(RgbaImage, (f32, f32))> {
+    if !is_standalone_svg(source) {
+        return None;
+    }
+    crate::vector::audited_pixels_with_size(source.trim().as_bytes(), density, 4096, 3072).ok()
+}
+
 pub fn fenced(info: &str, dialect: &papyrus_config::DialectOptions) -> Option<Kind> {
     match info.split_whitespace().next()? {
         "svg" if dialect.enable_diagram => Some(Kind::Svg),
@@ -256,12 +265,22 @@ fn math_svg(source: &str, display: bool, rgb: [u8; 3]) -> Option<String> {
 
 /// Preview follows the paper colour unless the author selected a theme.
 pub fn diagram_preview(source: &str, dark: bool) -> Option<RgbaImage> {
+    diagram_preview_at_density(source, dark, 2.0).map(|(img, _)| img)
+}
+
+/// Preview Mermaid diagram rasterized at physical `density` (`1.0..=6.0`), returning
+/// both straight-alpha RGBA pixels and the diagram's natural logical CSS dimensions.
+pub fn diagram_preview_at_density(
+    source: &str,
+    dark: bool,
+    density: f32,
+) -> Option<(RgbaImage, (f32, f32))> {
     let source = source.trim().trim_start_matches('\u{feff}').trim_start();
     if source.is_empty() || source.len() > 65536 {
         return None;
     }
     let svg = mermaid::svg(source, dark)?;
-    crate::vector::generated_pixels(&svg, 2.)
+    crate::vector::generated_pixels_with_size(&svg, density)
 }
 
 /// RGBA at 48 pixels per em for math or twice natural size for diagrams.

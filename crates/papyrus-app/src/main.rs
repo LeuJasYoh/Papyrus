@@ -1021,13 +1021,23 @@ impl Papyrus {
         for tab in &self.tabs {
             tab.editor.update(cx, |e, c| e.set_zoom(zoom, c));
         }
-        self.persist_settings();
         self.zoom_hint_rev = self.zoom_hint_rev.wrapping_add(1);
         let rev = self.zoom_hint_rev;
         self.zoom_hint_visible = true;
         cx.spawn_in(window, async move |view, cx| {
+            // Debounce disk persistence so rapid Ctrl+Wheel ticks stay silky-smooth.
             cx.background_executor()
-                .timer(std::time::Duration::from_millis(3000))
+                .timer(std::time::Duration::from_millis(350))
+                .await;
+            let _ = cx.update(|_, cx| {
+                let _ = view.update(cx, |this, _| {
+                    if this.zoom_hint_rev == rev {
+                        this.persist_settings();
+                    }
+                });
+            });
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(2650))
                 .await;
             let _ = cx.update(|_, cx| {
                 let _ = view.update(cx, |this, cx| {

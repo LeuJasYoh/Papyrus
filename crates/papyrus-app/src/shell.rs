@@ -371,6 +371,11 @@ impl Render for Papyrus {
                 )
             })
             .when(self.zoom_hint_visible, |d| {
+                let reset_label = if self.lang() == papyrus_commands::ResolvedLang::En {
+                    "Reset"
+                } else {
+                    "重置"
+                };
                 d.child(
                     div()
                         .id("zoom-hint")
@@ -430,7 +435,7 @@ impl Render for Papyrus {
                                 .text_color(muted)
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-                                .child("重置")
+                                .child(reset_label)
                                 .on_click(cx.listener(|this, _, w, c| {
                                     this.apply_zoom(ViewZoom::reset(), w, c);
                                 })),

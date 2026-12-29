@@ -33,11 +33,15 @@ pub(super) enum Decoration {
     GutterLabel {
         origin: Point<Pixels>,
         label: &'static str,
+        font_size: Pixels,
+        line_height: Pixels,
     },
     CodeLangTag {
         right_x: Pixels,
         top_y: Pixels,
         lang: String,
+        font_size: Pixels,
+        line_height: Pixels,
     },
     DiagnosticUnderline {
         bounds: Bounds<Pixels>,
@@ -239,11 +243,12 @@ fn inline_formulas(
         {
             continue;
         }
+        let max_fit_w = (width - space_width).max(16.);
         let Some(test) = rich_media::formula_at(
             source,
             event.source.clone(),
             point(px(0.), px(0.)),
-            width,
+            max_fit_w,
             font_size,
             ink,
             w,
@@ -255,11 +260,10 @@ fn inline_formulas(
             }
             continue;
         };
-        let reserved = ((f32::from(test.bounds.size.width) + 2.) / space_width).ceil() as usize;
-        if reserved > 200 || reserved as f32 * space_width > width {
-            continue;
-        }
-        let placeholder = space.repeat(reserved.max(1));
+        let max_slots = ((width / space_width).floor() as usize).clamp(1, 200);
+        let reserved = (((f32::from(test.bounds.size.width) + 2.) / space_width).ceil() as usize)
+            .clamp(1, max_slots);
+        let placeholder = space.repeat(reserved);
         let mut runs = slice_runs(&row.runs, 0..start);
         runs.push(TextRun {
             len: placeholder.len(),
@@ -311,6 +315,8 @@ fn inline_svgs(
     read_only: bool,
     is_editing_line: bool,
     width: f32,
+    zoom_f: f32,
+    density_q: u8,
     theme: &papyrus_theme::DocumentTheme,
     pictures: &mut pictures::Pictures,
     w: &Window,
@@ -322,7 +328,7 @@ fn inline_svgs(
         return (row, objects);
     }
     let font_size = f32::from(row.font_size);
-    let max_inline_h = (font_size * 1.45).max(16.);
+    let max_inline_h = (font_size * 1.45).max(8.);
     let font = base(w, theme, true);
     let space = "\u{2007}";
     let space_width = f32::from(
@@ -395,21 +401,21 @@ fn inline_svgs(
             search_from = close_end;
             continue;
         }
-        let Some((img, dims)) = pictures.svg(svg_src.to_owned()) else {
+        let Some((img, dims)) = pictures.svg(svg_src.to_owned(), density_q) else {
             search_from = close_end;
             continue;
         };
         let raw_w = f32::from(dims.width).max(1.);
         let raw_h = f32::from(dims.height).max(1.);
-        let scale = (max_inline_h / raw_h).min(width / raw_w).min(1.0);
-        let draw_w = (raw_w * scale).max(6.);
-        let draw_h = (raw_h * scale).max(6.);
-        let reserved = ((draw_w + 2.) / space_width).ceil() as usize;
-        if reserved > 200 || reserved as f32 * space_width > width {
-            search_from = close_end;
-            continue;
-        }
-        let placeholder = space.repeat(reserved.max(1));
+        let max_fit_w = (width - space_width).max(16.);
+        let scale = (max_inline_h / raw_h)
+            .min(max_fit_w / raw_w)
+            .min(zoom_f.max(0.25));
+        let draw_w = (raw_w * scale).max(4.);
+        let draw_h = (raw_h * scale).max(4.);
+        let max_slots = ((width / space_width).floor() as usize).clamp(1, 200);
+        let reserved = (((draw_w + 2.) / space_width).ceil() as usize).clamp(1, max_slots);
+        let placeholder = space.repeat(reserved);
         let old_len = close_end - open_pos;
         let new_len = placeholder.len();
         let replaced_end = open_pos + new_len;
@@ -485,10 +491,12 @@ impl Line {
         let geometry = shaping::geometry(&line, wrap_width, self.breaks, inline, w, cache);
         let ranges = &geometry.ranges;
         let row_h = line.line_height.max(10.);
+        let zoom_f = (f32::from(line.font_size) / theme.base_font_size_px.max(1.)).clamp(0.4, 3.5);
         let (box_pad_top, box_pad_bottom) = match line.decor {
-            RowDecor::CodeFence { first, last } => {
-                (if first { 10. } else { 0. }, if last { 10. } else { 0. })
-            }
+            RowDecor::CodeFence { first, last } => (
+                if first { 10. * zoom_f } else { 0. },
+                if last { 10. * zoom_f } else { 0. },
+            ),
             _ => (0., 0.),
         };
         let content_top = self.origin.y + px(line.margin_top);
@@ -617,10 +625,14 @@ impl Line {
                         bottom: last,
                     });
                     if last && let Some(lang) = line.code_lang {
+                        let tag_fs = (11. * zoom_f).max(7.);
+                        let tag_lh = (14. * zoom_f).max(9.);
                         state.decorations.push(Decoration::CodeLangTag {
-                            right_x: block_bounds.right() - px(8.),
-                            top_y: block_bounds.bottom() - px(16.),
+                            right_x: block_bounds.right() - px(8. * zoom_f),
+                            top_y: block_bounds.bottom() - px(tag_lh + 2. * zoom_f),
                             lang,
+                            font_size: px(tag_fs),
+                            line_height: px(tag_lh),
                         });
                     }
                 }
@@ -633,7 +645,7 @@ impl Line {
                     state.decorations.push(Decoration::LeftBar {
                         bounds: block_bounds,
                         color: theme.blockquote_border,
-                        bar_width: 4.,
+                        bar_width: (4. * zoom_f).max(2.),
                         tint_alpha: 0,
                     });
                 }
@@ -650,15 +662,22 @@ impl Line {
                     state.decorations.push(Decoration::LeftBar {
                         bounds: block_bounds,
                         color,
-                        bar_width: 4.,
+                        bar_width: (4. * zoom_f).max(2.),
                         tint_alpha: 18,
                     });
                 }
             }
             if let Some(label) = line.gutter_label {
+                let gutter_fs = (10. * zoom_f).max(7.);
+                let gutter_lh = (14. * zoom_f).max(9.);
                 state.decorations.push(Decoration::GutterLabel {
-                    origin: point(self.origin.x - px(26.), first_row_y + px(3.)),
+                    origin: point(
+                        self.origin.x - px(26. * zoom_f),
+                        first_row_y + px(3. * zoom_f),
+                    ),
                     label,
+                    font_size: px(gutter_fs),
+                    line_height: px(gutter_lh),
                 });
             }
         }
@@ -872,7 +891,8 @@ impl Editor {
                 }
             } else {
                 let ink = rgb(theme.text_primary.to_u32_rgb());
-                let math_fs = (font_size * 1.25).max(16.);
+                let math_fs = (font_size * 1.25).max(8.);
+                let density_q = pictures::density_bucket(zoom_f, window.scale_factor());
                 let media = match kind {
                     rich_media::BlockMedia::Math(ref source) => {
                         if let Some(names) = papyrus_markdown::macro_only_names(source) {
@@ -906,7 +926,7 @@ impl Editor {
                         }
                     }
                     rich_media::BlockMedia::Svg(source) => {
-                        self.pictures.svg(source).map(|(image, dims)| {
+                        self.pictures.svg(source, density_q).map(|(image, dims)| {
                             rich_media::block_bitmap(
                                 span.clone(),
                                 origin,
@@ -919,7 +939,7 @@ impl Editor {
                     }
                     rich_media::BlockMedia::Mermaid(source) => self
                         .pictures
-                        .diagram(&source, theme.is_dark)
+                        .diagram(&source, theme.is_dark, density_q)
                         .map(|(image, dims)| {
                             rich_media::diagram_bitmap(
                                 &source,
@@ -940,13 +960,14 @@ impl Editor {
                                 body_start,
                                 origin,
                                 width,
+                                zoom_f,
                                 theme.is_dark,
                                 window,
                             )
                         }),
                 };
                 if let Some(media) = media {
-                    let height = f32::from(media.bounds.size.height) + 22.;
+                    let height = f32::from(media.bounds.size.height) + 22. * zoom_f;
                     let shape = window
                         .text_system()
                         .shape_line("".into(), px(16.), &[], None);
@@ -1267,6 +1288,7 @@ impl Editor {
                 &theme,
                 window,
             );
+            let density_q = pictures::density_bucket(zoom_f, window.scale_factor());
             let (line, inline) = inline_svgs(
                 line,
                 inline,
@@ -1274,6 +1296,8 @@ impl Editor {
                 self.read_only,
                 is_editing_line,
                 width,
+                zoom_f,
+                density_q,
                 &theme,
                 &mut self.pictures,
                 window,
@@ -1371,7 +1395,7 @@ impl Editor {
                 math_span.clone(),
                 point(origin.x, origin.y + px(float_y)),
                 width,
-                (font_size * 1.12).max(15.),
+                (font_size * 1.12).max(8.),
                 &theme,
                 window,
             ) {

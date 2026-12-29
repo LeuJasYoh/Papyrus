@@ -190,9 +190,16 @@ impl Element for SourceSurface {
                             rgb(hr_rgb),
                         ));
                     }
-                    layout::Decoration::GutterLabel { origin, label } => {
+                    layout::Decoration::GutterLabel {
+                        origin,
+                        label,
+                        font_size,
+                        line_height,
+                    } => {
                         let origin = *origin;
                         let label = *label;
+                        let font_size = *font_size;
+                        let line_height = *line_height;
                         let mut font = window.text_style().font();
                         font.family = theme.mono_font_family.into();
                         let run = TextRun {
@@ -206,16 +213,21 @@ impl Element for SourceSurface {
                         let shaped =
                             window
                                 .text_system()
-                                .shape_line(label.into(), px(10.), &[run], None);
-                        let _ = shaped.paint(origin, px(14.), TextAlign::Left, None, window, cx);
+                                .shape_line(label.into(), font_size, &[run], None);
+                        let _ =
+                            shaped.paint(origin, line_height, TextAlign::Left, None, window, cx);
                     }
                     layout::Decoration::CodeLangTag {
                         right_x,
                         top_y,
                         lang,
+                        font_size,
+                        line_height,
                     } => {
                         let right_x = *right_x;
                         let top_y = *top_y;
+                        let font_size = *font_size;
+                        let line_height = *line_height;
                         let mut font = window.text_style().font();
                         font.family = theme.mono_font_family.into();
                         let run = TextRun {
@@ -228,12 +240,13 @@ impl Element for SourceSurface {
                         };
                         let shaped = window.text_system().shape_line(
                             lang.clone().into(),
-                            px(11.),
+                            font_size,
                             &[run],
                             None,
                         );
                         let origin = point(right_x - shaped.width, top_y);
-                        let _ = shaped.paint(origin, px(14.), TextAlign::Left, None, window, cx);
+                        let _ =
+                            shaped.paint(origin, line_height, TextAlign::Left, None, window, cx);
                     }
                     layout::Decoration::DiagnosticUnderline { bounds: rect } => {
                         if !visible_y(*rect) {

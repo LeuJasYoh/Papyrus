@@ -193,6 +193,27 @@ pub fn preview(path: &Path, width: u32, height: u32) -> io::Result<Preview> {
         }
     })
 }
+
+/// Like [`preview`], but caps bitmap rasterization at `density` (clamped to `1..=6`)
+/// and returns the SVG's intrinsic CSS dimensions `(width, height)` separately so small
+/// `.svg` icons stay crisp without being blown up to the max bounding box.
+pub fn preview_at_density(
+    path: &Path,
+    width: u32,
+    height: u32,
+    density: f32,
+) -> io::Result<(Preview, (f32, f32))> {
+    prepare(&read_svg(path)?, width, height, |doc, tree, fit| {
+        let logical = (tree.size().width().max(1.0), tree.size().height().max(1.0));
+        if let Some(scene) = simple_scene(doc.root_element(), fit) {
+            Ok((Preview::Native(scene), logical))
+        } else {
+            let scale = fit.min(density.clamp(1.0, 6.0));
+            audit_tree(tree, scale)?;
+            render_tree(tree, width, height, scale).map(|bmp| (Preview::Bitmap(bmp), logical))
+        }
+    })
+}
 fn simple_scene(root: roxmltree::Node, scale: f32) -> Option<Scene> {
     fn attrs(n: roxmltree::Node, keys: &[&str]) -> bool {
         n.attributes()
@@ -488,18 +509,46 @@ fn check_use_expansion(
 /// usvg options with every external-resource channel closed.
 // Only the two in-process generators call this. All image resolvers
 // are disabled. External SVG inputs must still pass prepare/audit_source.
-pub(crate) fn generated_pixels(svg: &str, density: f32) -> Option<RgbaImage> {
+pub(crate) fn generated_pixels_with_size(
+    svg: &str,
+    density: f32,
+) -> Option<(RgbaImage, (f32, f32))> {
     if svg.len() > MAX_SVG_BYTES {
         return None;
     }
     let tree = usvg::Tree::from_str(svg, &safe_options()).ok()?;
-    let scale = fit_scale(tree.size(), 4096, 3072).min(density);
+    let logical = (tree.size().width().max(1.0), tree.size().height().max(1.0));
+    let scale = fit_scale(tree.size(), 4096, 3072).min(density.clamp(0.1, 6.0));
     audit_tree(&tree, scale).ok()?;
     let mut image = render_tree(&tree, 4096, 3072, scale).ok()?;
     for p in image.pixels_mut() {
         p.0.swap(0, 2);
     }
-    Some(image)
+    Some((image, logical))
+}
+
+pub(crate) fn generated_pixels(svg: &str, density: f32) -> Option<RgbaImage> {
+    generated_pixels_with_size(svg, density).map(|(img, _)| img)
+}
+
+/// Full XML/DTD/element/CSS-audited SVG rasterization at `density` (clamped to `1..=6`),
+/// returning straight-alpha RGBA pixels alongside the SVG's intrinsic CSS dimensions.
+pub(crate) fn audited_pixels_with_size(
+    bytes: &[u8],
+    density: f32,
+    max_w: u32,
+    max_h: u32,
+) -> io::Result<(RgbaImage, (f32, f32))> {
+    prepare(bytes, max_w, max_h, |_, tree, fit| {
+        let logical = (tree.size().width().max(1.0), tree.size().height().max(1.0));
+        let scale = fit.min(density.clamp(1.0, 6.0));
+        audit_tree(tree, scale)?;
+        let mut image = render_tree(tree, max_w, max_h, scale)?;
+        for p in image.pixels_mut() {
+            p.0.swap(0, 2);
+        }
+        Ok((image, logical))
+    })
 }
 
 fn safe_options() -> usvg::Options<'static> {

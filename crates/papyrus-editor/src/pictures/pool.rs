@@ -112,13 +112,18 @@ pub(super) fn fixture(image: Arc<RenderImage>, size: Size<Pixels>) -> Arc<Asset>
     })
 }
 
+enum DecodedPreview {
+    Native(Scene),
+    Bitmap(image::RgbaImage, Option<(f32, f32)>),
+}
+
 pub(super) fn load(key: &ImageKey) -> Option<Arc<Asset>> {
     let asset = acquire(key);
     asset
         .decoded
         .get_or_init(|| {
             Some(match decode(key).ok()? {
-                Preview::Native(scene) => {
+                DecodedPreview::Native(scene) => {
                     let scale = (DECODE_MAX_WIDTH as f32 / scene.width)
                         .min(DECODE_MAX_HEIGHT as f32 / scene.height)
                         .min(1.);
@@ -129,8 +134,11 @@ pub(super) fn load(key: &ImageKey) -> Option<Arc<Asset>> {
                         bytes: 0,
                     }
                 }
-                Preview::Bitmap(img) => {
-                    let dims = size(px(img.width() as f32), px(img.height() as f32));
+                DecodedPreview::Bitmap(img, logical) => {
+                    let dims = match logical {
+                        Some((w, h)) => size(px(w.max(1.)), px(h.max(1.))),
+                        None => size(px(img.width() as f32), px(img.height() as f32)),
+                    };
                     bitmap(
                         Arc::new(RenderImage::new(vec![image::Frame::new(img)])),
                         dims,
@@ -142,33 +150,53 @@ pub(super) fn load(key: &ImageKey) -> Option<Arc<Asset>> {
     Some(asset)
 }
 
-fn decode(key: &ImageKey) -> std::io::Result<Preview> {
+fn decode(key: &ImageKey) -> std::io::Result<DecodedPreview> {
     match key {
         ImageKey::Local(file) => {
             if file
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
             {
-                papyrus_media::vector::preview(file, DECODE_MAX_WIDTH, DECODE_MAX_HEIGHT)
+                let (preview, logical) = papyrus_media::vector::preview_at_density(
+                    file,
+                    DECODE_MAX_WIDTH,
+                    DECODE_MAX_HEIGHT,
+                    3.0,
+                )?;
+                Ok(match preview {
+                    Preview::Native(scene) => DecodedPreview::Native(scene),
+                    Preview::Bitmap(img) => DecodedPreview::Bitmap(img, Some(logical)),
+                })
             } else {
                 papyrus_media::thumbnail(file, DECODE_MAX_WIDTH, DECODE_MAX_HEIGHT)
-                    .map(Preview::Bitmap)
+                    .map(|img| DecodedPreview::Bitmap(img, None))
             }
         }
-        ImageKey::Diagram(src, dark) => {
-            preview_bitmap(papyrus_media::rich::diagram_preview(src, *dark))
+        ImageKey::Diagram(src, dark, density_q) => {
+            let density = f32::from((*density_q).clamp(2, 12)) * 0.5;
+            preview_bitmap_sized(papyrus_media::rich::diagram_preview_at_density(
+                src, *dark, density,
+            ))
         }
-        ImageKey::Svg(src) => preview_bitmap(papyrus_media::rich::standalone_svg(src)),
-        ImageKey::Remote(url) => load_or_fetch_remote_image(url).map(Preview::Bitmap),
+        ImageKey::Svg(src, density_q) => {
+            let density = f32::from((*density_q).clamp(2, 12)) * 0.5;
+            preview_bitmap_sized(papyrus_media::rich::standalone_svg_at_density(src, density))
+        }
+        ImageKey::Remote(url) => {
+            load_or_fetch_remote_image(url).map(|img| DecodedPreview::Bitmap(img, None))
+        }
     }
 }
 
-fn preview_bitmap(image: Option<image::RgbaImage>) -> std::io::Result<Preview> {
-    let mut img = image.ok_or_else(|| std::io::Error::other("Unsupported diagram or SVG"))?;
+fn preview_bitmap_sized(
+    image: Option<(image::RgbaImage, (f32, f32))>,
+) -> std::io::Result<DecodedPreview> {
+    let (mut img, logical) =
+        image.ok_or_else(|| std::io::Error::other("Unsupported diagram or SVG"))?;
     for pixel in img.pixels_mut() {
         pixel.0.swap(0, 2);
     }
-    Ok(Preview::Bitmap(img))
+    Ok(DecodedPreview::Bitmap(img, Some(logical)))
 }
 
 #[cfg(test)]
