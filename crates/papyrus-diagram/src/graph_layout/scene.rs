@@ -607,6 +607,7 @@ pub(super) fn wrap_label(
     weight: u16,
     fonts: &mut dyn FontMetrics,
 ) -> Vec<String> {
+    use unicode_segmentation::UnicodeSegmentation;
     let mut lines = Vec::new();
     for paragraph in text.split('\n') {
         let paragraph = paragraph.trim_end();
@@ -618,8 +619,9 @@ pub(super) fn wrap_label(
             continue;
         }
         let mut current = String::new();
-        for (token, spaced) in coarse_tokens(paragraph) {
-            let sep = if !current.is_empty() && spaced {
+        let tokens = coarse_tokens(paragraph);
+        for (index, (token, spaced)) in tokens.iter().enumerate() {
+            let sep = if !current.is_empty() && *spaced {
                 " "
             } else {
                 ""
@@ -630,13 +632,31 @@ pub(super) fn wrap_label(
                 continue;
             }
             if !current.is_empty() {
+                // 末行只剩一个字素时，按原有断点借一个相邻词块，保留禁则和组合符号。
+                if index + 1 == tokens.len()
+                    && !spaced
+                    && token.graphemes(true).count() == 1
+                    && let Some((previous, false)) =
+                        index.checked_sub(1).and_then(|i| tokens.get(i))
+                    && let Some(prefix) = current.strip_suffix(previous)
+                    && prefix.graphemes(true).nth(1).is_some()
+                {
+                    let tail = format!("{previous}{token}");
+                    if fonts.measure(&tail, size, weight).width <= limit + 0.001
+                        && fonts.measure(prefix, size, weight).width <= limit + 0.001
+                    {
+                        lines.push(prefix.to_owned());
+                        current = tail;
+                        continue;
+                    }
+                }
                 lines.push(std::mem::take(&mut current));
-                if fonts.measure(&token, size, weight).width <= limit + 0.001 {
-                    current = token;
+                if fonts.measure(token, size, weight).width <= limit + 0.001 {
+                    current.clone_from(token);
                     continue;
                 }
             }
-            let mut wrapped = wrap_oversized_token(&token, limit, size, weight, fonts);
+            let mut wrapped = wrap_oversized_token(token, limit, size, weight, fonts);
             if let Some(last) = wrapped.pop() {
                 lines.extend(wrapped);
                 current = last;

@@ -1486,6 +1486,31 @@ fn subgraphs_and_state_diagrams_unify_on_style3_splines_and_halo_labels() {
 }
 
 #[test]
+fn multilingual_node_wrap_keeps_graphemes_and_avoids_single_tail() {
+    use unicode_segmentation::UnicodeSegmentation;
+    for label in [
+        "ภาษาไทยดี",
+        "ภาษาที่ดีมาก",
+        "中文写作编辑器啊",
+        "あいうえおかきく",
+    ] {
+        let source = format!("flowchart TB\n  A[{label}] --> B[OK]\n  B --> C[End]\n  A --> C\n");
+        let width = 40.0 + 15.0 * (label.graphemes(true).count() - 1) as f64;
+        for theme in [Theme::Light, Theme::Dark] {
+            let scene = render_flowchart(&source, width, theme, &mut DeterministicMetrics);
+            let lines = node_text_lines(&scene, "A");
+            assert_eq!(lines.concat(), label);
+            assert!(lines.len() > 1, "{lines:?}");
+            assert!(
+                lines.iter().all(|line| line.graphemes(true).count() >= 2),
+                "{lines:?}"
+            );
+            assert!(!scene.metrics.horizontal_overflow);
+        }
+    }
+}
+
+#[test]
 fn emergency_grapheme_rebalance_and_cjk_kinsoku_prevent_orphan_tails() {
     let source = concat!(
         "flowchart TB\n",
