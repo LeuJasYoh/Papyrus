@@ -75,6 +75,16 @@ Ready --> [*]: $$\Delta E > 0$$
         cx.open_window(WindowOptions::default(), move |w, cx| {
             let app = cx.new(|cx| Papyrus::new(w, cx, Some(path.clone()), false));
             app.update(cx, |app, cx| {
+                // Observe only the synthetic fixture window until its first source check.
+                // Keep the original assertion sensitive to all edits, including live input.
+                let snapshot=app.editor.clone();
+                let enter=cx.intercept_keystrokes(move |event,w,cx|{
+                    if event.keystroke.key=="enter" {
+                        let e=snapshot.read(cx);
+                        eprintln!("smoke_enter focused={} caret={} version={} preview={}",e.focus_handle(cx).is_focused(w),e.caret_offset(),e.document.version(),e.is_preview());
+                    }
+                });
+                let mut startup_input=Some(enter);
                 app.active_theme = ThemeId::PapyrusTexFd;
                 app.editor
                     .update(cx, |editor, cx| editor.set_theme(ThemeId::PapyrusTexFd, cx));
@@ -100,8 +110,12 @@ Ready --> [*]: $$\Delta E > 0$$
                                 let text = || editor.read(cx).document.prefix(8192).unwrap();
                                 match step {
                                     0 => {
+                                        drop(startup_input.take());
+                                        let e=editor.read(cx);
+                                        eprintln!("smoke_initial version={} dirty={} undo={} redo={} caret={} focused={} fonts_pending={}",e.document.version(),e.document.is_dirty(),e.document.can_undo(),e.document.can_redo(),e.caret_offset(),e.focus_handle(cx).is_focused(w),app.font_request.pending);
                                         assert!(editor.read(cx).theme().is_dark);
                                         assert_eq!(text(), source);
+                                        assert!(!e.document.is_dirty() && !e.document.can_undo() && !e.document.can_redo());
                                         assert!(editor.read(cx).is_preview());
                                         editor.update(cx, |e, c| e.toggle_preview(w, c));
                                         assert!(!editor.read(cx).is_preview());
@@ -354,6 +368,8 @@ fn font_case(mode: String) {
             let app=cx.new(|cx|Papyrus::new(w,cx,None,true));
             app.update(cx,|app,cx|{
                 app.editor.update(cx,|e,c|e.replace_document(Document::new(&sample),w,c));
+                let doc=&app.editor.read(cx).document;
+                let initial=(doc.version(),doc.content_id(),doc.is_dirty(),doc.can_undo(),doc.can_redo());
                 let service=cx.default_global::<font_loader::Service>();
                 let catalog=service.catalog.clone();
                 w.on_next_frame(move|w,_|eprintln!("frame_us={} scale={} size={:?}",start.elapsed().as_micros(),w.scale_factor(),w.viewport_size()));
@@ -416,6 +432,9 @@ fn font_case(mode: String) {
                         }
                         app.editor.update(cx,|e,c|{
                             assert_eq!(e.document.prefix(8192).unwrap(),sample);
+                            let d=&e.document;
+                            assert_eq!(initial,(d.version(),d.content_id(),d.is_dirty(),d.can_undo(),d.can_redo()));
+                            eprintln!("passive_font_check version={} dirty={} undo={} redo={} caret={} marked={}",d.version(),d.is_dirty(),d.can_undo(),d.can_redo(),e.caret_offset(),e.is_composing());
                             if mode=="switch"{
                                 let drift=(e.laid_out_anchor()-321.).abs();
                                 eprintln!("source_drift={drift} caret={}",e.caret_offset());

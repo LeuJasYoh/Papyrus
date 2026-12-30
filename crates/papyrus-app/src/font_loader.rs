@@ -286,6 +286,76 @@ mod tests {
     use super::*;
 
     #[gpui::test]
+    fn focused_heading_enter_and_passive_font_updates_have_distinct_history(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(papyrus_editor::bind_keys);
+        let (view, cx) = cx.add_window_view(|w, c| Papyrus::new(w, c, None, true));
+        let raw = "# 中文标题\n\n正文";
+        let faces = DocumentFonts {
+            body: true,
+            code: true,
+            ..Default::default()
+        };
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                app.editor.update(cx, |e, c| {
+                    e.replace_document(Document::new(raw), w, c);
+                    e.reveal(0..0, w, c);
+                    assert!(e.is_preview());
+                });
+                let doc = &app.editor.read(cx).document;
+                let original = (doc.version(), doc.content_id());
+                app.publish_fonts(faces.clone(), cx);
+                app.request_fonts(false, cx);
+                let e = app.editor.read(cx);
+                assert_eq!(e.document.prefix(8192).unwrap(), raw);
+                assert_eq!((e.document.version(), e.document.content_id()), original);
+                assert!(!e.document.is_dirty() && !e.document.can_undo() && !e.document.can_redo());
+                assert_eq!(e.caret_offset(), 0);
+            });
+        });
+        cx.simulate_keystrokes("enter");
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                let e = app.editor.read(cx);
+                assert_eq!(e.document.prefix(8192).unwrap(), format!("\n\n{raw}"));
+                assert!(e.document.is_dirty() && e.document.can_undo());
+                let changed = (
+                    e.document.version(),
+                    e.document.content_id(),
+                    e.caret_offset(),
+                );
+                app.publish_fonts(faces.clone(), cx);
+                let e = app.editor.read(cx);
+                assert_eq!(
+                    (
+                        e.document.version(),
+                        e.document.content_id(),
+                        e.caret_offset()
+                    ),
+                    changed
+                );
+                app.editor.update(cx, |e, c| e.undo(w, c));
+                let doc = &app.editor.read(cx).document;
+                assert_eq!(doc.prefix(8192).unwrap(), raw);
+                assert!(!doc.is_dirty() && !doc.can_undo() && doc.can_redo());
+                let saved = (doc.version(), doc.content_id());
+                app.request_fonts(false, cx);
+                app.publish_fonts(faces, cx);
+                let doc = &app.editor.read(cx).document;
+                assert_eq!((doc.version(), doc.content_id()), saved);
+                assert!(!doc.is_dirty() && !doc.can_undo() && doc.can_redo());
+                app.editor.update(cx, |e, c| e.redo(w, c));
+                assert_eq!(
+                    app.editor.read(cx).document.prefix(8192).unwrap(),
+                    format!("\n\n{raw}")
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
     fn registration_queue_tracks_latest_live_request(cx: &mut gpui::TestAppContext) {
         let (first, _w1) = cx.add_window_view(|w, c| Papyrus::new(w, c, None, true));
         let (second, _w2) = cx.add_window_view(|w, c| Papyrus::new(w, c, None, true));
