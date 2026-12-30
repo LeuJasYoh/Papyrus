@@ -8,6 +8,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 #[cfg(test)]
 use super::BODY_SIZE;
+use super::native::{FontRegistry, is_emoji_cluster, measure_text_width};
 use super::parse::{Inline, Style};
 use super::{
     MAX_MEASUREMENTS, MONO_FAMILIES, SANS_FAMILIES, SERIF_FAMILIES, WIDTH_SAFETY, invalid_input,
@@ -72,11 +73,12 @@ impl FontSpec {
     }
 }
 
-/// Measures text by letting `usvg` shape it into paths and reading the ink
-/// bounding box — the same shaping used for final rendering. Leading/trailing
-/// ASCII spaces are added explicitly because SVG ink bboxes omit edge spaces.
+/// Measures text width using the exact same `FontRegistry` dynamic fallback and
+/// `rustybuzz` OpenType shaping used by native vector PDF emission, falling back
+/// to `usvg` ink-bbox measurement only when no embeddable TrueType font is installed.
 pub(super) struct Measurer {
     options: usvg::Options<'static>,
+    fonts: Option<FontRegistry<'static>>,
     cache: HashMap<(String, u32, u8), f32>,
     mid_cache: HashMap<(u32, u8), f32>,
     parses: usize,
@@ -84,6 +86,7 @@ pub(super) struct Measurer {
 
 impl Measurer {
     pub(super) fn new(fontdb: Arc<usvg::fontdb::Database>) -> Self {
+        let fonts = FontRegistry::new_owned(Arc::clone(&fontdb));
         let options = usvg::Options {
             fontdb,
             font_family: "Microsoft YaHei".to_string(),
@@ -91,6 +94,7 @@ impl Measurer {
         };
         Self {
             options,
+            fonts,
             cache: HashMap::new(),
             mid_cache: HashMap::new(),
             parses: 0,
@@ -140,10 +144,38 @@ impl Measurer {
         &self.options
     }
 
+    pub(super) fn take_font_registry(&mut self) -> Option<FontRegistry<'static>> {
+        self.fonts.take()
+    }
+
     pub(super) fn width(&mut self, text: &str, spec: FontSpec) -> io::Result<f32> {
         if text.is_empty() {
             return Ok(0.0);
         }
+        if text
+            .chars()
+            .all(|c| matches!(c, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}'))
+        {
+            return Ok(0.0);
+        }
+
+        // Primary path: unified `FontRegistry` + `rustybuzz` shaping matches native PDF
+        // advances identically (including dynamic emoji / Ext-B / Indic / Arabic fallback).
+        if let Some(fonts) = self.fonts.as_mut() {
+            let key = (text.to_string(), spec.size.to_bits(), spec.key_flags());
+            if let Some(&width) = self.cache.get(&key) {
+                return Ok(width);
+            }
+            if self.parses >= MAX_MEASUREMENTS {
+                return Err(invalid_input("text measurement budget exceeded"));
+            }
+            self.parses += 1;
+            let width = measure_text_width(fonts, text, spec);
+            self.cache.insert(key, width);
+            return Ok(width);
+        }
+
+        // Fallback path if no embeddable TrueType font is available on host.
         let space_adv = if spec.mono {
             spec.size * 0.55
         } else {
@@ -160,12 +192,6 @@ impl Measurer {
                 }
             }
             return Ok(total);
-        }
-        if text
-            .chars()
-            .all(|c| matches!(c, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}'))
-        {
-            return Ok(0.0);
         }
         let leading_spaces = text
             .chars()
@@ -291,18 +317,14 @@ pub(super) fn tokenize(inlines: &[Inline]) -> Vec<Piece> {
 }
 
 fn is_breakable_emoji_grapheme(g: &str) -> bool {
-    let mut chars = g.chars();
-    let Some(first) = chars.next() else {
+    if is_emoji_cluster(g) {
+        return true;
+    }
+    let Some(first) = g.chars().next() else {
         return false;
     };
     let u = first as u32;
-    g.contains('\u{200D}')
-        || g.contains('\u{20E3}')
-        || g.contains('\u{FE0F}')
-        || g.contains('\u{FE0E}')
-        || (0x1F1E6..=0x1F1FF).contains(&u)
-        || (0x1F300..=0x1FAFF).contains(&u)
-        || (0x2600..=0x27BF).contains(&u)
+    g.contains('\u{FE0E}') || (0x2600..=0x27BF).contains(&u)
 }
 
 fn tokenize_text(pieces: &mut Vec<Piece>, text: &str, style: Style) {

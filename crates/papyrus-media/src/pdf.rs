@@ -296,6 +296,7 @@ where
         &title,
         target,
         &fontdb,
+        measurer.take_font_registry(),
         cancel,
         &mut on_progress,
     )? {
