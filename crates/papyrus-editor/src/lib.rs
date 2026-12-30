@@ -845,11 +845,39 @@ impl Editor {
             composition.original.end + pos - mark_end
         }
     }
+    /// Snaps `pos` to a valid document edit boundary (`<= len`, UTF-8 char
+    /// boundary, and never splitting a `\r\n` pair).
+    fn clamp_edit_pos(&self, pos: u64) -> u64 {
+        let len = self.document.len();
+        let p = pos.min(len);
+        if p == 0 || p == len {
+            return p;
+        }
+        let win_start = p.saturating_sub(4);
+        let win_end = (p + 4).min(len);
+        let Ok((actual, text)) = self.document.read_window(win_start..win_end) else {
+            return 0;
+        };
+        let mut rel = (p - actual.start) as usize;
+        if rel > text.len() {
+            rel = text.len();
+        }
+        while rel > 0 && !text.is_char_boundary(rel) {
+            rel -= 1;
+        }
+        if rel > 0
+            && text.as_bytes().get(rel - 1) == Some(&b'\r')
+            && text.as_bytes().get(rel) == Some(&b'\n')
+        {
+            rel -= 1;
+        }
+        actual.start + rel as u64
+    }
     fn move_to(&mut self, at: u64, extend: bool, window: &Window, cx: &mut Context<Self>) {
         self.cancel();
         self.pin = None;
         self.document.break_undo_group();
-        self.caret = at.min(self.document.len());
+        self.caret = self.clamp_edit_pos(at);
         if !extend {
             self.anchor = self.caret;
         }
@@ -983,7 +1011,8 @@ impl Editor {
                     ));
                 }
                 let old_caret_y = self.row_for(self.caret).map(|i| self.rows[i].origin.y);
-                self.top = change.map.map(self.top, Affinity::Left);
+                let next = self.clamp_edit_pos(next);
+                self.top = self.clamp_edit_pos(change.map.map(self.top, Affinity::Left));
                 self.caret = next;
                 self.anchor = next;
                 let single_line_edit = !self.single_line && !text.contains(['\r', '\n']);

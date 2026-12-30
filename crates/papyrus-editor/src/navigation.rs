@@ -205,7 +205,7 @@ impl Editor {
         match result {
             Ok(Some(change)) => {
                 self.note_change(&change);
-                self.caret = change.map.map(self.caret, Affinity::Right);
+                self.caret = self.clamp_edit_pos(change.map.map(self.caret, Affinity::Right));
                 self.anchor = self.caret;
                 if !redo
                     && let Some((_, _, anchor, caret)) =
@@ -216,10 +216,12 @@ impl Editor {
                                 *before == change.content_id && *after == previous_id
                             })
                 {
-                    self.anchor = *anchor;
-                    self.caret = *caret;
+                    self.anchor = self.clamp_edit_pos(*anchor);
+                    self.caret = self.clamp_edit_pos(*caret);
                 }
-                self.top = change.map.map(self.top, Affinity::Left).min(self.caret);
+                self.top = self
+                    .clamp_edit_pos(change.map.map(self.top, Affinity::Left))
+                    .min(self.caret);
                 self.link_target = None;
                 self.follow_caret = true;
                 self.changed(window, cx);

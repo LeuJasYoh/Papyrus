@@ -1,6 +1,9 @@
 //! Reuse glyphs and line breaks only. Positions, source maps, hit targets,
 //! decorations and selections are recomputed against the current snapshot.
-use super::{Inline, Pixels, PreviewRow, Range, ShapedLine, TextRun, Window, slice_runs};
+use super::{
+    Inline, Pixels, PreviewRow, Range, ShapedLine, TextRun, Window, slice_runs,
+    with_keycap_emoji_runs,
+};
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
     rc::Rc,
@@ -127,12 +130,11 @@ pub(super) fn geometry(
 }
 
 pub(super) fn shape_fragment(line: &PreviewRow, range: &Range<usize>, w: &Window) -> ShapedLine {
-    w.text_system().shape_line(
-        line.text[range.clone()].to_string().into(),
-        line.font_size,
-        &slice_runs(&line.runs, range.clone()),
-        None,
-    )
+    let text = &line.text[range.clone()];
+    let sliced = slice_runs(&line.runs, range.clone());
+    let runs = with_keycap_emoji_runs(text, &sliced);
+    w.text_system()
+        .shape_line(text.to_string().into(), line.font_size, &runs, None)
 }
 
 #[gpui::test]
@@ -163,5 +165,56 @@ fn cache_key_preserves_text_style_width_and_breaks(cx: &mut gpui::TestAppContext
         let long = super::plain("中文段落".repeat(120), &TextRun::default(), 16., 24.);
         let wrapped = geometry(&long, 48., false, &[], w, Some(&mut cache));
         assert!(wrapped.ranges.len() > 4 && wrapped.fragments.is_empty());
+    });
+}
+
+#[gpui::test]
+fn keycap_emoji_routes_to_emoji_font_without_missing_box(cx: &mut gpui::TestAppContext) {
+    let cx = cx.add_empty_window();
+    cx.update(|w, _| {
+        let mut run = TextRun::default();
+        run.font.family = "Times New Roman".into();
+        let line = super::plain("A 1\u{FE0F}\u{20E3} B".into(), &run, 16., 24.);
+        let routed = with_keycap_emoji_runs(&line.text, &line.runs);
+        assert_eq!(routed.len(), 3);
+        assert_eq!(routed[1].font.family.as_ref(), "Segoe UI Emoji");
+        let shaped = line.shape(w);
+        assert!(!shaped.runs.is_empty());
+        // Verify the keycap cluster shaped with non-zero glyph IDs.
+        let kc_start = "A ".len();
+        let kc_end = kc_start + "1\u{FE0F}\u{20E3}".len();
+        let kc_glyphs: Vec<_> = shaped
+            .runs
+            .iter()
+            .flat_map(|r| r.glyphs.iter())
+            .filter(|g| g.index >= kc_start && g.index < kc_end)
+            .collect();
+        assert!(!kc_glyphs.is_empty(), "keycap emoji should emit glyphs");
+        assert!(
+            kc_glyphs.iter().all(|g| g.id.0 != 0),
+            "keycap emoji should not produce .notdef box: {kc_glyphs:?}"
+        );
+
+        // Even when a style boundary splits `'1'` from `'\u{FE0F}\u{20E3}'`, the
+        // keycap sequence coalesces into a single emoji run of matching total length.
+        let split_text = "A 1\u{FE0F}\u{20E3} B";
+        let split_runs = vec![
+            TextRun {
+                len: "A 1".len(),
+                ..run.clone()
+            },
+            TextRun {
+                len: "\u{FE0F}\u{20E3} B".len(),
+                ..run.clone()
+            },
+        ];
+        let coalesced = with_keycap_emoji_runs(split_text, &split_runs);
+        assert_eq!(
+            coalesced.iter().map(|r| r.len).sum::<usize>(),
+            split_text.len()
+        );
+        assert_eq!(coalesced.len(), 3);
+        assert_eq!(coalesced[1].len, "1\u{FE0F}\u{20E3}".len());
+        assert_eq!(coalesced[1].font.family.as_ref(), "Segoe UI Emoji");
     });
 }

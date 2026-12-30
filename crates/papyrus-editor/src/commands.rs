@@ -23,12 +23,15 @@ impl Editor {
         }
         let (change, sel) = self.document.apply_plan(plan)?;
         self.note_change(&change);
-        self.top = change.map.map(self.top, Affinity::Left);
+        self.top = self.clamp_edit_pos(change.map.map(self.top, Affinity::Left));
         self.pin = None;
         self.editing_line = None;
         if let Some((a, b)) = sel {
-            self.anchor = a.0;
-            self.caret = b.0;
+            self.anchor = self.clamp_edit_pos(a.0);
+            self.caret = self.clamp_edit_pos(b.0);
+        } else {
+            self.anchor = self.clamp_edit_pos(change.map.map(self.anchor, Affinity::Right));
+            self.caret = self.clamp_edit_pos(change.map.map(self.caret, Affinity::Right));
         }
         self.changed(window, cx);
         Ok(())
@@ -256,9 +259,10 @@ impl Editor {
     }
 
     pub fn select_current_line(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.cancel();
         if let Some(range) = format_ops::select_line_range(&self.document, self.caret) {
-            self.anchor = range.start;
-            self.caret = range.end;
+            self.anchor = self.clamp_edit_pos(range.start);
+            self.caret = self.clamp_edit_pos(range.end);
             self.changed(window, cx);
         }
     }

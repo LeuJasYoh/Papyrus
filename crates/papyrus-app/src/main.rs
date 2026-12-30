@@ -1811,6 +1811,45 @@ mod cli_tests {
     }
 
     #[gpui::test]
+    fn ime_cancel_over_selection_never_dirties_autosaves_or_creates_drafts(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::EntityInputHandler;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ImeCancel.md");
+        std::fs::write(&file, "已有原文𠮷").unwrap();
+
+        let (app, cx) = cx.add_window_view(|w, cx| Papyrus::new(w, cx, None, true));
+        cx.update(|w, cx| {
+            app.update(cx, |app, cx| {
+                let loaded = papyrus_vfs::load(&file).unwrap();
+                app.install(loaded, w, cx);
+                app.editor.update(cx, |e, c| {
+                    e.set_preview(false, c);
+                    e.select_all(w, c);
+                    let ver = e.document.version();
+                    e.replace_and_mark_text_in_range(None, "ni", Some(2..2), w, c);
+                    assert!(e.is_composing());
+                    // Windows WM_IME_COMPOSITION(lparam == 0) cancel path:
+                    e.replace_text_in_range(None, "", w, c);
+                    assert!(!e.is_composing());
+                    assert_eq!(e.document.version(), ver);
+                    assert!(!e.document.is_dirty());
+                    assert!(!e.document.can_undo());
+                    assert_eq!(e.document.read(0..e.document.len()).unwrap(), "已有原文𠮷");
+                });
+                // Auto-save must remain a no-op even when enabled, and no draft may be created.
+                app.settings.auto_save_enabled = true;
+                app.auto_save(false, w, cx);
+                assert!(!app.editor.read(cx).document.is_dirty());
+                assert_eq!(app.recovery.live_count(), 0);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "已有原文𠮷");
+    }
+
+    #[gpui::test]
     fn all_top_menu_commands_and_preferences_work_end_to_end(cx: &mut gpui::TestAppContext) {
         use gpui::EntityInputHandler;
         use papyrus_commands::{CommandId, evaluate_command};

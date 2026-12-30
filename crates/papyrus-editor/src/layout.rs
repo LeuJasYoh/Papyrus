@@ -127,6 +127,92 @@ fn slice_runs(runs: &[TextRun], range: Range<usize>) -> Vec<TextRun> {
     result
 }
 
+/// Route keycap emoji sequences (`[0-9#*]\u{FE0F}?\u{20E3}`) explicitly to
+/// `Segoe UI Emoji` so DirectWrite shapes the ASCII base + `U+20E3` together
+/// as a single keycap emoji glyph instead of splitting across the primary text
+/// font or across adjacent style runs.
+pub(super) fn with_keycap_emoji_runs<'a>(
+    text: &str,
+    runs: &'a [TextRun],
+) -> std::borrow::Cow<'a, [TextRun]> {
+    if !text.contains('\u{20E3}') {
+        return std::borrow::Cow::Borrowed(runs);
+    }
+    let mut keycaps: Vec<Range<usize>> = Vec::new();
+    for (idx, _) in text.match_indices('\u{20E3}') {
+        let mut start = idx;
+        if let Some(prev) = text[..start].chars().next_back()
+            && prev == '\u{FE0F}'
+        {
+            start -= prev.len_utf8();
+        }
+        if let Some(base_ch) = text[..start].chars().next_back()
+            && matches!(base_ch, '0'..='9' | '#' | '*')
+        {
+            start -= base_ch.len_utf8();
+            let end = idx + '\u{20E3}'.len_utf8();
+            if keycaps.last().is_none_or(|prev| prev.end <= start) {
+                keycaps.push(start..end);
+            }
+        }
+    }
+    if keycaps.is_empty() {
+        return std::borrow::Cow::Borrowed(runs);
+    }
+    let total_len: usize = runs.iter().map(|r| r.len).sum();
+    let mut out = Vec::with_capacity(runs.len() + keycaps.len() * 2);
+    let mut pos = 0usize;
+    let mut emitted_until = 0usize;
+    let mut kc_idx = 0usize;
+    for run in runs {
+        let run_start = pos;
+        let run_end = pos + run.len;
+        pos = run_end;
+        let mut cursor = run_start.max(emitted_until);
+        if cursor >= run_end {
+            continue;
+        }
+        while kc_idx < keycaps.len() && keycaps[kc_idx].end <= cursor {
+            kc_idx += 1;
+        }
+        while cursor < run_end && kc_idx < keycaps.len() && keycaps[kc_idx].start < run_end {
+            let kc = &keycaps[kc_idx];
+            if kc.start > cursor {
+                out.push(TextRun {
+                    len: kc.start - cursor,
+                    ..run.clone()
+                });
+                cursor = kc.start;
+            }
+            // Coalesce the entire keycap sequence into one run (even if it spans
+            // adjacent style runs) so DirectWrite forms the keycap ligature intact.
+            let seg_end = kc.end.min(total_len);
+            if seg_end > cursor {
+                let mut emoji_run = run.clone();
+                emoji_run.len = seg_end - cursor;
+                let mut fallback_fonts = vec![run.font.family.to_string()];
+                if let Some(existing) = &run.font.fallbacks {
+                    fallback_fonts.extend(existing.fallback_list().iter().cloned());
+                }
+                emoji_run.font.fallbacks = Some(FontFallbacks::from_fonts(fallback_fonts));
+                emoji_run.font.family = "Segoe UI Emoji".into();
+                out.push(emoji_run);
+                cursor = seg_end;
+                emitted_until = emitted_until.max(seg_end);
+            }
+            kc_idx += 1;
+        }
+        if cursor < run_end {
+            out.push(TextRun {
+                len: run_end - cursor,
+                ..run.clone()
+            });
+            emitted_until = emitted_until.max(run_end);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 impl PreviewRow {
     fn atoms(&self) -> Vec<Range<usize>> {
         let mut pos = 0;
@@ -140,8 +226,9 @@ impl PreviewRow {
         result
     }
     fn shape(&self, w: &Window) -> ShapedLine {
+        let runs = with_keycap_emoji_runs(&self.text, &self.runs);
         w.text_system()
-            .shape_line(self.text.clone().into(), self.font_size, &self.runs, None)
+            .shape_line(self.text.clone().into(), self.font_size, &runs, None)
     }
 }
 

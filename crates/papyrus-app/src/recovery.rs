@@ -89,6 +89,10 @@ impl Recovery {
         }
         self.live.clear();
     }
+    #[cfg(test)]
+    pub(super) fn live_count(&self) -> usize {
+        self.live.len()
+    }
     fn store(&mut self) -> io::Result<Arc<DraftStore>> {
         if let Some(store) = &self.store {
             return Ok(store.clone());

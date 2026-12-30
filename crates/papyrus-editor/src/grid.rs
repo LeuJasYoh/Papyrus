@@ -335,7 +335,10 @@ impl Editor {
             })) else {
                 return false;
             };
-            if b.kind != BlockKind::Container(TagEnd::CodeBlock) {
+            if b.kind != BlockKind::Container(TagEnd::CodeBlock)
+                || self.caret < b.source.start
+                || self.caret > b.source.end
+            {
                 return false;
             }
             let Some(source) = self.display_read(b.source.clone()) else {

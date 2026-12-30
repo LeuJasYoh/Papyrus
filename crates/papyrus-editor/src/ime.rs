@@ -276,8 +276,10 @@ impl EntityInputHandler for Editor {
         self.to_utf16_range(self.marked()?)
     }
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.cancel();
-        self.changed(window, cx);
+        if self.composition.is_some() {
+            self.cancel();
+            self.changed(window, cx);
+        }
     }
     fn replace_text_in_range(
         &mut self,
@@ -286,7 +288,17 @@ impl EntityInputHandler for Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.top = self.source_offset(self.top);
+        // Windows GPUI `handle_ime_composition_inner` calls `replace_text_in_range(None, "")`
+        // when `WM_IME_COMPOSITION` arrives with `lparam == 0` (composition cancelled/empty).
+        // Without an explicit platform replacement range, an empty string cancels preedit
+        // (or is a no-op if already cancelled) and must never delete selected original text.
+        if range.is_none() && text.is_empty() {
+            if self.composition.is_some() {
+                self.cancel();
+                self.changed(window, cx);
+            }
+            return;
+        }
         let explicit_disp = match range {
             Some(r) => match self.bytes_for_utf16_range(r) {
                 Some(r) => Some(r),
@@ -294,6 +306,7 @@ impl EntityInputHandler for Editor {
             },
             None => None,
         };
+        self.top = self.source_offset(self.top);
         if let Some(c) = self.composition.take() {
             let (doc_range, replacement) = if let Some(disp) = explicit_disp {
                 resolve_display_range_against_composition(disp, &c, text)
@@ -307,8 +320,13 @@ impl EntityInputHandler for Editor {
             self.update_text(doc_range, &replacement, window, cx);
             return;
         }
+        let is_explicit = explicit_disp.is_some();
         let range = explicit_disp.unwrap_or_else(|| self.range());
-        if !self.single_line
+        if range.is_empty() && text.is_empty() {
+            return;
+        }
+        if !is_explicit
+            && !self.single_line
             && !self.read_only
             && self.document.is_writable()
             && range == self.range()
@@ -332,8 +350,10 @@ impl EntityInputHandler for Editor {
             return;
         }
         if text.is_empty() {
-            self.cancel();
-            self.changed(window, cx);
+            if self.composition.is_some() {
+                self.cancel();
+                self.changed(window, cx);
+            }
             return;
         }
         // Keep the existing mark until range validation succeeds. A rejected
@@ -352,7 +372,7 @@ impl EntityInputHandler for Editor {
                 let a = c.original.start;
                 let b = a + c.text.len() as u64;
                 let keep_pre = if disp.start > a && disp.start < b {
-                    &c.text[..(disp.start - a) as usize]
+                    c.text.get(..(disp.start - a) as usize).unwrap_or("")
                 } else {
                     ""
                 };
@@ -787,6 +807,203 @@ mod unicode_tests {
                     assert_eq!(e.caret, pos);
                 }
             });
+        });
+    }
+
+    #[gpui::test]
+    fn ime_cancel_preserves_original_text_across_selections_modes_and_structures(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        cx.update(|w, cx| {
+            // 1. Minimal Codex reproduction: source mode + select all + preedit + lparam==0 cancel.
+            let editor = cx.new(|cx| Editor::new(Document::new("已有原文𠮷"), cx));
+            editor.update(cx, |e, cx| {
+                e.set_preview(false, cx);
+                e.select_all(w, cx);
+                let base_ver = e.document.version();
+                let base_dirty = e.document.is_dirty();
+                let base_can_undo = e.document.can_undo();
+                let base_anchor = e.anchor;
+                let base_caret = e.caret;
+
+                e.replace_and_mark_text_in_range(None, "ni", Some(2..2), w, cx);
+                assert!(e.is_composing());
+                e.replace_text_in_range(None, "", w, cx);
+
+                assert!(!e.is_composing());
+                assert_eq!(
+                    e.document.read(0..e.document.len()).unwrap(),
+                    "已有原文𠮷",
+                    "IME cancel with lparam==0 must never delete selected text"
+                );
+                assert_eq!(e.document.version(), base_ver);
+                assert_eq!(e.document.is_dirty(), base_dirty);
+                assert_eq!(e.document.can_undo(), base_can_undo);
+                assert_eq!((e.anchor, e.caret), (base_anchor, base_caret));
+
+                // 2. Stray/delayed lparam==0 after suspend() (tab switch) while selection remains.
+                e.replace_and_mark_text_in_range(None, "hao", Some(3..3), w, cx);
+                e.suspend(w, cx);
+                assert!(!e.is_composing());
+                e.replace_text_in_range(None, "", w, cx);
+                assert_eq!(
+                    e.document.read(0..e.document.len()).unwrap(),
+                    "已有原文𠮷",
+                    "Delayed lparam==0 after suspend must not delete active selection"
+                );
+                assert_eq!(e.document.version(), base_ver);
+                assert!(!e.document.is_dirty());
+                assert!(!e.document.can_undo());
+
+                // 3. Empty preedit update cancels cleanly without mutating document.
+                e.replace_and_mark_text_in_range(None, "ni", Some(2..2), w, cx);
+                e.replace_and_mark_text_in_range(None, "", None, w, cx);
+                assert!(!e.is_composing());
+                assert_eq!(e.document.read(0..e.document.len()).unwrap(), "已有原文𠮷");
+                assert_eq!(e.document.version(), base_ver);
+
+                // 4. Formal commit still replaces the selected original text.
+                e.replace_and_mark_text_in_range(None, "ni", Some(2..2), w, cx);
+                e.replace_text_in_range(None, "替换文本", w, cx);
+                assert_eq!(e.document.read(0..e.document.len()).unwrap(), "替换文本");
+                e.undo(w, cx);
+                assert_eq!(e.document.read(0..e.document.len()).unwrap(), "已有原文𠮷");
+                assert!(!e.document.is_dirty());
+
+                // 5. Explicit UTF-16 range deletion (Some(range), "") MUST still delete that range.
+                // "已有原文𠮷": '已'(0..1) '有'(1..2) '原'(2..3) '文'(3..4) '𠮷'(4..6)
+                e.move_to(0, false, w, cx);
+                e.replace_text_in_range(Some(4..6), "", w, cx);
+                assert_eq!(e.document.read(0..e.document.len()).unwrap(), "已有原文");
+                e.undo(w, cx);
+                assert_eq!(e.document.read(0..e.document.len()).unwrap(), "已有原文𠮷");
+
+                // 6. Explicit UTF-16 range deletion during active composition deletes only the explicit range.
+                e.move_to(e.document.len(), false, w, cx);
+                e.replace_and_mark_text_in_range(None, "wo", Some(2..2), w, cx);
+                // Display: "已有原文𠮷wo", UTF-16 4..8 is '𠮷' + "wo".
+                e.replace_text_in_range(Some(4..8), "", w, cx);
+                assert_eq!(e.document.read(0..e.document.len()).unwrap(), "已有原文");
+                e.undo(w, cx);
+                assert_eq!(e.document.read(0..e.document.len()).unwrap(), "已有原文𠮷");
+            });
+
+            // 7. Reversed selection, Emoji, combining marks, table cell, and link in both source & preview modes.
+            let cases: &[(&str, &str)] = &[
+                ("reversed-emoji", "前缀 👨‍👩‍👧‍👦 👍🏽 e\u{301}a\u{308}\u{301} 后缀"),
+                (
+                    "table-cell",
+                    "| 列A | 列B |\n| --- | --- |\n| 1 | 已有𠮷单元 |\n",
+                ),
+                ("link", "查看 [已有链接𠮷](https://example.com) 说明"),
+            ];
+            for &(label, text) in cases {
+                for preview in [false, true] {
+                    let ed = cx.new(|cx| Editor::new(Document::new(text), cx));
+                    ed.update(cx, |e, cx| {
+                        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)));
+                        e.set_preview(preview, cx);
+                        e.request_parse(w, cx);
+                        e.layout_surface(bounds, w, cx);
+
+                        // Select a meaningful substring in REVERSED direction (anchor > caret).
+                        let (sel_start, sel_end) = if label == "table-cell" {
+                            let s = text.find("已有𠮷单元").unwrap() as u64;
+                            (s, s + "已有𠮷单元".len() as u64)
+                        } else if label == "link" {
+                            let s = text.find("已有链接𠮷").unwrap() as u64;
+                            (s, s + "已有链接𠮷".len() as u64)
+                        } else {
+                            let s = text.find("👨‍👩‍👧‍👦").unwrap() as u64;
+                            let end = text.find(" 后缀").unwrap() as u64;
+                            (s, end)
+                        };
+                        e.anchor = sel_end;
+                        e.caret = sel_start;
+                        let base_ver = e.document.version();
+
+                        e.replace_and_mark_text_in_range(None, "zhong", Some(5..5), w, cx);
+                        assert!(e.is_composing());
+                        // Simulate transient blur before cancel.
+                        e.selecting = false;
+                        e.editing_line = None;
+                        e.changed(w, cx);
+                        assert!(e.is_composing());
+
+                        // Windows lparam==0 cancel.
+                        e.replace_text_in_range(None, "", w, cx);
+                        assert!(!e.is_composing());
+                        assert_eq!(
+                            e.document.read(0..e.document.len()).unwrap(),
+                            text,
+                            "{label} preview={preview}: IME cancel altered text"
+                        );
+                        assert_eq!(e.document.version(), base_ver);
+                        assert!(!e.document.is_dirty());
+                        assert!(!e.document.can_undo());
+                        assert_eq!((e.anchor, e.caret), (sel_end, sel_start));
+                    });
+                }
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn edit_plan_replace_all_crlf_forming_edit_and_long_word_step_keep_valid_boundaries(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        cx.update(|w, cx| {
+            // 1. Replace All (selection_after: None) shrinking multibyte text must remap & clamp caret/anchor.
+            let ed = cx.new(|cx| Editor::new(Document::new("中文中文中文"), cx));
+            ed.update(cx, |e, cx| {
+                e.move_to(e.document.len(), false, w, cx);
+                let plan = papyrus_core::EditPlan {
+                    base_version: e.document.version(),
+                    edits: vec![papyrus_core::Edit {
+                        range: 0..e.document.len(),
+                        text: "aaa".into(),
+                    }],
+                    selection_after: None,
+                };
+                e.apply_edit_plan(plan, w, cx).unwrap();
+                assert!(e.caret <= e.document.len());
+                assert!(e.anchor <= e.document.len());
+                // Subsequent typing and IME UTF-16 queries must succeed.
+                e.replace_text_in_range(None, "!", w, cx);
+                assert_eq!(e.document.read(0..e.document.len()).unwrap(), "aaa!");
+            });
+
+            // 2. Deleting "x" between "\r" and "\n" must not trap caret inside CRLF.
+            let crlf_ed = cx.new(|cx| Editor::new(Document::new("\rx\n"), cx));
+            crlf_ed.update(cx, |e, cx| {
+                e.update_text(1..2, "", w, cx);
+                assert_eq!(e.document.read(0..e.document.len()).unwrap(), "\r\n");
+                // Caret snapped to 0 (before \r\n), never trapped at 1 (\r|\n).
+                assert_eq!(e.caret, 0);
+                e.move_horizontal(true, false, w, cx);
+                assert_eq!(e.caret, 2);
+                // Reveal with an interior CRLF offset also clamps safely.
+                e.reveal(1..1, w, cx);
+                assert_eq!(e.caret, 0);
+            });
+
+            // 3. Long repeated Regional Indicator flags (>512 bytes) never invert pairing parity in word_step.
+            let flags = "🇨🇳".repeat(80); // 80 * 8 = 640 bytes > 512
+            let doc = Document::new(&flags);
+            let back = crate::format_ops::word_step(&doc, doc.len(), false);
+            assert_eq!(
+                back % 8,
+                0,
+                "backward word_step split Regional Indicator pair"
+            );
+            let fwd = crate::format_ops::word_step(&doc, 0, true);
+            assert_eq!(
+                fwd % 8,
+                0,
+                "forward word_step split Regional Indicator pair"
+            );
         });
     }
 }

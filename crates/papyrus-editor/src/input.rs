@@ -211,11 +211,12 @@ impl Render for Editor {
                     c.emit(CompletionKey(CompletionAction::Dismiss));
                     return;
                 }
-                if e.marked().is_some() || !e.range().is_empty() {
+                if e.marked().is_some() {
                     e.cancel();
-                    if !e.range().is_empty() {
-                        e.anchor = e.caret;
-                    }
+                    papyrus_platform::cancel_active_ime_composition();
+                    e.changed(w, c);
+                } else if !e.range().is_empty() {
+                    e.anchor = e.caret;
                     e.changed(w, c);
                 } else {
                     c.propagate();

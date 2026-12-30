@@ -1047,105 +1047,140 @@ pub fn word_range_at(doc: &Document, caret: u64) -> Option<Range<u64>> {
 }
 
 /// Computes the next or previous word boundary from `caret` (`Ctrl+Left` / `Ctrl+Right`),
-/// preserving extended grapheme clusters across combining marks and multi-scalar emoji.
+/// preserving extended grapheme clusters across combining marks, multi-scalar emoji, and
+/// repeated Regional Indicator flags without splitting at fixed byte windows.
 pub fn word_step(doc: &Document, caret: u64, forward: bool) -> u64 {
-    use unicode_segmentation::UnicodeSegmentation;
+    const MAX_GRAPHEMES: usize = 256;
     let len = doc.len();
     let clamped = caret.min(len);
     if forward {
         if clamped >= len {
             return len;
         }
-        let win_end = (clamped + 512).min(len);
-        let Ok((actual, text)) = doc.read_window(clamped..win_end) else {
-            return doc.next_grapheme(clamped).unwrap_or(clamped);
-        };
-        let rel = (clamped - actual.start) as usize;
-        let slice = &text[rel..];
-        let mut iter = slice.grapheme_indices(true).peekable();
-        let Some((_, first_g)) = iter.next() else {
+        let Ok(first_end) = doc.next_grapheme(clamped) else {
             return clamped;
         };
-        if first_g.starts_with('\r') || first_g.starts_with('\n') {
-            return doc.next_grapheme(clamped).unwrap_or(clamped);
+        if first_end <= clamped {
+            return clamped;
         }
-        let mut cur_class = grapheme_class(first_g);
-        let mut offset = first_g.len();
+        let Ok(first_g) = doc.read(clamped..first_end) else {
+            return first_end;
+        };
+        if first_g.starts_with('\r') || first_g.starts_with('\n') {
+            return first_end;
+        }
+        let mut pos = first_end;
+        let mut cur_class = grapheme_class(&first_g);
+        let mut steps = 1usize;
         if cur_class == CharClass::Space {
-            while let Some(&(_, g)) = iter.peek() {
-                if g.starts_with('\r')
-                    || g.starts_with('\n')
-                    || grapheme_class(g) != CharClass::Space
-                {
+            while pos < len && steps < MAX_GRAPHEMES {
+                let Ok(next) = doc.next_grapheme(pos) else {
+                    break;
+                };
+                if next <= pos {
                     break;
                 }
-                offset += g.len();
-                iter.next();
+                let Ok(g) = doc.read(pos..next) else {
+                    break;
+                };
+                if g.starts_with('\r') || g.starts_with('\n') {
+                    return pos;
+                }
+                let cls = grapheme_class(&g);
+                if cls != CharClass::Space {
+                    cur_class = cls;
+                    pos = next;
+                    steps += 1;
+                    break;
+                }
+                pos = next;
+                steps += 1;
             }
-            if let Some(&(_, g)) = iter.peek()
-                && !g.starts_with('\r')
-                && !g.starts_with('\n')
-            {
-                cur_class = grapheme_class(g);
-            } else {
-                return clamped + offset as u64;
+            if cur_class == CharClass::Space {
+                return pos;
             }
         }
-        while let Some(&(_, g)) = iter.peek() {
-            if g.starts_with('\r') || g.starts_with('\n') || grapheme_class(g) != cur_class {
+        while pos < len && steps < MAX_GRAPHEMES {
+            let Ok(next) = doc.next_grapheme(pos) else {
+                break;
+            };
+            if next <= pos {
                 break;
             }
-            offset += g.len();
-            iter.next();
+            let Ok(g) = doc.read(pos..next) else {
+                break;
+            };
+            if g.starts_with('\r') || g.starts_with('\n') || grapheme_class(&g) != cur_class {
+                break;
+            }
+            pos = next;
+            steps += 1;
         }
-        (clamped + offset as u64).min(len)
+        pos.min(len)
     } else {
         if clamped == 0 {
             return 0;
         }
-        let win_start = clamped.saturating_sub(512);
-        let Ok((actual, text)) = doc.read_window(win_start..clamped) else {
-            return doc.previous_grapheme(clamped).unwrap_or(clamped);
-        };
-        let rel_end = (clamped - actual.start) as usize;
-        let slice = &text[..rel_end];
-        let mut clusters = slice.grapheme_indices(true).rev().peekable();
-        let Some((pos, first_g)) = clusters.next() else {
+        let Ok(first_start) = doc.previous_grapheme(clamped) else {
             return clamped;
         };
-        if first_g.starts_with('\n') || first_g.starts_with('\r') {
-            return doc.previous_grapheme(clamped).unwrap_or(clamped);
+        if first_start >= clamped {
+            return clamped;
         }
-        let mut target = pos;
-        let mut cur_class = grapheme_class(first_g);
+        let Ok(first_g) = doc.read(first_start..clamped) else {
+            return first_start;
+        };
+        if first_g.starts_with('\n') || first_g.starts_with('\r') {
+            return first_start;
+        }
+        let mut pos = first_start;
+        let mut cur_class = grapheme_class(&first_g);
+        let mut steps = 1usize;
         if cur_class == CharClass::Space {
-            while let Some(&(p, g)) = clusters.peek() {
-                if g.starts_with('\n')
-                    || g.starts_with('\r')
-                    || grapheme_class(g) != CharClass::Space
-                {
+            while pos > 0 && steps < MAX_GRAPHEMES {
+                let Ok(prev) = doc.previous_grapheme(pos) else {
+                    break;
+                };
+                if prev >= pos {
                     break;
                 }
-                target = p;
-                clusters.next();
+                let Ok(g) = doc.read(prev..pos) else {
+                    break;
+                };
+                if g.starts_with('\n') || g.starts_with('\r') {
+                    return pos;
+                }
+                let cls = grapheme_class(&g);
+                if cls != CharClass::Space {
+                    cur_class = cls;
+                    pos = prev;
+                    steps += 1;
+                    break;
+                }
+                pos = prev;
+                steps += 1;
             }
-            if let Some(&(_, g)) = clusters.peek()
-                && !g.starts_with('\n')
-                && !g.starts_with('\r')
-            {
-                cur_class = grapheme_class(g);
-            } else {
-                return actual.start + target as u64;
+            if cur_class == CharClass::Space {
+                return pos;
             }
         }
-        while let Some(&(p, g)) = clusters.peek() {
-            if g.starts_with('\n') || g.starts_with('\r') || grapheme_class(g) != cur_class {
+        while pos > 0 && steps < MAX_GRAPHEMES {
+            let Ok(prev) = doc.previous_grapheme(pos) else {
+                break;
+            };
+            if prev >= pos {
                 break;
             }
-            target = p;
-            clusters.next();
+            let Ok(g) = doc.read(prev..pos) else {
+                break;
+            };
+            if g.starts_with('\n') || g.starts_with('\r') || grapheme_class(&g) != cur_class {
+                break;
+            }
+            pos = prev;
+            steps += 1;
         }
-        actual.start + target as u64
+        pos
     }
 }
 
