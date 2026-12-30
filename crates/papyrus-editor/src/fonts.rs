@@ -48,10 +48,23 @@ impl DocumentFonts {
             return;
         }
         let mut out: Vec<TextRun> = Vec::new();
+        // A syntax or IME span may begin inside a combining sequence. Assign
+        // each cluster to its first style without moving document boundaries.
+        let mut limits = row.text.grapheme_indices(true).map(|(i, _)| i).peekable();
+        let mut run_end = 0;
         let mut end = 0;
         for run in &row.runs {
             let start = end;
-            end += run.len;
+            run_end += run.len;
+            while limits.next_if(|&i| i < run_end).is_some() {}
+            end = limits.peek().copied().unwrap_or(row.text.len());
+            if start == end {
+                continue;
+            }
+            let run = &TextRun {
+                len: end - start,
+                ..run.clone()
+            };
             let jb = run.font.family.as_ref() == "JetBrains Mono";
             let wk = run.font.family.as_ref() == "LXGW WenKai";
             if !jb && !wk {
@@ -149,5 +162,70 @@ impl Editor {
             }
             self.align_viewport(anchor, cx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Bounds, Document, DocumentFonts, Editor, EntityInputHandler, point, px, size};
+    use gpui::AppContext;
+    use unicode_segmentation::UnicodeSegmentation;
+
+    #[gpui::test]
+    fn late_faces_wait_for_composition_and_preserve_source_navigation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        cx.update(|w, cx| {
+            let raw = "->=>!= === <= :: e\u{301}👨‍👩‍👧‍👦𠮷正文\n\n原文";
+            let editor = cx.new(|c| Editor::new(Document::new(raw), c));
+            editor.update(cx, |e, c| {
+                let area = Bounds::new(point(px(0.), px(0.)), size(px(740.), px(600.)));
+                e.set_preview(false, c);
+                e.layout_surface(area, w, c);
+                let version = e.document.version();
+                let at = raw.find("正文").unwrap();
+                e.move_to(at as u64, false, w, c);
+                e.replace_and_mark_text_in_range(None, "zhong", Some(5..5), w, c);
+                let marked = e.marked_text_range(w, c);
+                let before = e.theme().mono_font_family;
+                let faces = DocumentFonts {
+                    code: true,
+                    ..Default::default()
+                };
+                e.install_fonts(faces.clone(), c);
+                e.layout_surface(area, w, c);
+                assert_eq!(e.theme().mono_font_family, before);
+                assert_eq!(e.marked_text_range(w, c), marked);
+                assert_eq!(e.document.version(), version);
+                e.replace_text_in_range(None, "中", w, c);
+                e.layout_surface(area, w, c);
+                assert_eq!(e.theme().mono_font_family, "JetBrains Mono");
+                e.undo(w, c);
+                assert_eq!(e.document.prefix(1024).unwrap(), raw);
+                let surface = e.layout_surface(area, w, c);
+                let row = &surface.rows[0];
+                for i in 0..=raw.find("e\u{301}").unwrap() as u64 {
+                    assert_eq!(row.hit(row.x(i)), i);
+                }
+                for (i, g) in raw.grapheme_indices(true).take_while(|(_, s)| *s != "\n") {
+                    e.move_to(i as u64, false, w, c);
+                    e.move_horizontal(true, true, w, c);
+                    assert_eq!(e.document.read(e.range()).unwrap(), g);
+                    let range = e.range();
+                    e.install_fonts(Default::default(), c);
+                    assert_eq!(range, e.range());
+                    e.install_fonts(faces.clone(), c);
+                    assert_eq!(range, e.range());
+                    e.delete_direction(false, w, c);
+                    assert_eq!(
+                        e.document.prefix(1024).unwrap(),
+                        format!("{}{}", &raw[..i], &raw[i + g.len()..])
+                    );
+                    e.undo(w, c);
+                    assert_eq!(e.document.prefix(1024).unwrap(), raw);
+                }
+            });
+        });
     }
 }

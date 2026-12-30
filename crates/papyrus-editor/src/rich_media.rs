@@ -16,7 +16,7 @@ pub(super) use diagram::{diagram_bitmap, mermaid};
 #[allow(unused_imports)]
 pub(super) use math::layout_math_scene;
 pub(super) use math::{
-    diagnose_formula_span, diagnostic_card, formula, formula_at, formula_preview_card,
+    MathContext, diagnose_formula_span, diagnostic_card, formula, formula_at, formula_preview_card,
     macro_definition_badge,
 };
 
@@ -28,7 +28,7 @@ pub(super) struct Media {
 }
 
 enum Draw {
-    MathScene(Arc<rich_math::Scene>, Point<Pixels>, Pixels, Rgba),
+    MathScene(Arc<rich_math::Scene>, Point<Pixels>, Pixels, Rgba, bool),
     Diagram(Bounds<Pixels>, Arc<RenderImage>),
     Text(Box<ShapedLine>, Point<Pixels>, Pixels),
     Rect(Bounds<Pixels>, Rgba),
@@ -39,8 +39,8 @@ impl Media {
     pub fn paint(&self, w: &mut Window, cx: &mut App) {
         for item in &self.shapes {
             match item {
-                Draw::MathScene(scene, origin, fs, ink) => {
-                    math::paint_math_scene(scene, *origin, *fs, *ink, w)
+                Draw::MathScene(scene, origin, fs, ink, wenkai) => {
+                    math::paint_math_scene(scene, *origin, *fs, *ink, *wenkai, w)
                 }
                 Draw::Diagram(bounds, image) => {
                     let _ = w.paint_image(

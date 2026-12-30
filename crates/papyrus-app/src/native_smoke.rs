@@ -343,6 +343,13 @@ fn font_case(mode: String) {
     let sample="# 正文 霞墨鬱微藏 é 👨‍👩‍👧‍👦\n\n中文 A -> B 0O1lI != <= === :: ↦ ℃ 𠮷\n\n```rust\n// 注释中文\nlet n = 2;\n```\n".repeat(20);
     gpui_platform::application().run(move|cx|{
         papyrus_editor::bind_keys(cx);
+        let peer=if mode=="multi"{
+            Some(cx.open_window(WindowOptions::default(),|w,cx|{
+                let view=cx.new(|c|Papyrus::new(w,c,None,true));
+                view.update(cx,|app,c|app.request_fonts(true,c));
+                view
+            }).unwrap())
+        }else{None};
         cx.open_window(WindowOptions::default(),move |w,cx|{
             let app=cx.new(|cx|Papyrus::new(w,cx,None,true));
             app.update(cx,|app,cx|{
@@ -350,14 +357,20 @@ fn font_case(mode: String) {
                 let service=cx.default_global::<font_loader::Service>();
                 let catalog=service.catalog.clone();
                 w.on_next_frame(move|w,_|eprintln!("frame_us={} scale={} size={:?}",start.elapsed().as_micros(),w.scale_factor(),w.viewport_size()));
-                if matches!(mode.as_str(),"default"|"missing"|"delayed"|"registration-error"){app.request_fonts(true,cx);}
+                if matches!(mode.as_str(),"default"|"missing"|"delayed"|"registration-error"|"multi"){app.request_fonts(true,cx);}
                 cx.spawn_in(w,async move|view,cx|{
                     if matches!(mode.as_str(),"switch"|"delayed"|"export"){
                         cx.background_executor().timer(Duration::from_millis(350)).await;
                     }
                     cx.update(|w,cx|view.update(cx,|app,cx|{
                         eprintln!("request_sample_us={} dpi={} width={:?}",start.elapsed().as_micros(),w.scale_factor(),w.viewport_size().width);
-                        if mode=="switch"{app.request_fonts(true,cx);}
+                        if mode=="switch"{
+                            app.editor.update(cx,|e,c|{
+                                e.set_preview(false,c);
+                                e.align_viewport(321.,c);
+                            });
+                            app.request_fonts(true,cx);
+                        }
                         if mode=="delayed" {
                             app.editor.update(cx,|e,c|e.replace_and_mark_text_in_range(None,"zhong",Some(5..5),w,c));
                             app.request_fonts(false,cx);
@@ -389,9 +402,13 @@ fn font_case(mode: String) {
                         eprintln!("ready_us={} opens={} bytes={} batches={} body={} code={} italic={} bold={} status={}",start.elapsed().as_micros(),service.catalog.opens.load(Relaxed),service.catalog.bytes.load(Relaxed),service.attempts,faces.body,faces.code,faces.italic,faces.bold,app.status);
                         assert_eq!(service.catalog.opens.load(Relaxed),if mode=="legacy"{0}else{4});
                         assert_eq!(service.attempts,usize::from(!matches!(mode.as_str(),"legacy"|"export")));
-                        if matches!(mode.as_str(),"default"|"switch"|"missing"|"delayed"){
+                        if matches!(mode.as_str(),"default"|"switch"|"missing"|"delayed"|"multi"){
                             assert_eq!(faces.body,mode!="missing");
                             assert!(faces.code && faces.italic && faces.bold);
+                        }
+                        if let Some(peer)=&peer{
+                            assert!(peer.read(cx).unwrap().font_request.faces.body);
+                            assert!(!peer.read(cx).unwrap().font_request.pending);
                         }
                         if mode=="registration-error"{
                             assert!(!faces.body && !faces.code);
@@ -399,6 +416,11 @@ fn font_case(mode: String) {
                         }
                         app.editor.update(cx,|e,c|{
                             assert_eq!(e.document.prefix(8192).unwrap(),sample);
+                            if mode=="switch"{
+                                let drift=(e.laid_out_anchor()-321.).abs();
+                                eprintln!("source_drift={drift} caret={}",e.caret_offset());
+                                assert!(drift<1.);
+                            }
                             if mode=="delayed"{
                                 assert_ne!(e.theme().body_font_family,"LXGW WenKai");
                             }else{
@@ -411,6 +433,18 @@ fn font_case(mode: String) {
                             e.toggle_preview(w,c);
                         });
                         if faces.body {
+                            let mut run=gpui::TextRun{font:gpui::font("JetBrains Mono"),len:0,color:gpui::black(),background_color:None,underline:None,strikethrough:None};
+                            run.font.features=gpui::FontFeatures::disable_ligatures();
+                            let ops="->=>!= === <= ::";
+                            for scale in [1.,1.25,1.5,2.]{
+                                run.len=ops.len();
+                                let line=w.text_system().shape_line(ops.into(),px(15.*scale),std::slice::from_ref(&run),None);
+                                for i in 0..=ops.len(){
+                                    let x=line.x_for_index(i);
+                                    assert_eq!(line.closest_index_for_x(x),i);
+                                }
+                            }
+                            eprintln!("ascii_roundtrip={} scales=4",ops.len()+1);
                             for _ in 0..10{
                                 app.new_tab(w,cx);
                                 assert_eq!(app.editor.read(cx).theme().body_font_family,"LXGW WenKai");

@@ -241,6 +241,7 @@ impl Editor {
 
         self.document_fonts.route(&mut line);
         if self.document_fonts.code
+            && !self.single_line
             && (!self.is_preview() || matches!(line.decor, RowDecor::CodeFence { .. }))
         {
             line.font_size = px(font_size * 15. / 17.);
@@ -417,7 +418,7 @@ impl Editor {
                         width,
                         math_fs,
                         ink,
-                        window,
+                        rich_media::MathContext::new(window, theme),
                     );
                     if rendered.is_none() {
                         block_diag =

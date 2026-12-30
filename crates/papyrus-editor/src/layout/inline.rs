@@ -163,7 +163,7 @@ pub(super) fn inline_formulas(
             max_fit_w,
             font_size,
             ink,
-            w,
+            rich_media::MathContext::new(w, theme),
         ) else {
             if let Some(diag) =
                 rich_media::diagnose_formula_span(source, body_start, event.source.clone())

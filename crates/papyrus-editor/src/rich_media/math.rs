@@ -9,11 +9,30 @@ use std::sync::{Mutex, OnceLock};
 
 const MAX_MATH_CACHE_ENTRIES: usize = 1024;
 const MAX_GLYPH_CACHE_ENTRIES: usize = 4096;
-type MathLayoutMap = HashMap<(String, u32), Arc<math::MathLayout>>;
+type MathLayoutMap = HashMap<(String, u32, bool), Arc<math::MathLayout>>;
 
-fn native_math_engine() -> &'static Mutex<rich_math::Engine> {
+/// Wide fallback metrics live in the engine, so windows with different
+/// document faces must never share a mutable set of advances.
+#[derive(Clone, Copy)]
+pub(crate) struct MathContext<'a> {
+    window: &'a Window,
+    wenkai: bool,
+}
+
+impl<'a> MathContext<'a> {
+    pub(crate) fn new(window: &'a Window, theme: &papyrus_theme::DocumentTheme) -> Self {
+        Self {
+            window,
+            wenkai: theme.body_font_family == "LXGW WenKai",
+        }
+    }
+}
+
+fn native_math_engine(wenkai: bool) -> &'static Mutex<rich_math::Engine> {
     static ENGINE: OnceLock<Mutex<rich_math::Engine>> = OnceLock::new();
-    ENGINE.get_or_init(|| Mutex::new(rich_math::Engine::default()))
+    static WENKAI: OnceLock<Mutex<rich_math::Engine>> = OnceLock::new();
+    let engine = if wenkai { &WENKAI } else { &ENGINE };
+    engine.get_or_init(|| Mutex::new(rich_math::Engine::default()))
 }
 
 fn is_wide_fallback_char(ch: char) -> bool {
@@ -53,6 +72,21 @@ fn fallback_font_for(name: &str) -> gpui::Font {
     font
 }
 
+fn math_text_font(name: &str, wenkai: bool) -> gpui::Font {
+    if wenkai && !name.contains("Emoji") {
+        let mut font = gpui::font("LXGW WenKai");
+        font.fallbacks = Some(FontFallbacks::from_fonts(vec![
+            "Microsoft YaHei".into(),
+            "Segoe UI Symbol".into(),
+            "Cambria Math".into(),
+            "Segoe UI Emoji".into(),
+        ]));
+        font
+    } else {
+        fallback_font_for(name)
+    }
+}
+
 fn katex_font_for(name: &str) -> gpui::Font {
     let (family, style) = name.split_once('-').unwrap_or((name, "Regular"));
     let mut font = match family {
@@ -71,14 +105,14 @@ fn katex_font_for(name: &str) -> gpui::Font {
 /// Measure a non-KaTeX glyph (CJK, emoji, extended Unicode) in `em` units using
 /// GPUI's live DirectWrite text system, falling back to `papyrus-media`'s real
 /// system font metrics (for headless/test text systems) and safe width bounds.
-fn measure_fallback_glyph_em(w: &Window, ch: char) -> rich_math::GlyphMetrics {
+fn measure_fallback_glyph_em(w: &Window, ch: char, wenkai: bool) -> rich_math::GlyphMetrics {
     const SAMPLE_PX: f32 = 64.0;
     let mut buf = [0u8; 4];
     let s = ch.encode_utf8(&mut buf);
     let text: SharedString = s.to_owned().into();
     let run = TextRun {
         len: text.len(),
-        font: fallback_font_for("CJK-Regular"),
+        font: math_text_font("CJK-Regular", wenkai),
         color: gpui::black(),
         background_color: None,
         underline: None,
@@ -125,6 +159,7 @@ pub(crate) fn layout_math_scene(
     source: &str,
     display: bool,
     w: &Window,
+    wenkai: bool,
 ) -> Option<Arc<rich_math::Scene>> {
     let style = if display {
         rich_math::Style::Display
@@ -132,7 +167,7 @@ pub(crate) fn layout_math_scene(
         rich_math::Style::Text
     };
     let initial = {
-        let mut engine = native_math_engine()
+        let mut engine = native_math_engine(wenkai)
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         engine.render(source, style).ok()?
@@ -145,13 +180,13 @@ pub(crate) fn layout_math_scene(
         .iter()
         .filter_map(|&cp| {
             let ch = char::from_u32(cp)?;
-            Some((ch, measure_fallback_glyph_em(w, ch)))
+            Some((ch, measure_fallback_glyph_em(w, ch, wenkai)))
         })
         .collect();
     if measured.is_empty() {
         return Some(initial);
     }
-    let mut engine = native_math_engine()
+    let mut engine = native_math_engine(wenkai)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let _ = engine.set_metrics(measured);
@@ -164,17 +199,18 @@ enum ResolvedGlyph {
     Outline(Arc<Vec<mathglyph::PathCommand>>),
 }
 
-type MathGlyphCache = Mutex<HashMap<(String, u32, bool), Option<ResolvedGlyph>>>;
+type MathGlyphCache = Mutex<HashMap<(String, u32, bool, bool), Option<ResolvedGlyph>>>;
 
 fn resolve_math_glyph(
     font: &str,
     codepoint: u32,
     fallback: bool,
+    wenkai: bool,
     window: &Window,
 ) -> Option<ResolvedGlyph> {
     static CACHE: OnceLock<MathGlyphCache> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = (font.to_owned(), codepoint, fallback);
+    let key = (font.to_owned(), codepoint, fallback, wenkai);
     if let Some(hit) = cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -195,7 +231,7 @@ fn resolve_math_glyph(
         let run = TextRun {
             len: text.len(),
             font: if fallback {
-                fallback_font_for(font)
+                math_text_font(font, wenkai)
             } else {
                 katex_font_for(font)
             },
@@ -304,6 +340,7 @@ pub(super) fn paint_math_scene(
     origin: Point<Pixels>,
     font_size: Pixels,
     ink: Rgba,
+    wenkai: bool,
     window: &mut Window,
 ) {
     let fs = f32::from(font_size);
@@ -321,7 +358,7 @@ pub(super) fn paint_math_scene(
                 color,
             } => {
                 let tint = scene_color(color, ink);
-                match resolve_math_glyph(font, *codepoint, *fallback, window) {
+                match resolve_math_glyph(font, *codepoint, *fallback, wenkai, window) {
                     Some(ResolvedGlyph::Atlas(font_id, glyph_id)) => {
                         let _ = window.paint_glyph(
                             at(*x, *y),
@@ -415,11 +452,12 @@ pub(super) fn paint_math_scene(
 fn cached_math_layout(
     source: &str,
     font_size: f32,
+    wenkai: bool,
     measure: impl Fn(&str, f32) -> f32,
 ) -> Option<Arc<math::MathLayout>> {
     static CACHE: OnceLock<Mutex<MathLayoutMap>> = OnceLock::new();
     let size_key = (font_size * 10.0).round() as u32;
-    let key = (source.to_string(), size_key);
+    let key = (source.to_string(), size_key, wenkai);
     let mutex = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = mutex.lock()
         && let Some(hit) = guard.get(&key)
@@ -561,9 +599,9 @@ fn native_formula(
     font_size: f32,
     color: Rgba,
     display: bool,
-    w: &Window,
+    context: MathContext<'_>,
 ) -> Option<Media> {
-    let scene = layout_math_scene(source, display, w)?;
+    let scene = layout_math_scene(source, display, context.window, context.wenkai)?;
     let scene_w = scene.width as f32;
     let scene_h = (scene.height + scene.depth) as f32;
     if !(scene_w > 0. && scene_h > 0. && scene_w.is_finite() && scene_h.is_finite())
@@ -580,7 +618,13 @@ fn native_formula(
         bounds: Bounds::new(origin, dims),
         source: span,
         hits: Vec::new(),
-        shapes: vec![Draw::MathScene(scene, origin, px(fs), color)],
+        shapes: vec![Draw::MathScene(
+            scene,
+            origin,
+            px(fs),
+            color,
+            context.wenkai,
+        )],
     })
 }
 
@@ -591,7 +635,7 @@ pub(crate) fn formula(
     width: f32,
     font_size: f32,
     color: Rgba,
-    w: &Window,
+    context: MathContext<'_>,
 ) -> Option<Media> {
     if source.trim().is_empty() {
         return None;
@@ -604,11 +648,12 @@ pub(crate) fn formula(
         font_size,
         color,
         true,
-        w,
+        context,
     ) {
         return Some(media);
     }
-    let layout = cached_math_layout(source, font_size, |t, s| {
+    let w = context.window;
+    let layout = cached_math_layout(source, font_size, context.wenkai, |t, s| {
         f32::from(shape(w, t, s, true, color).width)
     })?;
     if !(layout.width > 0.
@@ -628,7 +673,7 @@ pub(crate) fn formula(
         width,
         font_size,
         color,
-        w,
+        context,
     )
 }
 
@@ -657,7 +702,7 @@ pub(crate) fn formula_preview_card(
         inner_max_w,
         font_size,
         ink,
-        w,
+        MathContext::new(w, theme),
     )?;
     let min_w = (100. * (font_size / 16.)).clamp(80., width.max(80.));
     let card_w = (f32::from(inner.bounds.size.width) + pad_x * 2.).clamp(min_w, width.max(min_w));
@@ -672,7 +717,7 @@ pub(crate) fn formula_preview_card(
         inner_max_w,
         font_size,
         ink,
-        w,
+        MathContext::new(w, theme),
     )?;
     let mut shapes = vec![
         Draw::Rect(card_bounds, border),
@@ -694,7 +739,7 @@ pub(crate) fn formula_at(
     width: f32,
     font_size: f32,
     color: Rgba,
-    w: &Window,
+    context: MathContext<'_>,
 ) -> Option<Media> {
     if source.trim().is_empty() {
         return None;
@@ -707,11 +752,12 @@ pub(crate) fn formula_at(
         font_size,
         color,
         false,
-        w,
+        context,
     ) {
         return Some(media);
     }
-    let layout = cached_math_layout(source, font_size, |t, s| {
+    let w = context.window;
+    let layout = cached_math_layout(source, font_size, context.wenkai, |t, s| {
         f32::from(shape(w, t, s, true, color).width)
     })?;
     if !(layout.width > 0.
@@ -781,8 +827,12 @@ mod tests {
     fn live_math_preview_measures_cjk_and_non_katex_fallback_glyphs(cx: &mut gpui::TestAppContext) {
         let cx = cx.add_empty_window();
         cx.update(|w, _| {
-            let short = super::layout_math_scene(r"\text{一}", true, w).expect("short cjk");
-            let long = super::layout_math_scene(r"\text{一二三四五}", true, w).expect("long cjk");
+            assert!(!std::ptr::eq(super::native_math_engine(false),super::native_math_engine(true)));
+            let body=super::math_text_font("CJK-Regular",true);
+            assert_eq!(body.family.as_ref(),"LXGW WenKai");
+            assert_ne!(super::math_text_font("Emoji",true).family,body.family);
+            let short = super::layout_math_scene(r"\text{一}", true, w,false).expect("short cjk");
+            let long = super::layout_math_scene(r"\text{一二三四五}", true, w,false).expect("long cjk");
             assert!(
                 short.missing_metrics.is_empty(),
                 "fallback metrics must be registered for short CJK: {:?}",
@@ -802,7 +852,7 @@ mod tests {
             let mixed = super::layout_math_scene(
                 r"\frac{\text{位移}}{\text{时间}} = \text{速度} \cdot \textcolor{red}{v}",
                 true,
-                w,
+                w,true,
             )
             .expect("mixed cjk formula");
             assert!(mixed.missing_metrics.is_empty());

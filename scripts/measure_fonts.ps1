@@ -11,7 +11,7 @@ $info=Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,Buil
 $gpu=Get-CimInstance Win32_VideoController | Select-Object Name,DriverVersion,CurrentRefreshRate
 @($info,$gpu,(git -C $repo rev-parse HEAD)) | ConvertTo-Json | Set-Content "$dir/environment.json"
 $records=@()
-foreach ($case in 'legacy','default','switch','export','delayed','registration-error','missing') {
+foreach ($case in 'legacy','default','switch','export','multi','delayed','registration-error','missing') {
     if ($case -eq 'missing') {
         Rename-Item -LiteralPath "$dir/assets/fonts/lxgw-wenkai/LXGWWenKai-Regular.ttf" -NewName 'missing.ttf'
     }
@@ -31,7 +31,11 @@ foreach ($case in 'legacy','default','switch','export','delayed','registration-e
             $stderr=$app.StandardError.ReadToEndAsync()
             $samples=@()
             while (!$app.WaitForExit(20)) {
-                if ($clock.Elapsed.TotalSeconds -gt 25) { throw "timeout $log" }
+                if ($clock.Elapsed.TotalSeconds -gt 25) {
+                    if (!$app.HasExited) { $app.Kill() }
+                    $stderr.Result | Set-Content $log
+                    throw "timeout $log"
+                }
                 $app.Refresh()
                 $samples+=[pscustomobject]@{ms=$clock.ElapsedMilliseconds;private=$app.PrivateMemorySize64;working=$app.WorkingSet64}
             }

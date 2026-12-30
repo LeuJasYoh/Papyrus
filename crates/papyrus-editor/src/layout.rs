@@ -340,7 +340,7 @@ impl Line {
                             item.width,
                             item.font_size,
                             ink,
-                            w,
+                            rich_media::MathContext::new(w, theme),
                         ) {
                             state.media.push(media);
                         }

@@ -258,6 +258,15 @@ fn document_fonts_route_clusters_without_changing_offsets(cx: &mut gpui::TestApp
                 .iter()
                 .any(|r| r.font.family.as_ref() == "Segoe UI Emoji")
         );
+        let mut split = super::plain("e\u{301}x".into(), &run, 15., 24.);
+        split.runs[0].len = 1;
+        split.runs.push(TextRun {
+            len: 3,
+            ..run.clone()
+        });
+        roles.route(&mut split);
+        assert_eq!(split.runs[0].len, 3);
+        assert_eq!(split.runs.iter().map(|r| r.len).sum::<usize>(), 4);
         let shape = line.shape(w);
         for (i, _) in sample.char_indices().take_while(|(_, c)| c.is_ascii()) {
             assert_eq!(shape.closest_index_for_x(shape.x_for_index(i)), i);
