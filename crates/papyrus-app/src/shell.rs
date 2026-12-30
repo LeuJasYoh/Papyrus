@@ -14,12 +14,22 @@ impl Render for Papyrus {
         let size = editor.document.len();
         let title = format!("{}{} — Papyrus", name, if dirty { " •" } else { "" });
         window.set_window_title(&title);
-        let session_status = if dirty
+        let english = self.lang() == papyrus_commands::ResolvedLang::En;
+        let session_status = if english
+            && matches!(
+                self.status.as_str(),
+                "文件编码存在歧义，已进入只读预览" | "文件编码可疑，已进入只读预览"
+            ) {
+            "Uncertain encoding · read-only preview"
+        } else if english && self.status == "只读编码预览" {
+            "Read-only encoding preview"
+        } else if dirty
             && (self.status.is_empty()
                 || matches!(
                     self.status.as_str(),
                     "已保存" | "已自动保存" | "已另存 UTF-8 副本"
-                )) {
+                ))
+        {
             "有未保存的修改"
         } else if editor.document.is_large()
             && editor.document.line_index().is_none()
@@ -44,7 +54,7 @@ impl Render for Papyrus {
             (false, false, _) => format!("{}  {}", session_status, editor.status),
         };
         let mode = if editor.read_only {
-            "只读"
+            if english { "Read-only" } else { "只读" }
         } else if editor.is_preview() {
             "即时预览"
         } else {
@@ -344,9 +354,15 @@ impl Render for Papyrus {
                             d.child(div().text_color(muted).child(format!("{size} B")))
                         })
                         .child(
-                            div()
-                                .text_color(muted)
-                                .child(encoding_label(self.file.encoding())),
+                            themed_button(
+                                "reopen-encoding",
+                                self.file.detected_encoding_name(),
+                                hover_bg,
+                                hover_fg,
+                            )
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.choose_encoding(window, cx)),
+                            ),
                         )
                         .when(self.export_cancel.is_some(), |d| {
                             d.child(

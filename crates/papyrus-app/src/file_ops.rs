@@ -2,6 +2,176 @@
 use super::*;
 
 impl Papyrus {
+    fn can_reopen(&self, cx: &App) -> bool {
+        !self.busy
+            && !self.saving.contains_key(&self.editor.entity_id())
+            && !self.editor.read(cx).is_composing()
+            && !self.editor.read(cx).document.is_dirty()
+    }
+
+    pub(super) fn choose_encoding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let en = self.lang() == papyrus_commands::ResolvedLang::En;
+        let Some(path) = self.file.path().map(PathBuf::from) else {
+            return;
+        };
+        if !self.can_reopen(cx) {
+            self.status = if en {
+                "Finish saving before reopening."
+            } else {
+                "请先完成保存再重新打开。"
+            }
+            .into();
+            cx.notify();
+            return;
+        }
+        let options = [
+            None,
+            Some(Encoding::Utf8),
+            Some(Encoding::Utf8Bom),
+            Some(Encoding::Utf16Le),
+            Some(Encoding::Utf16LeBom),
+            Some(Encoding::Utf16Be),
+            Some(Encoding::Utf16BeBom),
+            Some(Encoding::Gbk),
+        ];
+        let mut buttons = options
+            .map(|item| {
+                gpui::PromptButton::new(item.map_or(
+                    if en { "Auto" } else { "自动检测" },
+                    papyrus_vfs::encoding::encoding_label,
+                ))
+            })
+            .to_vec();
+        use papyrus_vfs::LegacyCandidate;
+        let previews = [
+            LegacyCandidate::ShiftJis,
+            LegacyCandidate::Big5,
+            LegacyCandidate::Gb18030,
+            LegacyCandidate::EucJp,
+            LegacyCandidate::EucKr,
+            LegacyCandidate::Windows1252,
+        ];
+        buttons.push(gpui::PromptButton::new(if en {
+            "Preview…"
+        } else {
+            "只读预览…"
+        }));
+        buttons.push(gpui::PromptButton::cancel(if en {
+            "Cancel"
+        } else {
+            "取消"
+        }));
+        let answer = window.prompt(
+            PromptLevel::Info,
+            if en {
+                "Reopen with encoding"
+            } else {
+                "使用指定编码重新打开"
+            },
+            Some(if en {
+                "Reads the original bytes without converting the file."
+            } else {
+                "重新读取磁盘原件，不转换文件编码。"
+            }),
+            &buttons,
+            cx,
+        );
+        let editor = self.editor.clone();
+        let version = editor.read(cx).document.version();
+        self.busy = true;
+        cx.spawn_in(window, async move |view, cx| {
+            let choice = match answer.await {
+                Ok(i) if i < options.len() => Some(i),
+                Ok(i) if i == options.len() => {
+                    let mut labels = previews
+                        .map(|item| gpui::PromptButton::new(item.label()))
+                        .to_vec();
+                    labels.push(gpui::PromptButton::cancel(if en {
+                        "Cancel"
+                    } else {
+                        "取消"
+                    }));
+                    let prompt = cx.update(|window, cx| {
+                        window.prompt(
+                            PromptLevel::Info,
+                            if en {
+                                "Read-only preview"
+                            } else {
+                                "只读编码预览"
+                            },
+                            None,
+                            &labels,
+                            cx,
+                        )
+                    });
+                    match prompt {
+                        Ok(prompt) => prompt
+                            .await
+                            .ok()
+                            .filter(|&j| j < previews.len())
+                            .map(|j| options.len() + j),
+                        Err(_) => None,
+                    }
+                }
+                _ => None,
+            };
+            let result = if let Some(choice) = choice {
+                let source = path.clone();
+                Some(
+                    cx.background_executor()
+                        .spawn(async move {
+                            if choice >= options.len() {
+                                return papyrus_vfs::preview_legacy(
+                                    source,
+                                    previews[choice - options.len()],
+                                );
+                            }
+                            match options[choice] {
+                                Some(enc) => papyrus_vfs::open_with_encoding(source, enc),
+                                None => papyrus_vfs::load(source),
+                            }
+                        })
+                        .await,
+                )
+            } else {
+                None
+            };
+            let _ = cx.update(|window, cx| {
+                view.update(cx, |this, cx| {
+                    this.busy = false;
+                    if let Some(result) = result {
+                        if this.editor != editor
+                            || this.file.path() != Some(path.as_path())
+                            || !this.can_reopen(cx)
+                            || editor.read(cx).document.version() != version
+                            || this.file.disk_changed().unwrap_or(true)
+                        {
+                            this.status = if en {
+                                "File changed or busy. Reopen cancelled."
+                            } else {
+                                "文件已变化或正在保存，已取消重新打开。"
+                            }
+                            .into();
+                        } else {
+                            match result {
+                                Ok(loaded) => this.install(loaded, window, cx),
+                                Err(err) => {
+                                    this.status = if en {
+                                        format!("Reopen failed · {}", err.kind())
+                                    } else {
+                                        format!("重新打开失败 · {err}")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    cx.notify();
+                })
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn navigate_confirmed(
         &mut self,
         navigation: Navigation,

@@ -647,11 +647,26 @@ pub fn open_with_encoding(
     path: impl AsRef<Path>,
     encoding: Encoding,
 ) -> io::Result<LoadedDocument> {
-    let path = absolute_destination(path.as_ref())?;
+    reopen(path.as_ref(), encoding, None)
+}
+
+pub fn preview_legacy(
+    path: impl AsRef<Path>,
+    candidate: LegacyCandidate,
+) -> io::Result<LoadedDocument> {
+    reopen(path.as_ref(), Encoding::Utf8, Some(candidate))
+}
+
+fn reopen(
+    path: &Path,
+    encoding: Encoding,
+    preview: Option<LegacyCandidate>,
+) -> io::Result<LoadedDocument> {
+    let path = absolute_destination(path)?;
     let mut file = open_regular(&path)?;
     let stamp = file_stamp(&file)?;
     if stamp.len >= LARGE_THRESHOLD {
-        if !matches!(encoding, Encoding::Utf8 | Encoding::Utf8Bom) {
+        if preview.is_some() || !matches!(encoding, Encoding::Utf8 | Encoding::Utf8Bom) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "超大文件仅支持 UTF-8 / UTF-8 BOM 编码打开",
@@ -714,21 +729,41 @@ pub fn open_with_encoding(
     if !unchanged(&stamp, &file_stamp(&file)?) {
         return Err(conflict());
     }
-    let text = encoding::decode_strict(&bytes, encoding)?;
-    let readonly = stamp.readonly || stamp.links != 1;
+    let text = if let Some(candidate) = preview {
+        let codec = candidate.encoding_rs();
+        let text = codec
+            .decode_without_bom_handling_and_without_replacement(&bytes)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+        let (encoded, _, errors) = codec.encode(&text);
+        if errors || encoded != bytes || text.contains('\0') {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        text.into_owned()
+    } else {
+        encoding::decode_strict(&bytes, encoding)?
+    };
+    let readonly = preview.is_some() || stamp.readonly || stamp.links != 1;
     let baseline = Baseline::known(stamp, blake3::hash(&bytes));
     Ok(LoadedDocument {
         document: Document::new(&text),
         file: FileSession {
             path: Some(path),
             encoding,
-            detected_legacy: (encoding == Encoding::Gbk).then_some(LegacyCandidate::Gbk),
+            detected_legacy: preview
+                .or((encoding == Encoding::Gbk).then_some(LegacyCandidate::Gbk)),
             confidence: DetectionConfidence::Definitive,
             newline: newline_style(&text),
             readonly,
             baseline: Some(baseline),
         },
-        warning: readonly.then(|| "只读或硬链接文件".to_owned()),
+        warning: readonly.then(|| {
+            if preview.is_some() {
+                "只读编码预览"
+            } else {
+                "只读或硬链接文件"
+            }
+            .to_owned()
+        }),
     })
 }
 

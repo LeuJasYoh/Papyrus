@@ -1177,18 +1177,6 @@ fn default_save_directory() -> PathBuf {
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
 }
 
-fn encoding_label(encoding: Encoding) -> &'static str {
-    match encoding {
-        Encoding::Utf8 => "UTF-8",
-        Encoding::Utf8Bom => "UTF-8 BOM",
-        Encoding::Utf16Le => "UTF-16 LE",
-        Encoding::Utf16LeBom => "UTF-16 LE BOM",
-        Encoding::Utf16Be => "UTF-16 BE",
-        Encoding::Utf16BeBom => "UTF-16 BE BOM",
-        Encoding::Gbk => "GBK",
-    }
-}
-
 fn themed_button(
     id: &'static str,
     label: &'static str,
@@ -1603,6 +1591,38 @@ mod cli_tests {
                 assert_eq!(app.new_extension(), "md");
             })
         });
+    }
+
+    #[gpui::test]
+    fn reopening_with_encoding_protects_preedit_and_dirty_text(cx: &mut gpui::TestAppContext) {
+        use gpui::EntityInputHandler;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("encoding.md");
+        std::fs::write(&file, "原文").unwrap();
+        let (app, cx) = cx.add_window_view(|w, cx| Papyrus::new(w, cx, None, true));
+        cx.update(|w, cx| {
+            app.update(cx, |app, cx| {
+                app.install(papyrus_vfs::load(&file).unwrap(), w, cx);
+                app.editor.update(cx, |editor, cx| {
+                    editor.set_preview(false, cx);
+                    editor.select_all(w, cx);
+                    editor.replace_and_mark_text_in_range(None, "ni", Some(2..2), w, cx);
+                });
+                app.choose_encoding(w, cx);
+                assert!(!app.busy);
+                assert!(app.editor.read(cx).is_composing());
+                app.editor.update(cx, |editor, cx| {
+                    editor.replace_text_in_range(None, "你", w, cx);
+                });
+                app.choose_encoding(w, cx);
+                assert!(!app.busy);
+                let doc = &app.editor.read(cx).document;
+                assert!(doc.is_dirty());
+                assert_eq!(doc.read(0..doc.len()).unwrap(), "你");
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), "原文");
+            })
+        });
+        assert!(!cx.has_pending_prompt());
     }
 
     #[gpui::test]

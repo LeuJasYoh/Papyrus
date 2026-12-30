@@ -48,7 +48,7 @@ impl LegacyCandidate {
         }
     }
 
-    fn encoding_rs(self) -> &'static encoding_rs::Encoding {
+    pub(crate) fn encoding_rs(self) -> &'static encoding_rs::Encoding {
         match self {
             Self::Gbk => GBK,
             Self::Gb18030 => GB18030,
@@ -348,7 +348,14 @@ struct EvaluatedCandidate {
 }
 
 fn detect_legacy(bytes: &[u8]) -> DetectionOutcome {
-    let non_ascii_bytes = bytes.iter().filter(|&&b| b >= 0x80).count();
+    // The first high byte starts a character for every legacy candidate.
+    // Decode and verify the entire file, then rank the informative suffix.
+    let prefix = bytes
+        .iter()
+        .position(|b| !b.is_ascii())
+        .unwrap_or(bytes.len());
+    let evidence = &bytes[prefix..];
+    let non_ascii_bytes = evidence.iter().filter(|&&b| b >= 0x80).count();
     let mut evaluated: Vec<EvaluatedCandidate> = Vec::with_capacity(6);
 
     // Evaluate GBK first; only evaluate GB18030 if GBK did not achieve a lossless
@@ -407,7 +414,26 @@ fn detect_legacy(bytes: &[u8]) -> DetectionOutcome {
     let min_score = if non_ascii_bytes < 8 { 80 } else { 70 };
     let min_margin = if non_ascii_bytes < 8 { 20 } else { 15 };
 
-    let high_confidence = best.score >= min_score && margin >= min_margin;
+    // Half-width kana can form ordinary GB2312 pairs even when both
+    // detectors prefer Chinese. Keep this overlap read-only.
+    let kana_run = evidence.split(|b| b.is_ascii()).next().unwrap_or_default();
+    let kana_overlap = kana_run.len() == non_ascii_bytes
+        && kana_run.iter().all(|b| (0xa1..=0xdf).contains(b))
+        && evaluated
+            .iter()
+            .any(|ev| ev.candidate == LegacyCandidate::ShiftJis);
+    let mut detector = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Deny);
+    detector.feed(evidence, true);
+    let guess = detector.guess(None, chardetng::Utf8Detection::Deny);
+    let disputed = evaluated.iter().any(|ev| {
+        ev.candidate.encoding_rs() == guess
+            && ev.candidate != best.candidate
+            && ev.score >= min_score
+    });
+    let agreed_gbk = guess == GBK && best.candidate == LegacyCandidate::Gbk && non_ascii_bytes >= 8;
+    let high_confidence = best.score >= min_score
+        && (margin >= min_margin || (agreed_gbk && margin >= 10))
+        && (best.candidate != LegacyCandidate::Gbk || (!kana_overlap && !disputed));
 
     // Writable GBK requires high confidence, lossless GBK round-trip, and >= 4 non-ASCII bytes.
     if best.candidate == LegacyCandidate::Gbk
@@ -493,7 +519,8 @@ fn evaluate_candidate(bytes: &[u8], candidate: LegacyCandidate) -> Option<Evalua
     if text.contains('\0') || has_excessive_c0_controls(&text) {
         return None;
     }
-    let score = score_candidate(bytes, &text, candidate)?;
+    let prefix = bytes.iter().position(|b| !b.is_ascii())?;
+    let score = score_candidate(&bytes[prefix..], &text[prefix..], candidate)?;
     Some(EvaluatedCandidate {
         candidate,
         text: text.into_owned(),
