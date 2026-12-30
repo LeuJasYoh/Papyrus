@@ -10,6 +10,15 @@ pub struct DocumentFonts {
     pub coverage: std::sync::Arc<Vec<u64>>,
 }
 
+pub(crate) fn operator_features(enabled: bool) -> gpui::FontFeatures {
+    let value = u32::from(enabled);
+    gpui::FontFeatures(std::sync::Arc::new(vec![
+        ("calt".into(), value),
+        ("liga".into(), value),
+        ("clig".into(), value),
+    ]))
+}
+
 impl DocumentFonts {
     pub fn apply(&self, theme: &mut papyrus_theme::DocumentTheme) {
         if !self.body && theme.body_font_family == "LXGW WenKai" {
@@ -53,7 +62,7 @@ impl DocumentFonts {
         })
     }
 
-    pub(crate) fn route(&self, row: &mut preview::PreviewRow) {
+    pub(crate) fn route(&self, row: &mut preview::PreviewRow, roles: &papyrus_theme::FontRoles) {
         if !self.body && !self.code {
             return;
         }
@@ -87,12 +96,10 @@ impl DocumentFonts {
                 font.style = FontStyle::Normal;
             }
             if jb {
-                font.features = gpui::FontFeatures(std::sync::Arc::new(vec![
-                    ("calt".into(), 0),
-                    ("liga".into(), 0),
-                    ("clig".into(), 0),
-                ]));
-                if font.style == FontStyle::Italic && self.italic {
+                if let Some(enabled) = roles.code_ligatures {
+                    font.features = operator_features(enabled);
+                }
+                if font.style == FontStyle::Italic && self.italic && roles.italic_comments {
                     font.weight = FontWeight::NORMAL;
                 } else {
                     font.style = FontStyle::Normal;

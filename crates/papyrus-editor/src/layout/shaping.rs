@@ -9,6 +9,82 @@ use std::{
     rc::Rc,
 };
 
+use gpui::px;
+use unicode_segmentation::UnicodeSegmentation;
+
+/// Logical grapheme stops from the actual shaped advances. A merged
+/// operator is divisible only inside one monospaced run of one style.
+#[derive(Default, Clone)]
+pub(crate) struct Stops(Rc<[(usize, Pixels)]>);
+
+impl Stops {
+    pub(crate) fn new(shape: &ShapedLine, runs: &[TextRun]) -> Self {
+        let text = shape.text.as_str();
+        let glyphs = shape
+            .runs
+            .iter()
+            .flat_map(|r| r.glyphs.iter().map(|g| (g.index, g.position.x)));
+        Self::from_advances(text, shape.width, runs, glyphs.collect())
+    }
+    fn from_advances(
+        text: &str,
+        width: Pixels,
+        runs: &[TextRun],
+        mut glyphs: Vec<(usize, Pixels)>,
+    ) -> Self {
+        if !glyphs.is_sorted_by_key(|g| g.0) {
+            glyphs.sort_by_key(|g| g.0);
+        }
+        glyphs.dedup_by_key(|g| g.0);
+        glyphs.push((text.len(), width));
+        let mut stops = Vec::with_capacity(glyphs.len());
+        let mut slot = 0;
+        let mut styles = runs.iter();
+        let mut style = styles.next();
+        let mut limit = style.map_or(0, |r| r.len);
+        for (byte, _) in text.grapheme_indices(true) {
+            while byte >= limit && style.is_some() {
+                style = styles.next();
+                limit += style.map_or(0, |r| r.len);
+            }
+            while glyphs[slot].0 < byte {
+                slot += 1;
+            }
+            let (end, mut x) = glyphs[slot];
+            if byte != end && slot > 0 {
+                let (start, left) = glyphs[slot - 1];
+                if let Some(run) = style
+                    && run.font.family.as_ref() == "JetBrains Mono"
+                    && start >= limit - run.len
+                    && end <= limit
+                    && x > left
+                    && text
+                        .get(start..end)
+                        .is_some_and(|op| op.bytes().all(|c| c.is_ascii_punctuation()))
+                {
+                    x = left + (x - left) * ((byte - start) as f32 / (end - start) as f32);
+                }
+            }
+            stops.push((byte, x));
+        }
+        stops.push((text.len(), width));
+        Self(stops.into())
+    }
+    pub(crate) fn x(&self, byte: usize) -> Pixels {
+        let i = self.0.partition_point(|p| p.0 < byte);
+        self.0
+            .get(i)
+            .or_else(|| self.0.last())
+            .map_or(px(0.), |p| p.1)
+    }
+    pub(crate) fn nearest(&self, x: Pixels) -> usize {
+        self.0
+            .iter()
+            .min_by_key(|p| (p.1 - x).abs())
+            .map_or(0, |p| p.0)
+    }
+}
+
 const SLOTS: usize = 128;
 
 #[derive(Default)]
@@ -35,6 +111,7 @@ struct Entry {
 pub(super) struct Geometry {
     pub ranges: Vec<Range<usize>>,
     pub fragments: Vec<ShapedLine>,
+    pub maps: Vec<Stops>,
 }
 
 pub(super) fn geometry(
@@ -69,14 +146,8 @@ pub(super) fn geometry(
     let shape = line.shape(w);
     // GPUI x_for_index scans from the beginning. Build this lookup once
     // per paragraph so wrapping a long line does not become quadratic.
-    let glyphs: Vec<_> = shape.runs.iter().flat_map(|r| r.glyphs.iter()).collect();
-    let measure = |i: usize| {
-        f32::from(
-            glyphs
-                .get(glyphs.partition_point(|g| g.index < i))
-                .map_or(shape.width, |g| g.position.x),
-        )
-    };
+    let stops = Stops::new(&shape, &line.runs);
+    let measure = |i| f32::from(stops.x(i));
     let mut ranges = vec![];
     let mut start = 0;
     for stop in line
@@ -112,7 +183,20 @@ pub(super) fn geometry(
     } else {
         Vec::new()
     };
-    let geometry = Rc::new(Geometry { ranges, fragments });
+    let maps = if fragments.len() == 1 {
+        vec![stops]
+    } else {
+        fragments
+            .iter()
+            .zip(&ranges)
+            .map(|(part, range)| Stops::new(part, &slice_runs(&line.runs, range.clone())))
+            .collect()
+    };
+    let geometry = Rc::new(Geometry {
+        ranges,
+        fragments,
+        maps,
+    });
     if let Some(slot) = slot
         && !geometry.fragments.is_empty()
     {
@@ -132,9 +216,245 @@ pub(super) fn geometry(
 pub(super) fn shape_fragment(line: &PreviewRow, range: &Range<usize>, w: &Window) -> ShapedLine {
     let text = &line.text[range.clone()];
     let sliced = slice_runs(&line.runs, range.clone());
-    let runs = with_keycap_emoji_runs(text, &sliced);
-    w.text_system()
-        .shape_line(text.to_string().into(), line.font_size, &runs, None)
+    shape_checked(text, line.font_size, &sliced, w)
+}
+
+pub(super) fn shape_checked(
+    text: &str,
+    size: Pixels,
+    styles: &[TextRun],
+    w: &Window,
+) -> ShapedLine {
+    let mut runs = with_keycap_emoji_runs(text, styles);
+    let shape = |runs: &[TextRun]| {
+        w.text_system()
+            .shape_line(text.to_owned().into(), size, runs, None)
+    };
+    let original = shape(&runs);
+    if !runs
+        .iter()
+        .any(|r| r.font.family.as_ref() == "JetBrains Mono")
+    {
+        return original;
+    }
+    let stops = Stops::new(&original, &runs);
+    let mut start = 0;
+    let mut retry = false;
+    for i in 0..runs.len() {
+        let run = &runs[i];
+        let end = start + run.len;
+        if run.font.family.as_ref() == "JetBrains Mono"
+            && text.is_char_boundary(start)
+            && text.is_char_boundary(end)
+        {
+            let a = stops.0.partition_point(|p| p.0 < start);
+            let b = stops.0.partition_point(|p| p.0 <= end);
+            if stops.0[a..b].windows(2).any(|pair| {
+                pair[0].1 >= pair[1].1
+                    && text.as_bytes()[pair[0].0..pair[1].0]
+                        .iter()
+                        .all(u8::is_ascii_punctuation)
+            }) {
+                runs.to_mut()[i].font.features = crate::fonts::operator_features(false);
+                retry = true;
+            }
+        }
+        start = end;
+    }
+    if retry { shape(&runs) } else { original }
+}
+
+#[test]
+fn merged_stops_are_local_to_a_single_style_and_never_split_unicode() {
+    let mut run = TextRun {
+        font: gpui::font("JetBrains Mono"),
+        len: 3,
+        ..Default::default()
+    };
+    let stops = Stops::from_advances(
+        "===",
+        px(27.),
+        std::slice::from_ref(&run),
+        vec![(0, px(0.))],
+    );
+    for i in 0..=3 {
+        assert_eq!(stops.x(i), px(9. * i as f32));
+        assert_eq!(stops.nearest(stops.x(i)), i);
+    }
+    let split = Stops::from_advances(
+        "===",
+        px(27.),
+        &[
+            TextRun {
+                len: 1,
+                ..run.clone()
+            },
+            TextRun {
+                len: 2,
+                ..run.clone()
+            },
+        ],
+        vec![(0, px(0.))],
+    );
+    assert_eq!(split.x(1), px(27.));
+    for text in ["e\u{301}", "👨‍👩‍👧‍👦", "1️⃣", "אב", "\u{fffc}"] {
+        run.len = text.len();
+        let map =
+            Stops::from_advances(text, px(24.), std::slice::from_ref(&run), vec![(0, px(0.))]);
+        assert_eq!(map.0.len(), text.graphemes(true).count() + 1);
+        assert!(map.0.iter().all(|v| v.1 == px(0.) || v.1 == px(24.)));
+    }
+}
+
+/// Exercise the registered DirectWrite faces, not the headless test backend.
+#[cfg(feature = "native-smoke")]
+impl crate::Editor {
+    pub fn probe_operators(&mut self, w: &mut Window, cx: &mut gpui::Context<Self>) {
+        use gpui::{EntityInputHandler, FontStyle, px};
+        let ops = "-> => != === <= :: !== >= ...";
+        let mut run = TextRun {
+            font: gpui::font("JetBrains Mono"),
+            len: ops.len(),
+            ..Default::default()
+        };
+        for scale in [1., 1.25, 1.5, 2.] {
+            let mut signatures = Vec::new();
+            for state in [None, Some(false), Some(true)] {
+                run.font.features = state
+                    .map(crate::fonts::operator_features)
+                    .unwrap_or_default();
+                let size = px(15. * scale);
+                let shape =
+                    w.text_system()
+                        .shape_line(ops.into(), size, std::slice::from_ref(&run), None);
+                let id = w.text_system().resolve_font(&run.font);
+                let actual = w.text_system().get_font_for_id(id).unwrap();
+                assert_eq!(actual.family.as_ref(), run.font.family.as_ref());
+                for r in &shape.runs {
+                    let face = w.text_system().get_font_for_id(r.font_id).unwrap();
+                    eprintln!(
+                        "resolve mode={state:?} expected={id:?} physical={:?} family={} style={:?}",
+                        r.font_id, face.family, face.style
+                    );
+                    assert_eq!(face.family, actual.family);
+                    assert_eq!(face.style, actual.style);
+                    assert_eq!(face.weight, actual.weight);
+                }
+                let glyphs: Vec<_> = shape
+                    .runs
+                    .iter()
+                    .flat_map(|r| r.glyphs.iter().map(|g| (g.index, g.id.0)))
+                    .collect();
+                let stops = Stops::new(&shape, std::slice::from_ref(&run));
+                for i in 0..=ops.len() {
+                    let x = stops.x(i);
+                    assert_eq!(stops.nearest(x), i);
+                    if i > 0 {
+                        assert!(x > stops.x(i - 1));
+                    }
+                }
+                eprintln!(
+                    "operators scale={scale} mode={state:?} font={id:?} glyphs={glyphs:?} stops={}",
+                    ops.len() + 1
+                );
+                signatures.push(glyphs);
+            }
+            eprintln!("default_equals_calt_on={}", signatures[0] == signatures[2]);
+            assert_ne!(signatures[1], signatures[2], "no contextual substitutions");
+            let mut line = super::plain(ops.into(), &run, 15. * scale, 24. * scale);
+            let g = geometry(
+                &line,
+                f32::from(line.shape(w).width) * 0.19,
+                true,
+                &[],
+                w,
+                None,
+            );
+            assert!(g.ranges.len() > 1);
+            for range in &g.ranges {
+                let part = shape_fragment(&line, range, w);
+                let map = Stops::new(&part, &slice_runs(&line.runs, range.clone()));
+                for i in 0..=range.len() {
+                    assert_eq!(map.nearest(map.x(i)), i);
+                }
+            }
+            line.runs[0].font.style = FontStyle::Italic;
+            let italic = line.shape(w);
+            let expected = w.text_system().resolve_font(&line.runs[0].font);
+            for r in &italic.runs {
+                let face = w.text_system().get_font_for_id(r.font_id).unwrap();
+                assert_eq!(face.family, line.runs[0].font.family);
+                assert_eq!(face.style, FontStyle::Italic);
+            }
+            assert_ne!(expected, w.text_system().resolve_font(&run.font));
+            eprintln!(
+                "italic_probe scale={scale} font={expected:?} rows={}",
+                g.ranges.len()
+            );
+        }
+        let raw = "x === y -> z\t中文 e\u{301} 👩‍💻 אבג";
+        self.replace_document(crate::Document::new(raw), w, cx);
+        self.set_preview(false, cx);
+        let surface = self.layout_surface(
+            gpui::Bounds::new(gpui::point(px(0.), px(0.)), gpui::size(px(840.), px(360.))),
+            w,
+            cx,
+        );
+        let row = &surface.rows[0];
+        for i in 0..=12 {
+            assert_eq!(row.hit(row.x(i)), i);
+        }
+        for (byte, _) in raw
+            .grapheme_indices(true)
+            .take_while(|(_, g)| !g.starts_with('א'))
+        {
+            let offset = byte as u64;
+            assert_eq!(row.hit(row.x(offset)), offset, "failed at {offset}");
+        }
+        let anchor = row.hit(row.x(2));
+        let edge = row.hit(row.x(4));
+        self.move_to(anchor, false, w, cx);
+        self.move_to(edge, true, w, cx);
+        assert_eq!(
+            self.document
+                .read(self.effective_copy_range().unwrap())
+                .unwrap(),
+            "=="
+        );
+        self.move_to(edge, false, w, cx);
+        self.move_to(anchor, true, w, cx);
+        assert_eq!(self.range(), 2..4);
+        self.move_to(3, false, w, cx);
+        for forward in [false, true] {
+            self.delete_direction(forward, w, cx);
+            assert_eq!(
+                self.document.prefix(512).unwrap(),
+                raw.replacen("===", "==", 1)
+            );
+            self.undo(w, cx);
+            assert_eq!(self.document.prefix(512).unwrap(), raw);
+            self.redo(w, cx);
+            assert_eq!(
+                self.document.prefix(512).unwrap(),
+                raw.replacen("===", "==", 1)
+            );
+            self.undo(w, cx);
+            assert_eq!(self.document.prefix(512).unwrap(), raw);
+            self.move_to(3, false, w, cx);
+        }
+        self.replace_and_mark_text_in_range(None, "ni", Some(2..2), w, cx);
+        assert!(self.marked_text_range(w, cx).is_some());
+        self.replace_text_in_range(None, "你", w, cx);
+        assert_eq!(
+            self.document.prefix(512).unwrap(),
+            raw.replacen("===", "=你==", 1)
+        );
+        self.undo(w, cx);
+        assert_eq!(self.document.prefix(512).unwrap(), raw);
+        eprintln!(
+            "operator_edit hit=ok selection=both redo=ok copy_range=ok backspace=ok delete=ok ime=ok undo=ok"
+        );
+    }
 }
 
 #[gpui::test]
@@ -239,7 +559,8 @@ fn document_fonts_route_clusters_without_changing_offsets(cx: &mut gpui::TestApp
         run.font.family = "JetBrains Mono".into();
         let mut line = super::plain(sample.into(), &run, 15., 24.);
         let old = line.text.clone();
-        roles.route(&mut line);
+        let theme = crate::test_theme(papyrus_theme::ThemeId::Github);
+        roles.route(&mut line, &theme.roles);
         assert_eq!(line.text, old);
         let mut cursor = 0;
         let stops: Vec<_> = sample
@@ -264,7 +585,7 @@ fn document_fonts_route_clusters_without_changing_offsets(cx: &mut gpui::TestApp
             len: 3,
             ..run.clone()
         });
-        roles.route(&mut split);
+        roles.route(&mut split, &theme.roles);
         assert_eq!(split.runs[0].len, 3);
         assert_eq!(split.runs.iter().map(|r| r.len).sum::<usize>(), 4);
         let shape = line.shape(w);

@@ -7,7 +7,7 @@ mod table;
 use super::*;
 use inline::{Inline, InlineKind, inline_formulas};
 use preview::{PreviewRow, RowDecor};
-pub(super) use shaping::ShapeCache;
+pub(super) use shaping::{ShapeCache, Stops};
 
 pub(super) struct Cell {
     pub bounds: Bounds<Pixels>,
@@ -226,9 +226,7 @@ impl PreviewRow {
         result
     }
     fn shape(&self, w: &Window) -> ShapedLine {
-        let runs = with_keycap_emoji_runs(&self.text, &self.runs);
-        w.text_system()
-            .shape_line(self.text.clone().into(), self.font_size, &runs, None)
+        shaping::shape_checked(&self.text, self.font_size, &self.runs, w)
     }
 }
 
@@ -306,10 +304,15 @@ impl Line {
                 .get(i)
                 .cloned()
                 .unwrap_or_else(|| shaping::shape_fragment(&line, range, w));
+            let stops =
+                geometry.maps.get(i).cloned().unwrap_or_else(|| {
+                    Stops::new(&fragment, &slice_runs(&line.runs, range.clone()))
+                });
             let visible_inline = inline
                 .iter()
                 .filter(|i| i.display.start >= range.start && i.display.end <= range.end)
                 .collect::<Vec<_>>();
+            let row_h = row_h.max(f32::from(fragment.ascent + fragment.descent).ceil());
             let height = visible_inline
                 .iter()
                 .fold(row_h, |h, i| h.max(i.height + 6.));
@@ -329,7 +332,7 @@ impl Line {
             let row_x = self.origin.x + px(line.indent_x + align_shift);
             let ink = rgb(theme.text_primary.to_u32_rgb());
             for item in visible_inline {
-                let x = row_x + fragment.x_for_index(item.display.start - range.start);
+                let x = row_x + stops.x(item.display.start - range.start);
                 let top = y + px((height - item.height) * 0.5);
                 match &item.kind {
                     InlineKind::Math(source) => {
@@ -363,6 +366,7 @@ impl Line {
                 origin: point(row_x, y + px((height - row_h) * 0.5)),
                 height: px(row_h),
                 font_size: line.font_size,
+                stops,
                 shape: fragment,
                 boundaries,
                 cell: None,

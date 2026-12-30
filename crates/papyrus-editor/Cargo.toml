@@ -21,3 +21,6 @@ pulldown-cmark.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
+
+[features]
+native-smoke = []

@@ -65,6 +65,7 @@ function Invoke-Case([string]$case,[string]$id,[int]$expected=0) {
 Set-Slots 'github'
 Invoke-Case matrix github
 Invoke-Case restart Vellum
+Invoke-Case operators Vellum
 Invoke-Case safe '@shell'
 Set-Slots LocalInk
 Invoke-Case user LocalInk

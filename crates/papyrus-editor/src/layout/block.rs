@@ -239,13 +239,19 @@ impl Editor {
         );
         self.apply_code_fence_highlighting(&mut line, at, &theme);
 
-        self.document_fonts.route(&mut line);
-        if self.document_fonts.code
+        if self.snapshot.roles.code_ligatures.is_some() && !self.single_line && !self.is_preview() {
+            for run in &mut line.runs {
+                run.font.family = theme.mono_font_family.clone().into();
+            }
+        }
+        self.document_fonts.route(&mut line, &self.snapshot.roles);
+        if self.snapshot.roles.code_ligatures.is_some()
             && !self.single_line
             && (!self.is_preview() || matches!(line.decor, RowDecor::CodeFence { .. }))
         {
-            line.font_size = px(font_size * 15. / 17.);
-            line.line_height = f32::from(line.font_size) * 1.6;
+            line.font_size =
+                px(font_size * self.snapshot.roles.code.size_px / self.snapshot.roles.body.size_px);
+            line.line_height = f32::from(line.font_size) * self.snapshot.roles.code.line_height;
         }
         let layout = Line {
             breaks: self.is_preview() && !is_editing_line && !caret_on_row,
@@ -473,6 +479,7 @@ impl Editor {
                 origin,
                 height: px(height),
                 font_size: px(font_size),
+                stops: Default::default(),
                 shape,
                 boundaries: Some(vec![(0, span.start), (0, span.end)]),
                 cell: None,
@@ -549,6 +556,7 @@ impl Editor {
             origin,
             height: px(total_h),
             font_size: px(font_size),
+            stops: Default::default(),
             shape,
             boundaries: Some(vec![(0, at), (0, end)]),
             cell: None,

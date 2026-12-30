@@ -140,6 +140,7 @@ struct Row {
     height: Pixels,
     font_size: Pixels,
     shape: ShapedLine,
+    stops: layout::Stops,
     cell: Option<Bounds<Pixels>>,
     // Display byte boundaries paired with their original document offsets.
     boundaries: Option<Vec<(usize, u64)>>,
@@ -156,7 +157,7 @@ impl Row {
                     .or_else(|| map.last())
                     .map_or(0, |(display, _)| *display)
             });
-        self.origin.x + self.shape.x_for_index(index)
+        self.origin.x + self.stops.x(index)
     }
     fn source_for_display(&self, index: usize) -> u64 {
         self.boundaries
@@ -169,23 +170,7 @@ impl Row {
             })
     }
     fn hit(&self, x: Pixels) -> u64 {
-        let raw = self.shape.closest_index_for_x(x - self.origin.x);
-        let text = self.shape.text.as_str();
-        let mut previous = 0;
-        for (offset, _) in text.grapheme_indices(true) {
-            if offset >= raw {
-                let offset = if (x - self.origin.x - self.shape.x_for_index(previous)).abs()
-                    <= (x - self.origin.x - self.shape.x_for_index(offset)).abs()
-                {
-                    previous
-                } else {
-                    offset
-                };
-                return self.source_for_display(offset);
-            }
-            previous = offset;
-        }
-        self.source_for_display(text.len())
+        self.source_for_display(self.stops.nearest(x - self.origin.x))
     }
     fn rect(&self, a: u64, b: u64) -> Bounds<Pixels> {
         let left = self.x(a);

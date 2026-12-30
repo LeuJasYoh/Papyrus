@@ -551,6 +551,10 @@ fn theme_case(case: String, index: papyrus_theme::Catalog, safe: bool) {
                             assert!(app.font_request.faces.code);
                             assert!(app.status.contains("wenkai.regular"));
                         }
+                        if case=="operators"{
+                            assert!(app.font_request.faces.code && app.font_request.faces.italic);
+                            app.editor.update(c,|e,c|e.probe_operators(w,c));
+                        }
                         if case=="matrix"{
                             assert!(app.font_request.faces.body && app.font_request.faces.code);
                             let mut geometry=None;

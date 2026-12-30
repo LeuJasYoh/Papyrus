@@ -64,12 +64,13 @@ impl Editor {
                         font_size,
                     )
                     .unwrap_or_else(|| plain(text, &run, font_size, row_h));
-                    self.document_fonts.route(&mut line);
+                    self.document_fonts.route(&mut line, &self.snapshot.roles);
                     let shape = line.shape(w);
+                    let stops = shaping::Stops::new(&shape, &line.runs);
                     natural[c] = natural[c].max(f32::from(shape.width) + cell_pad_x * 2. + 2.);
                     for atom in line.atoms() {
                         minimum[c] = minimum[c].max(
-                            f32::from(shape.x_for_index(atom.end) - shape.x_for_index(atom.start))
+                            f32::from(stops.x(atom.end) - stops.x(atom.start))
                                 + cell_pad_x * 2.
                                 + 2.,
                         );
@@ -206,7 +207,7 @@ impl Editor {
                 .copied()
                 .unwrap_or(papyrus_markdown::table::ColumnAlign::Left);
             let cell_width = (widths[c] - cell_pad_x * 2.).max(24.);
-            self.document_fonts.route(&mut line);
+            self.document_fonts.route(&mut line, &self.snapshot.roles);
             let (mut line, inline, active_cell_math, _cell_diags) =
                 if !row_events.is_empty() && !caret_in_cell {
                     let cell_events: Vec<_> = row_events
