@@ -964,3 +964,476 @@ fn large_utf8_bom_file_preserves_bom_and_unicode_across_preview_and_cache_blocks
     .unwrap();
     assert_exact_scalars(actual_slice, &expected_slice, "large_bom_saved_slice");
 }
+
+#[test]
+fn codex_repro_cases_gbk_traditional_simplified_and_shift_jis_halfwidth_katakana() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1–3: GBK Simplified and GBK Traditional (no BOM) MUST open as writable GBK and round-trip losslessly.
+    for (name, text) in [
+        ("gbk_simplified", "中文测试"),
+        ("gbk_traditional_1", "繁體測試"),
+        ("gbk_traditional_2", "測試檔案"),
+    ] {
+        let (encoded, _, had_errors) = encoding_rs::GBK.encode(text);
+        assert!(!had_errors, "{name}: GBK encode failed");
+        let original_bytes = encoded.into_owned();
+        let path = dir.path().join(format!("{name}.md"));
+        fs::write(&path, &original_bytes).unwrap();
+
+        let mut loaded = load(&path).unwrap();
+        assert_eq!(
+            loaded.file.encoding(),
+            Encoding::Gbk,
+            "{name}: expected Encoding::Gbk, warning={:?}, detected={}",
+            loaded.warning,
+            loaded.file.detected_encoding_name()
+        );
+        assert!(
+            !loaded.file.is_read_only(),
+            "{name}: expected writable GBK, warning={:?}",
+            loaded.warning
+        );
+        assert_eq!(
+            loaded.file.detection_confidence(),
+            papyrus_vfs::DetectionConfidence::High
+        );
+        assert_eq!(
+            loaded.document.read(0..loaded.document.len()).unwrap(),
+            text,
+            "{name}: decoded text mismatch"
+        );
+
+        // Save back unchanged -> exact original GBK bytes.
+        loaded
+            .file
+            .save_snapshot(&loaded.document.snapshot())
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original_bytes);
+
+        // Append GBK-encodable Traditional + Simplified text, save, reopen, undo back to original bytes.
+        let end = loaded.document.len();
+        loaded.document.replace(end..end, "檔案更新").unwrap();
+        loaded
+            .file
+            .save_snapshot(&loaded.document.snapshot())
+            .unwrap();
+        let reopened = load(&path).unwrap();
+        assert_eq!(reopened.file.encoding(), Encoding::Gbk);
+        assert!(!reopened.file.is_read_only());
+        assert_eq!(
+            reopened.document.read(0..reopened.document.len()).unwrap(),
+            format!("{text}檔案更新")
+        );
+
+        loaded.document.undo().unwrap();
+        loaded
+            .file
+            .save_snapshot(&loaded.document.snapshot())
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original_bytes);
+    }
+
+    // 4: Shift_JIS halfwidth katakana "ﾆﾎﾝｺﾞﾃｽﾄ" (no BOM) MUST NOT be misclassified as writable GBK!
+    let sjis_text = "ﾆﾎﾝｺﾞﾃｽﾄ";
+    let (sjis_encoded, _, sjis_err) = encoding_rs::SHIFT_JIS.encode(sjis_text);
+    assert!(!sjis_err);
+    let sjis_bytes = sjis_encoded.into_owned();
+    assert_eq!(
+        sjis_bytes,
+        vec![0xC6, 0xCE, 0xDD, 0xBA, 0xDE, 0xC3, 0xBD, 0xC4]
+    );
+    let sjis_path = dir.path().join("sjis_hwk.md");
+    fs::write(&sjis_path, &sjis_bytes).unwrap();
+
+    let mut loaded = load(&sjis_path).unwrap();
+    assert_ne!(
+        loaded.file.encoding(),
+        Encoding::Gbk,
+        "Shift_JIS halfwidth katakana must NEVER be misdetected as writable GBK"
+    );
+    assert!(
+        loaded.file.is_read_only(),
+        "Shift_JIS halfwidth katakana must open read-only"
+    );
+    assert_eq!(
+        loaded.file.detected_legacy(),
+        Some(papyrus_vfs::LegacyCandidate::ShiftJis)
+    );
+    assert_eq!(loaded.file.detected_encoding_name(), "Shift_JIS");
+    assert_eq!(
+        loaded.document.read(0..loaded.document.len()).unwrap(),
+        sjis_text
+    );
+    assert!(
+        loaded
+            .file
+            .save_snapshot(&loaded.document.snapshot())
+            .is_err()
+    );
+    assert_eq!(fs::read(&sjis_path).unwrap(), sjis_bytes);
+}
+
+#[test]
+fn principled_legacy_detection_matrix_gbk_big5_shift_jis_euc_win1252_and_ambiguous() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Longer & shorter GBK Traditional and Simplified prose -> writable GBK.
+    let gbk_cases = [
+        ("gbk_trad_short_1", "繁體中文"),
+        ("gbk_trad_short_2", "檔案系統"),
+        ("gbk_trad_short_3", "電腦網路"),
+        ("gbk_trad_short_4", "軟體開發"),
+        (
+            "gbk_trad_prose",
+            "臺灣繁體中文測試文件\r\n這是一份包含標點符號、英語 Markdown 與常見繁體字詞的檔案。\r\n",
+        ),
+        (
+            "gbk_simp_prose",
+            "# 项目说明\n\n这是一篇简体中文 Markdown 文档，包含标点符号、英文 API 与数字 2026。\n",
+        ),
+    ];
+    for (name, text) in gbk_cases {
+        let (bytes, _, err) = encoding_rs::GBK.encode(text);
+        assert!(!err, "{name}");
+        let path = dir.path().join(format!("{name}.md"));
+        fs::write(&path, bytes.as_ref()).unwrap();
+        let loaded = load(&path).unwrap();
+        assert_eq!(
+            loaded.file.encoding(),
+            Encoding::Gbk,
+            "{name}: detected={} warning={:?}",
+            loaded.file.detected_encoding_name(),
+            loaded.warning
+        );
+        assert!(!loaded.file.is_read_only(), "{name}");
+        assert_eq!(
+            loaded.document.read(0..loaded.document.len()).unwrap(),
+            text,
+            "{name}"
+        );
+    }
+
+    // Big5 Traditional MUST open read-only (never misclassified as writable GBK).
+    let big5_cases = [
+        ("big5_1", "繁體測試", false),
+        ("big5_2", "測試檔案", true),
+        (
+            "big5_prose",
+            "臺灣繁體中文測試文件\r\n這是一份 Big5 編碼的檔案，不應被誤判為可寫 GBK。\r\n",
+            true,
+        ),
+    ];
+    for (name, text, require_high) in big5_cases {
+        let (bytes, _, err) = encoding_rs::BIG5.encode(text);
+        assert!(!err, "{name}");
+        let path = dir.path().join(format!("{name}.md"));
+        fs::write(&path, bytes.as_ref()).unwrap();
+        let mut loaded = load(&path).unwrap();
+        assert!(
+            loaded.file.is_read_only(),
+            "{name}: Big5 must open read-only, got encoding={:?}",
+            loaded.file.encoding()
+        );
+        assert_ne!(loaded.file.encoding(), Encoding::Gbk, "{name}");
+        assert_eq!(
+            loaded.file.detected_legacy(),
+            Some(papyrus_vfs::LegacyCandidate::Big5),
+            "{name}: expected Big5"
+        );
+        if require_high {
+            assert_eq!(
+                loaded.file.detection_confidence(),
+                papyrus_vfs::DetectionConfidence::High,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            loaded.document.read(0..loaded.document.len()).unwrap(),
+            text,
+            "{name}: read-only preview should decode cleanly"
+        );
+        assert!(
+            loaded
+                .file
+                .save_snapshot(&loaded.document.snapshot())
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes.as_ref());
+    }
+
+    // Short Big5 "中文測試" (0xA4A4 0xA4E5 0xB4FA 0xB8D5) is simultaneously valid
+    // Big5 ("中文測試") and valid EUC-JP Hiragana+Kanji ("いめ堪言"): must open
+    // read-only as Ambiguous and NEVER be misclassified as writable GBK.
+    {
+        let (bytes, _, err) = encoding_rs::BIG5.encode("中文測試");
+        assert!(!err);
+        let path = dir.path().join("big5_short_ambiguous.md");
+        fs::write(&path, bytes.as_ref()).unwrap();
+        let mut loaded = load(&path).unwrap();
+        assert!(loaded.file.is_read_only());
+        assert_ne!(loaded.file.encoding(), Encoding::Gbk);
+        assert_eq!(
+            loaded.file.detection_confidence(),
+            papyrus_vfs::DetectionConfidence::Ambiguous
+        );
+        let outcome = papyrus_vfs::detect_and_decode(bytes.as_ref());
+        assert!(
+            outcome
+                .candidates
+                .iter()
+                .any(|c| c.candidate == papyrus_vfs::LegacyCandidate::Big5)
+        );
+        assert!(
+            loaded
+                .file
+                .save_snapshot(&loaded.document.snapshot())
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes.as_ref());
+    }
+
+    // Shift_JIS (Hiragana/Katakana/Kanji/Halfwidth), EUC-JP, EUC-KR, Windows-1252, GB18030 4-byte -> read-only!
+    let readonly_legacy: [(
+        &str,
+        &'static encoding_rs::Encoding,
+        &str,
+        Option<papyrus_vfs::LegacyCandidate>,
+    ); 6] = [
+        (
+            "sjis_mixed",
+            encoding_rs::SHIFT_JIS,
+            "こんにちは世界\n日本語テスト\nマークダウン文書",
+            Some(papyrus_vfs::LegacyCandidate::ShiftJis),
+        ),
+        (
+            "sjis_hwk_voiced",
+            encoding_rs::SHIFT_JIS,
+            "ｶﾀｶﾅ ﾃﾞｰﾀ ﾊﾟｿｺﾝ",
+            Some(papyrus_vfs::LegacyCandidate::ShiftJis),
+        ),
+        (
+            "euc_jp",
+            encoding_rs::EUC_JP,
+            "こんにちは世界\n日本語テスト",
+            Some(papyrus_vfs::LegacyCandidate::EucJp),
+        ),
+        (
+            "euc_kr",
+            encoding_rs::EUC_KR,
+            "한국어 문서 테스트입니다.\n안녕하세요.",
+            None, // High-confidence EUC-KR or Ambiguous (either way strictly read-only, never GBK!)
+        ),
+        (
+            "win1252",
+            encoding_rs::WINDOWS_1252,
+            "café résumé naïve façade — “hello” 100€\r\n",
+            Some(papyrus_vfs::LegacyCandidate::Windows1252),
+        ),
+        (
+            "gb18030_ext",
+            encoding_rs::GB18030,
+            "中文测试𠮷野",
+            Some(papyrus_vfs::LegacyCandidate::Gb18030),
+        ),
+    ];
+    for (name, enc, text, expected_legacy) in readonly_legacy {
+        let (bytes, _, err) = enc.encode(text);
+        assert!(!err, "{name}");
+        let path = dir.path().join(format!("{name}.md"));
+        fs::write(&path, bytes.as_ref()).unwrap();
+        let mut loaded = load(&path).unwrap();
+        assert!(
+            loaded.file.is_read_only(),
+            "{name}: must open read-only, got encoding={:?}",
+            loaded.file.encoding()
+        );
+        assert_ne!(loaded.file.encoding(), Encoding::Gbk, "{name}");
+        if let Some(expected) = expected_legacy {
+            assert_eq!(loaded.file.detected_legacy(), Some(expected), "{name}");
+            assert_eq!(
+                loaded.document.read(0..loaded.document.len()).unwrap(),
+                text,
+                "{name}: clean read-only preview"
+            );
+        }
+        assert!(
+            loaded
+                .file
+                .save_snapshot(&loaded.document.snapshot())
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes.as_ref());
+    }
+
+    // Ambiguous short non-ASCII sequences and binary/corrupt payloads MUST open read-only!
+    let ambiguous_or_corrupt: [(&str, Vec<u8>); 5] = [
+        // 2-byte sequence valid in GBK ("啊"), EUC-KR ("가"), EUC-JP ("亜"), Big5
+        ("short_2byte", vec![0xB0, 0xA1]),
+        // 8-byte pure overlap: Shift_JIS "ﾃｽﾄｱｲｳｴｵ" vs GBK "媒谋膊吹" (no dakuten/ext signals)
+        (
+            "short_sjis_gbk_tie",
+            vec![0xC3, 0xBD, 0xC4, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5],
+        ),
+        // Binary control bytes that look like UTF-16LE odd zeros (`0x01 0x00 0x02 0x00 ...`)
+        ("binary_controls", vec![0x01, 0x00, 0x02, 0x00, 0x03, 0x00]),
+        // UTF-32LE BOM + 'A' (contains NULs after FF FE)
+        (
+            "utf32le_bom",
+            vec![0xFF, 0xFE, 0x00, 0x00, 0x41, 0x00, 0x00, 0x00],
+        ),
+        // Arbitrary corrupt non-UTF-8 bytes with C1 control bytes
+        ("corrupt_c1", vec![0x80, 0x81, 0x8D, 0x8F, 0x90, 0x9D, 0xFF]),
+    ];
+    for (name, bytes) in ambiguous_or_corrupt {
+        let path = dir.path().join(format!("{name}.bin.md"));
+        fs::write(&path, &bytes).unwrap();
+        let mut loaded = load(&path).unwrap();
+        assert!(
+            loaded.file.is_read_only(),
+            "{name}: must open read-only, encoding={:?} confidence={:?}",
+            loaded.file.encoding(),
+            loaded.file.detection_confidence()
+        );
+        assert!(
+            loaded
+                .file
+                .save_snapshot(&loaded.document.snapshot())
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn open_and_reload_with_explicit_encoding_and_protect_on_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("short_gbk.md");
+    // Ambiguous 2-byte GBK "啊" (0xB0 0xA1): auto-detect protects disk via read-only.
+    let gbk_bytes = vec![0xB0, 0xA1];
+    fs::write(&path, &gbk_bytes).unwrap();
+
+    let loaded = load(&path).unwrap();
+    assert!(loaded.file.is_read_only());
+    assert_eq!(
+        loaded.file.detection_confidence(),
+        papyrus_vfs::DetectionConfidence::Ambiguous
+    );
+
+    // Wrong explicit encoding fails cleanly with InvalidData without touching disk or session.
+    let err = loaded
+        .file
+        .reload_with_encoding(Encoding::Utf8)
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(fs::read(&path).unwrap(), gbk_bytes);
+    assert!(loaded.file.is_read_only());
+
+    // Explicit GBK reopen succeeds, becomes writable, and round-trips losslessly.
+    let mut reopened = loaded.file.reload_with_encoding(Encoding::Gbk).unwrap();
+    assert_eq!(reopened.file.encoding(), Encoding::Gbk);
+    assert!(!reopened.file.is_read_only());
+    assert_eq!(
+        reopened.document.read(0..reopened.document.len()).unwrap(),
+        "啊"
+    );
+    reopened.document.replace(3..3, "你好").unwrap();
+    reopened
+        .file
+        .save_snapshot(&reopened.document.snapshot())
+        .unwrap();
+    let expected = encoding_rs::GBK.encode("啊你好").0.into_owned();
+    assert_eq!(fs::read(&path).unwrap(), expected);
+
+    // Direct open_with_encoding rejects UTF-8 BOM on BOM-less file and GBK on 4-byte GB18030.
+    let utf8_path = dir.path().join("plain_utf8.md");
+    fs::write(&utf8_path, "hello").unwrap();
+    assert_eq!(
+        papyrus_vfs::open_with_encoding(&utf8_path, Encoding::Utf8Bom)
+            .err()
+            .unwrap()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    let gb18030_path = dir.path().join("gb18030.md");
+    let gb18030_bytes = encoding_rs::GB18030.encode("中文𠮷").0.into_owned();
+    fs::write(&gb18030_path, &gb18030_bytes).unwrap();
+    assert_eq!(
+        papyrus_vfs::open_with_encoding(&gb18030_path, Encoding::Gbk)
+            .err()
+            .unwrap()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(fs::read(&gb18030_path).unwrap(), gb18030_bytes);
+}
+
+#[test]
+fn gbk_save_across_chunk_boundary_with_ef_bb_bf_sequence_never_false_bom_sniffs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gbk_chunk_bom_bytes.md");
+
+    // In GBK, `锘` = [0xEF, 0xBB] and `开` = [0xBF, 0xAA], so `锘开` encodes to
+    // [0xEF, 0xBB, 0xBF, 0xAA] — which starts with the UTF-8 BOM byte sequence!
+    // Place `锘开` right at the 256 KiB Snapshot::write_to chunk boundary (`BLOCK`).
+    let mut text = String::from("中文测试");
+    while text.len() < 256 * 1024 {
+        text.push('a');
+    }
+    text.push_str("锘开结尾");
+    let (gbk_bytes, _, err) = encoding_rs::GBK.encode(&text);
+    assert!(!err);
+    let gbk_bytes = gbk_bytes.into_owned();
+    fs::write(&path, &gbk_bytes).unwrap();
+
+    let mut loaded = load(&path).unwrap();
+    assert_eq!(loaded.file.encoding(), Encoding::Gbk);
+    assert!(!loaded.file.is_read_only());
+    loaded
+        .file
+        .save_snapshot(&loaded.document.snapshot())
+        .unwrap();
+    assert_eq!(fs::read(&path).unwrap(), gbk_bytes);
+}
+
+#[test]
+fn utf8_bom_strips_only_file_bom_and_preserves_body_feff() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // UTF-8 BOM file whose body ALSO contains literal U+FEFF at start and middle.
+    let body = "\u{feff}第一段\u{feff}第二段\r\n";
+    let with_bom = [vec![0xef, 0xbb, 0xbf], body.as_bytes().to_vec()].concat();
+    let bom_path = dir.path().join("bom_plus_body_feff.md");
+    fs::write(&bom_path, &with_bom).unwrap();
+    let mut loaded = load(&bom_path).unwrap();
+    assert_eq!(loaded.file.encoding(), Encoding::Utf8Bom);
+    assert!(!loaded.file.is_read_only());
+    assert_exact_scalars(
+        &loaded.document.read(0..loaded.document.len()).unwrap(),
+        body,
+        "utf8_bom_body_feff",
+    );
+    loaded
+        .file
+        .save_snapshot(&loaded.document.snapshot())
+        .unwrap();
+    assert_eq!(fs::read(&bom_path).unwrap(), with_bom);
+
+    // BOM-less UTF-8 with literal U+FEFF in the middle of the body.
+    let mid_body = "前文\u{feff}后文\n";
+    let mid_path = dir.path().join("mid_feff.md");
+    fs::write(&mid_path, mid_body.as_bytes()).unwrap();
+    let mut loaded2 = load(&mid_path).unwrap();
+    assert_eq!(loaded2.file.encoding(), Encoding::Utf8);
+    assert_exact_scalars(
+        &loaded2.document.read(0..loaded2.document.len()).unwrap(),
+        mid_body,
+        "utf8_mid_feff",
+    );
+    loaded2
+        .file
+        .save_snapshot(&loaded2.document.snapshot())
+        .unwrap();
+    assert_eq!(fs::read(&mid_path).unwrap(), mid_body.as_bytes());
+}

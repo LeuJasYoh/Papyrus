@@ -146,16 +146,25 @@ pub fn search(
             )));
         }
         let compiled = RegexBuilder::new(query)
+            .crlf(true)
             .size_limit(REGEX_COMPILE_LIMIT)
             .nest_limit(REGEX_NEST_LIMIT)
             .build()
             .map_err(|error| invalid(format!("invalid or too large regex: {error}")))?;
         let text = snapshot.read(0..snapshot.len())?;
         check_cancel(cancel)?;
+        let bytes = text.as_bytes();
+        let is_crlf_interior = |pos: usize| {
+            pos > 0 && bytes.get(pos - 1) == Some(&b'\r') && bytes.get(pos) == Some(&b'\n')
+        };
         // `find_iter` advances past zero-width matches (skipping an empty
         // match right after a non-empty one at the same position), so the
-        // loop always terminates.
+        // loop always terminates. Skip matches that start or end inside `\r\n`
+        // so returned ranges are always valid editor/core edit boundaries.
         for found in compiled.find_iter(&text) {
+            if is_crlf_interior(found.start()) || is_crlf_interior(found.end()) {
+                continue;
+            }
             results.push(found.start() as u64..found.end() as u64);
             if results.len() >= MAX_SEARCH_RESULTS {
                 break;
@@ -632,6 +641,37 @@ mod tests {
         assert_eq!(found, vec![0..0, 2..2, 4..4]);
         let found = search(&snapshot(""), "a*", true, &running()).unwrap();
         assert_eq!(found, vec![0..0]);
+    }
+
+    #[test]
+    fn regex_search_respects_crlf_line_ends_and_never_splits_crlf() {
+        let text = "第一行𠮷\r\n第二行🥰\r\n第三行";
+        let snap = snapshot(text);
+        let ends = search(&snap, "(?m)$", true, &running()).unwrap();
+        let bytes = text.as_bytes();
+        assert_eq!(ends.len(), 3);
+        for r in &ends {
+            let s = r.start as usize;
+            let e = r.end as usize;
+            assert!(
+                !(s > 0 && bytes.get(s - 1) == Some(&b'\r') && bytes.get(s) == Some(&b'\n')),
+                "regex $ split CRLF at {r:?}"
+            );
+            assert!(
+                !(e > 0 && bytes.get(e - 1) == Some(&b'\r') && bytes.get(e) == Some(&b'\n')),
+                "regex $ split CRLF at {r:?}"
+            );
+        }
+        assert_eq!(ends[0], "第一行𠮷".len() as u64.."第一行𠮷".len() as u64);
+
+        let zw = search(&snap, "z*", true, &running()).unwrap();
+        for r in &zw {
+            let s = r.start as usize;
+            assert!(
+                !(s > 0 && bytes.get(s - 1) == Some(&b'\r') && bytes.get(s) == Some(&b'\n')),
+                "zero-width regex split CRLF at {r:?}"
+            );
+        }
     }
 
     #[test]

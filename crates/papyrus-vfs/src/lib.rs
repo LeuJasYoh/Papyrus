@@ -1,3 +1,9 @@
+pub mod encoding;
+
+pub use encoding::{
+    CandidateScore, DetectionConfidence, DetectionOutcome, LegacyCandidate, detect_and_decode,
+};
+
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -240,6 +246,8 @@ impl Drop for Baseline {
 pub struct FileSession {
     path: Option<PathBuf>,
     encoding: Encoding,
+    detected_legacy: Option<LegacyCandidate>,
+    confidence: DetectionConfidence,
     newline: &'static str,
     readonly: bool,
     baseline: Option<Baseline>,
@@ -256,6 +264,8 @@ impl FileSession {
         Self {
             path: None,
             encoding: Encoding::Utf8,
+            detected_legacy: None,
+            confidence: DetectionConfidence::Definitive,
             newline: "\r\n",
             readonly: false,
             baseline: None,
@@ -268,6 +278,8 @@ impl FileSession {
         Self {
             path: self.path.clone(),
             encoding: self.encoding,
+            detected_legacy: self.detected_legacy,
+            confidence: self.confidence,
             newline: self.newline,
             readonly: self.readonly,
             baseline: self.baseline.take(),
@@ -289,11 +301,33 @@ impl FileSession {
     pub fn encoding(&self) -> Encoding {
         self.encoding
     }
+    /// Human-readable name of the detected encoding, including read-only legacy
+    /// encodings (e.g. `"Shift_JIS"`, `"Big5"`, `"GB18030"`, `"Windows-1252"`).
+    pub fn detected_encoding_name(&self) -> &'static str {
+        self.detected_legacy
+            .map_or_else(|| encoding::encoding_label(self.encoding), |c| c.label())
+    }
+    pub fn detected_legacy(&self) -> Option<LegacyCandidate> {
+        self.detected_legacy
+    }
+    pub fn detection_confidence(&self) -> DetectionConfidence {
+        self.confidence
+    }
     pub fn is_read_only(&self) -> bool {
         self.readonly
     }
     pub fn preferred_newline(&self) -> &str {
         self.newline
+    }
+
+    /// Reopen the file on disk using an explicit user-selected [`Encoding`].
+    /// On any failure (including strict decode or round-trip error), the current
+    /// session and original disk file remain untouched.
+    pub fn reload_with_encoding(&self, encoding: Encoding) -> io::Result<LoadedDocument> {
+        let path = self.path.as_ref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "document has no original file")
+        })?;
+        open_with_encoding(path, encoding)
     }
 
     pub fn save_snapshot(&mut self, snapshot: &Snapshot) -> io::Result<()> {
@@ -357,6 +391,8 @@ impl FileSession {
         }
         self.save_to(snapshot, &path, false, Encoding::Utf8)?;
         self.encoding = Encoding::Utf8;
+        self.detected_legacy = None;
+        self.confidence = DetectionConfidence::Definitive;
         Ok(())
     }
 
@@ -520,7 +556,7 @@ pub fn load(path: impl AsRef<Path>) -> io::Result<LoadedDocument> {
         if !unchanged(&stamp, &file_stamp(&file)?) {
             return Err(conflict());
         }
-        let mut prefix = vec![0; (stamp.len as usize).min(PREVIEW_LIMIT)];
+        let mut prefix = vec![0; stamp.len.min(PREVIEW_LIMIT as u64) as usize];
         file.read_exact(&mut prefix)?;
         let bom = prefix.starts_with(&[0xef, 0xbb, 0xbf]);
         let offset = if bom { 3 } else { 0 };
@@ -546,6 +582,8 @@ pub fn load(path: impl AsRef<Path>) -> io::Result<LoadedDocument> {
                     } else {
                         Encoding::Utf8
                     },
+                    detected_legacy: None,
+                    confidence: DetectionConfidence::Definitive,
                     newline,
                     readonly,
                     baseline: Some(baseline),
@@ -553,15 +591,17 @@ pub fn load(path: impl AsRef<Path>) -> io::Result<LoadedDocument> {
                 warning: readonly.then(|| "只读或硬链接文件".to_owned()),
             });
         }
-        let (text, encoding, _) = decode(&prefix);
+        let outcome = encoding::detect_and_decode(&prefix);
         let source = Arc::new(DiskSource::new(file, stamp, 0));
         let baseline = Baseline::scanning(source);
         return Ok(LoadedDocument {
-            document: Document::new(&text),
+            document: Document::new(&outcome.text),
             file: FileSession {
                 path: Some(path),
-                encoding,
-                newline: newline_style(&text),
+                encoding: outcome.encoding,
+                detected_legacy: outcome.detected_legacy,
+                confidence: outcome.confidence,
+                newline: newline_style(&outcome.text),
                 readonly: true,
                 baseline: Some(baseline),
             },
@@ -573,22 +613,25 @@ pub fn load(path: impl AsRef<Path>) -> io::Result<LoadedDocument> {
     if !unchanged(&stamp, &file_stamp(&file)?) {
         return Err(conflict());
     }
-    let (text, encoding, uncertain) = decode(&bytes);
-    let readonly = uncertain || stamp.readonly || stamp.links != 1;
-    let warning = if uncertain {
-        Some("文件编码可疑，已进入只读预览".into())
-    } else if readonly {
+    let outcome = encoding::detect_and_decode(&bytes);
+    let os_readonly = stamp.readonly || stamp.links != 1;
+    let readonly = outcome.read_only || os_readonly;
+    let warning = if let Some(w) = outcome.warning {
+        Some(w)
+    } else if os_readonly {
         Some("只读或硬链接文件".into())
     } else {
         None
     };
     let baseline = Baseline::known(stamp, blake3::hash(&bytes));
     Ok(LoadedDocument {
-        document: Document::new(&text),
+        document: Document::new(&outcome.text),
         file: FileSession {
             path: Some(path),
-            encoding,
-            newline: newline_style(&text),
+            encoding: outcome.encoding,
+            detected_legacy: outcome.detected_legacy,
+            confidence: outcome.confidence,
+            newline: newline_style(&outcome.text),
             readonly,
             baseline: Some(baseline),
         },
@@ -596,104 +639,97 @@ pub fn load(path: impl AsRef<Path>) -> io::Result<LoadedDocument> {
     })
 }
 
-fn decode_utf16(bytes: &[u8], little: bool) -> Option<String> {
-    if !bytes.len().is_multiple_of(2) {
-        return None;
-    }
-    let words: Vec<u16> = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| {
-            if little {
-                u16::from_le_bytes([pair[0], pair[1]])
-            } else {
-                u16::from_be_bytes([pair[0], pair[1]])
+/// Open a file using an explicit caller-selected [`Encoding`].
+///
+/// Fails with [`io::ErrorKind::InvalidData`] if the on-disk bytes cannot
+/// strictly decode and round-trip under `encoding`, leaving disk bytes untouched.
+pub fn open_with_encoding(
+    path: impl AsRef<Path>,
+    encoding: Encoding,
+) -> io::Result<LoadedDocument> {
+    let path = absolute_destination(path.as_ref())?;
+    let mut file = open_regular(&path)?;
+    let stamp = file_stamp(&file)?;
+    if stamp.len >= LARGE_THRESHOLD {
+        if !matches!(encoding, Encoding::Utf8 | Encoding::Utf8Bom) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "超大文件仅支持 UTF-8 / UTF-8 BOM 编码打开",
+            ));
+        }
+        file = open_stable(&path)?;
+        if !unchanged(&stamp, &file_stamp(&file)?) {
+            return Err(conflict());
+        }
+        let mut prefix = vec![0; stamp.len.min(PREVIEW_LIMIT as u64) as usize];
+        file.read_exact(&mut prefix)?;
+        let offset = match encoding {
+            Encoding::Utf8Bom => {
+                if !prefix.starts_with(&[0xef, 0xbb, 0xbf]) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "文件缺少 UTF-8 BOM 头",
+                    ));
+                }
+                3
             }
-        })
-        .collect();
-    String::from_utf16(&words).ok()
-}
-
-fn decode(bytes: &[u8]) -> (String, Encoding, bool) {
-    if let Some(rest) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
-        return match std::str::from_utf8(rest) {
-            Ok(text) => (text.to_owned(), Encoding::Utf8Bom, false),
-            Err(_) => (
-                String::from_utf8_lossy(rest).into_owned(),
-                Encoding::Utf8Bom,
-                true,
-            ),
+            Encoding::Utf8 => 0,
+            _ => unreachable!(),
         };
-    }
-    for (bom, little, encoding) in [
-        ([0xff, 0xfe], true, Encoding::Utf16LeBom),
-        ([0xfe, 0xff], false, Encoding::Utf16BeBom),
-    ] {
-        if let Some(rest) = bytes.strip_prefix(&bom) {
-            return match decode_utf16(rest, little) {
-                Some(text) => (text, encoding, false),
-                None => (String::from_utf8_lossy(rest).into_owned(), encoding, true),
-            };
-        }
-    }
-    let pairs = bytes.len() / 2;
-    if pairs > 0 && bytes.len().is_multiple_of(2) {
-        let odd_zero = bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .filter(|p| p[1] == 0 && p[0] != 0)
-            .count();
-        let even_zero = bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .filter(|p| p[0] == 0 && p[1] != 0)
-            .count();
-        for (count, little, encoding) in [
-            (odd_zero, true, Encoding::Utf16Le),
-            (even_zero, false, Encoding::Utf16Be),
-        ] {
-            if count * 3 >= pairs
-                && let Some(text) = decode_utf16(bytes, little)
-            {
-                return (text, encoding, false);
+        let utf8_prefix = match std::str::from_utf8(&prefix[offset..]) {
+            Ok(s) => Some(s),
+            Err(error) if error.error_len().is_none() => {
+                std::str::from_utf8(&prefix[offset..offset + error.valid_up_to()]).ok()
             }
-        }
+            Err(_) => None,
+        };
+        let Some(text) = utf8_prefix.filter(|text| !text.contains('\0')) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "大文件首段不是有效的 UTF-8 编码",
+            ));
+        };
+        let newline = newline_style(text);
+        let source = Arc::new(DiskSource::new(file, stamp, offset as u64));
+        let document = Document::from_large(source.clone())?;
+        let readonly = source.stamp.readonly || source.stamp.links != 1;
+        let baseline = Baseline::scanning(source);
+        return Ok(LoadedDocument {
+            document,
+            file: FileSession {
+                path: Some(path),
+                encoding,
+                detected_legacy: None,
+                confidence: DetectionConfidence::Definitive,
+                newline,
+                readonly,
+                baseline: Some(baseline),
+            },
+            warning: readonly.then(|| "只读或硬链接文件".to_owned()),
+        });
     }
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        return (text.to_owned(), Encoding::Utf8, text.contains('\0'));
+
+    let mut bytes = Vec::with_capacity(stamp.len as usize);
+    file.read_to_end(&mut bytes)?;
+    if !unchanged(&stamp, &file_stamp(&file)?) {
+        return Err(conflict());
     }
-    let (text, _, errors) = GBK.decode(bytes);
-    let (encoded, _, encode_errors) = GBK.encode(&text);
-    // Require >= 2 standard GB2312 common Hanzi byte pairs (`0xB0..=0xF7`, `0xA1..=0xFE`)
-    // in addition to lossless GBK roundtrip so Shift_JIS (`0x81..=0x9F`) files are not
-    // misclassified as writable GBK.
-    let mut gb2312_hanzi = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b0 = bytes[i];
-        if b0 < 0x80 {
-            i += 1;
-        } else if i + 1 < bytes.len() {
-            let b1 = bytes[i + 1];
-            if (0xB0..=0xF7).contains(&b0) && (0xA1..=0xFE).contains(&b1) {
-                gb2312_hanzi += 1;
-            }
-            i += 2;
-        } else {
-            break;
-        }
-    }
-    if !errors && !encode_errors && encoded.as_ref() == bytes && gb2312_hanzi >= 2 {
-        return (text.into_owned(), Encoding::Gbk, false);
-    }
-    (
-        String::from_utf8_lossy(bytes).into_owned(),
-        Encoding::Utf8,
-        true,
-    )
+    let text = encoding::decode_strict(&bytes, encoding)?;
+    let readonly = stamp.readonly || stamp.links != 1;
+    let baseline = Baseline::known(stamp, blake3::hash(&bytes));
+    Ok(LoadedDocument {
+        document: Document::new(&text),
+        file: FileSession {
+            path: Some(path),
+            encoding,
+            detected_legacy: (encoding == Encoding::Gbk).then_some(LegacyCandidate::Gbk),
+            confidence: DetectionConfidence::Definitive,
+            newline: newline_style(&text),
+            readonly,
+            baseline: Some(baseline),
+        },
+        warning: readonly.then(|| "只读或硬链接文件".to_owned()),
+    })
 }
 
 struct EncodedWriter<'a> {
@@ -738,8 +774,10 @@ impl<'a> EncodedWriter<'a> {
                         "new character cannot be encoded in GBK",
                     ));
                 }
-                // encoding_rs's GBK encoder covers GB18030; verify reversibility.
-                let (decoded, _, errors) = GBK.decode(&encoded);
+                // Verify strict reversibility without BOM sniffing (so GBK sequences
+                // starting with `0xEF 0xBB 0xBF` such as `锘开` at a chunk edge never
+                // falsely trigger UTF-8 BOM detection).
+                let (decoded, errors) = GBK.decode_without_bom_handling(&encoded);
                 if errors || decoded != text {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,

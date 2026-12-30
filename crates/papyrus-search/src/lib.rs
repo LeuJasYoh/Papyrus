@@ -552,10 +552,10 @@ fn skip_frontmatter(text: &str) -> &str {
     let start = if text.starts_with('\u{feff}') { 3 } else { 0 };
     let rest = &text[start..];
     let Some(first_end) = rest.find('\n') else {
-        return text;
+        return rest;
     };
     if rest[..first_end].trim_end() != "---" {
-        return text;
+        return rest;
     }
     let mut offset = first_end + 1;
     while offset < rest.len() {
@@ -575,7 +575,7 @@ fn skip_frontmatter(text: &str) -> &str {
         }
         offset = line_end + 1;
     }
-    text
+    rest
 }
 
 fn first_heading(text: &str) -> Option<String> {
@@ -1200,6 +1200,24 @@ mod tests {
         let results = index.quick_open("中文", 10);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].title, "Real Title");
+    }
+
+    #[test]
+    fn feff_at_start_does_not_break_heading_and_body_feff_is_preserved() {
+        let mut index = SearchIndex::new();
+        let text = "\u{feff}# 带BOM标题\n\n正文\u{feff}保留字\n";
+        index.upsert("bom_note.md", text);
+        let qo = index.quick_open("带BOM标题", 5);
+        assert_eq!(qo.len(), 1);
+        assert_eq!(qo[0].title, "带BOM标题");
+        assert_eq!(index.text("bom_note.md"), Some(text));
+        let hits = index.search("正文\u{feff}保留字", 5);
+        assert_eq!(hits.len(), 1);
+        let m = &hits[0].matches[0];
+        assert_eq!(
+            &text[m.byte_start as usize..(m.byte_start + m.byte_length) as usize],
+            "正文\u{feff}保留字"
+        );
     }
 
     #[test]

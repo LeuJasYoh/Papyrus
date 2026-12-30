@@ -138,7 +138,7 @@ fn read_indexable_text(
     is_markdown: bool,
     max_file_bytes: usize,
 ) -> Result<(ScannedContent, bool), io::Error> {
-    if len as usize > max_file_bytes {
+    if len > max_file_bytes as u64 {
         return Ok((ScannedContent::PathOnly, true));
     }
     let bytes = fs::read(path)?;
