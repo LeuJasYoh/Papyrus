@@ -12,6 +12,7 @@ papyrus-typeset = { path = "../papyrus-typeset" }
 image.workspace = true
 flate2 = "1.1.11"
 crc32fast = "1.5.6"
+roxmltree = "0.21.3"
 ttf-parser = "0.25.1"
 subsetter = "0.2.6"
 rustybuzz = "0.20.1"

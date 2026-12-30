@@ -23,6 +23,13 @@ pub(crate) struct PreparedPandoc {
     pub(crate) markdown: String,
     pub(crate) asset_dir: Option<tempfile::TempDir>,
     pub(crate) docx_equations: Vec<crate::docx_polish::DocxEquationBlock>,
+    pub(crate) eq_sentinel_prefix: String,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ContainerFrame {
+    BlockQuote,
+    ListItem { indent_spaces: usize },
 }
 
 struct AssetSink<'a> {
@@ -118,6 +125,7 @@ pub(crate) fn prepare_markdown(
             .collect();
 
     let first_h1 = find_first_h1_text(&raw_events);
+    let doc_labels = papyrus_markdown::equations::collect_document_labels(source, options, dialect);
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     let mut docx_equations: Vec<crate::docx_polish::DocxEquationBlock> = Vec::new();
     let eq_sentinel_prefix = unique_eq_sentinel_prefix(source);
@@ -129,6 +137,11 @@ pub(crate) fn prepare_markdown(
     let mut metadata_depth = 0usize;
     let mut link_depth = 0usize;
     let mut image_depth = 0usize;
+    let mut table_depth = 0usize;
+    let mut footnote_depth = 0usize;
+    let mut heading_depth = 0usize;
+    let mut inline_span_depth = 0usize;
+    let mut container_stack: Vec<ContainerFrame> = Vec::new();
 
     while idx < raw_events.len() {
         let (ref event, ref range) = raw_events[idx];
@@ -158,10 +171,68 @@ pub(crate) fn prepare_markdown(
                 link_depth = link_depth.saturating_sub(1);
                 idx += 1;
             }
-            Event::Start(Tag::BlockQuote(Some(kind))) => {
-                if let Some(alert_edit) = rewrite_gfm_alert_header(source, range.clone(), *kind) {
+            Event::Start(Tag::Heading { .. }) => {
+                heading_depth += 1;
+                idx += 1;
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                heading_depth = heading_depth.saturating_sub(1);
+                idx += 1;
+            }
+            Event::Start(Tag::FootnoteDefinition(_)) => {
+                footnote_depth += 1;
+                idx += 1;
+            }
+            Event::End(TagEnd::FootnoteDefinition) => {
+                footnote_depth = footnote_depth.saturating_sub(1);
+                idx += 1;
+            }
+            Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough) => {
+                inline_span_depth += 1;
+                idx += 1;
+            }
+            Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough) => {
+                inline_span_depth = inline_span_depth.saturating_sub(1);
+                idx += 1;
+            }
+            Event::Start(Tag::BlockQuote(kind_opt)) => {
+                container_stack.push(ContainerFrame::BlockQuote);
+                if let Some(kind) = kind_opt
+                    && let Some(alert_edit) = rewrite_gfm_alert_header(source, range.clone(), *kind)
+                {
                     edits.push(alert_edit);
                 }
+                idx += 1;
+            }
+            Event::End(TagEnd::BlockQuote(_)) => {
+                if let Some(pos) = container_stack
+                    .iter()
+                    .rposition(|f| matches!(f, ContainerFrame::BlockQuote))
+                {
+                    container_stack.remove(pos);
+                }
+                idx += 1;
+            }
+            Event::Start(Tag::Item) => {
+                let indent_spaces = compute_list_item_indent(source, range.start, &container_stack);
+                container_stack.push(ContainerFrame::ListItem { indent_spaces });
+                idx += 1;
+            }
+            Event::End(TagEnd::Item) => {
+                if let Some(pos) = container_stack
+                    .iter()
+                    .rposition(|f| matches!(f, ContainerFrame::ListItem { .. }))
+                {
+                    container_stack.remove(pos);
+                }
+                idx += 1;
+            }
+            Event::Start(Tag::Table(_)) => {
+                table_depth += 1;
+                idx += 1;
+            }
+            Event::End(TagEnd::Table) => {
+                table_depth = table_depth.saturating_sub(1);
                 idx += 1;
             }
             Event::Start(Tag::Paragraph) => {
@@ -225,16 +296,27 @@ pub(crate) fn prepare_markdown(
                         crate::rich::Kind::Display => {
                             if papyrus_markdown::macro_only_names(&body).is_some() {
                                 edits.push((block_range, String::new()));
-                            } else if let Some(replacement) = format_math_for_pandoc(
-                                &body,
-                                true,
-                                target_format,
-                                &prefix,
-                                &mut assets,
-                                &eq_sentinel_prefix,
-                                &mut docx_equations,
-                            ) {
-                                edits.push((block_range, replacement));
+                            } else {
+                                let min_start = edits.last().map_or(0, |e| e.0.end);
+                                let compact_inline = table_depth > 0
+                                    || footnote_depth > 0
+                                    || heading_depth > 0
+                                    || inline_span_depth > 0
+                                    || link_depth > 0;
+                                if let Some(edit) = format_display_math_edit(
+                                    source,
+                                    block_range,
+                                    &body,
+                                    target_format,
+                                    &container_stack,
+                                    compact_inline,
+                                    min_start,
+                                    &mut assets,
+                                    &eq_sentinel_prefix,
+                                    &mut docx_equations,
+                                ) {
+                                    edits.push(edit);
+                                }
                             }
                         }
                         _ => {}
@@ -258,32 +340,33 @@ pub(crate) fn prepare_markdown(
                 if papyrus_markdown::macro_only_names(expanded).is_some() {
                     edits.push((range.clone(), String::new()));
                 } else {
-                    let prefix = line_container_prefix(source, range.start);
-                    if let Some(replacement) = format_math_for_pandoc(
+                    let min_start = edits.last().map_or(0, |e| e.0.end);
+                    let compact_inline = table_depth > 0
+                        || footnote_depth > 0
+                        || heading_depth > 0
+                        || inline_span_depth > 0
+                        || link_depth > 0;
+                    if let Some(edit) = format_display_math_edit(
+                        source,
+                        range.clone(),
                         expanded,
-                        true,
                         target_format,
-                        &prefix,
+                        &container_stack,
+                        compact_inline,
+                        min_start,
                         &mut assets,
                         &eq_sentinel_prefix,
                         &mut docx_equations,
                     ) {
-                        edits.push((range.clone(), replacement));
+                        edits.push(edit);
                     }
                 }
                 idx += 1;
             }
             Event::InlineMath(expanded) if code_depth == 0 && metadata_depth == 0 => {
                 if dialect.enable_inline_math
-                    && let Some(replacement) = format_math_for_pandoc(
-                        expanded,
-                        false,
-                        target_format,
-                        "",
-                        &mut assets,
-                        &eq_sentinel_prefix,
-                        &mut docx_equations,
-                    )
+                    && let Some(replacement) =
+                        format_inline_math_for_pandoc(expanded, target_format, &mut assets)
                 {
                     edits.push((range.clone(), replacement));
                 }
@@ -434,11 +517,26 @@ pub(crate) fn prepare_markdown(
                         break;
                     }
                 }
-                if let Some(raw_slice) = source.get(run_start..run_end)
-                    && let Some(rewritten) =
-                        rewrite_prose_extensions(raw_slice, dialect, link_depth > 0)
+                let min_start = edits.last().map_or(0, |e| e.0.end);
+                let eff_start = run_start.max(min_start);
+                if eff_start < run_end
+                    && let Some(raw_slice) = source.get(eff_start..run_end)
                 {
-                    edits.push((run_start..run_end, rewritten));
+                    let mut current = std::borrow::Cow::Borrowed(raw_slice);
+                    if let Some(rewritten) =
+                        rewrite_prose_extensions(&current, dialect, link_depth > 0)
+                    {
+                        current = std::borrow::Cow::Owned(rewritten);
+                    }
+                    if let Some(resolved) = papyrus_markdown::equations::resolve_prose_equation_refs(
+                        &current,
+                        &doc_labels,
+                    ) {
+                        current = std::borrow::Cow::Owned(resolved);
+                    }
+                    if let std::borrow::Cow::Owned(final_text) = current {
+                        edits.push((eff_start..run_end, final_text));
+                    }
                 }
                 idx = run_end_idx + 1;
             }
@@ -449,19 +547,282 @@ pub(crate) fn prepare_markdown(
     }
 
     let markdown = apply_non_overlapping_edits(source, edits);
+    let eq_sentinel_prefix = if docx_equations.is_empty() {
+        String::new()
+    } else {
+        eq_sentinel_prefix
+    };
     Ok(PreparedPandoc {
         markdown,
         asset_dir: assets.into_dir(),
         docx_equations,
+        eq_sentinel_prefix,
     })
 }
 
+/// Generate a deterministic, collision-free per-export ASCII alphanumeric sentinel prefix
+/// that is guaranteed never to appear anywhere in `source`.
 fn unique_eq_sentinel_prefix(source: &str) -> String {
-    let mut prefix = String::from("PAPYRUSEQBLOCK");
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in source.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let mut prefix = format!("PAPYRUSEQTOK{:012X}M", hash & 0xFFFF_FFFF_FFFF);
     while source.contains(&prefix) {
-        prefix.push('X');
+        prefix.push('Z');
     }
     prefix
+}
+
+/// Compute the CommonMark continuation indentation (in spaces) contributed by the list item
+/// starting at `item_start`, relative to any enclosing `container_stack` frames.
+fn compute_list_item_indent(
+    source: &str,
+    item_start: usize,
+    outer_stack: &[ContainerFrame],
+) -> usize {
+    let line_start = source[..item_start].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = source[item_start..]
+        .find('\n')
+        .map_or(source.len(), |d| item_start + d);
+    let line = source[line_start..line_end].trim_end_matches('\r');
+    let bytes = line.as_bytes();
+
+    // Skip blockquote `>` prefixes already accounted for by outer BlockQuote frames.
+    let outer_bqs = outer_stack
+        .iter()
+        .filter(|f| matches!(f, ContainerFrame::BlockQuote))
+        .count();
+    let mut pos = 0usize;
+    let mut skipped_bqs = 0usize;
+    while skipped_bqs < outer_bqs && pos < bytes.len() {
+        while pos < bytes.len() && bytes[pos] == b' ' {
+            pos += 1;
+        }
+        if bytes.get(pos) == Some(&b'>') {
+            pos += 1;
+            if bytes.get(pos) == Some(&b' ') {
+                pos += 1;
+            }
+            skipped_bqs += 1;
+        } else {
+            break;
+        }
+    }
+
+    // Count spaces already accounted for by outer ListItem frames after the last BlockQuote.
+    let last_bq = outer_stack
+        .iter()
+        .rposition(|f| matches!(f, ContainerFrame::BlockQuote));
+    let tail_frames = match last_bq {
+        Some(idx) => &outer_stack[idx + 1..],
+        None => outer_stack,
+    };
+    let outer_list_cols: usize = tail_frames
+        .iter()
+        .map(|f| match *f {
+            ContainerFrame::ListItem { indent_spaces } => indent_spaces,
+            ContainerFrame::BlockQuote => 0,
+        })
+        .sum();
+
+    let mut cols_from_segment = 0usize;
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        cols_from_segment += if bytes[pos] == b'\t' { 4 } else { 1 };
+        pos += 1;
+    }
+
+    // Parse unordered (`-`, `*`, `+`) or ordered (`123.` / `123)`) marker.
+    let marker_len = if pos < bytes.len() && matches!(bytes[pos], b'-' | b'*' | b'+') {
+        pos += 1;
+        1usize
+    } else {
+        let d_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        if pos > d_start && pos < bytes.len() && matches!(bytes[pos], b'.' | b')') {
+            pos += 1;
+            pos - d_start
+        } else {
+            return 2;
+        }
+    };
+
+    let mut after_spaces = 0usize;
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        after_spaces += if bytes[pos] == b'\t' { 4 } else { 1 };
+        pos += 1;
+    }
+    let content_spaces = if pos >= bytes.len() || after_spaces >= 5 {
+        1
+    } else {
+        after_spaces.max(1)
+    };
+    let total_cols = cols_from_segment + marker_len + content_spaces;
+    total_cols.saturating_sub(outer_list_cols).clamp(2, 8)
+}
+
+fn container_prefixes(stack: &[ContainerFrame]) -> (String, String) {
+    let mut cont = String::new();
+    for frame in stack {
+        match *frame {
+            ContainerFrame::BlockQuote => cont.push_str("> "),
+            ContainerFrame::ListItem { indent_spaces } => {
+                for _ in 0..indent_spaces {
+                    cont.push(' ');
+                }
+            }
+        }
+    }
+    let last_bq = stack
+        .iter()
+        .rposition(|f| matches!(f, ContainerFrame::BlockQuote));
+    let mut blank = String::new();
+    if let Some(end_idx) = last_bq {
+        for frame in &stack[..=end_idx] {
+            match *frame {
+                ContainerFrame::BlockQuote => blank.push_str("> "),
+                ContainerFrame::ListItem { indent_spaces } => {
+                    for _ in 0..indent_spaces {
+                        blank.push(' ');
+                    }
+                }
+            }
+        }
+    }
+    (cont, blank)
+}
+
+fn is_blank_container_line(line: &str) -> bool {
+    line.bytes()
+        .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'>'))
+}
+
+/// Returns `true` when `before_on_line` consists solely of optional blockquote/indent
+/// prefixes followed by a bare list marker (`- `, `* `, `+ `, `1. `, `1) `, etc.)
+/// with no prose before the equation.
+fn is_bare_list_marker_line(before_on_line: &str) -> bool {
+    let bytes = before_on_line.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'>') {
+        pos += 1;
+    }
+    if pos >= bytes.len() {
+        return false;
+    }
+    if matches!(bytes[pos], b'-' | b'*' | b'+') {
+        pos += 1;
+    } else {
+        let d_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        if pos == d_start || pos >= bytes.len() || !matches!(bytes[pos], b'.' | b')') {
+            return false;
+        }
+        pos += 1;
+    }
+    pos < bytes.len() && bytes[pos..].iter().all(|b| matches!(b, b' ' | b'\t'))
+}
+
+/// Splice a multi-line block replacement (`lines`) into `source` at `range`, guaranteeing
+/// blank-line isolation from surrounding prose, list items, and blockquotes without ever
+/// duplicating container prefixes (`> ` / list indent) or overlapping prior edits.
+fn splice_block_edit(
+    source: &str,
+    range: Range<usize>,
+    lines: &[String],
+    stack: &[ContainerFrame],
+    min_start: usize,
+) -> (Range<usize>, String) {
+    let (cont_prefix, blank_line) = container_prefixes(stack);
+    let mut block_body = String::new();
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            block_body.push('\n');
+        }
+        if line.is_empty() {
+            block_body.push_str(&blank_line);
+        } else {
+            block_body.push_str(&cont_prefix);
+            block_body.push_str(line);
+        }
+    }
+
+    let line_start = source[..range.start].rfind('\n').map_or(0, |i| i + 1);
+    let before_on_line = &source[line_start..range.start];
+    let (edit_start, leading) =
+        if is_blank_container_line(before_on_line) && line_start >= min_start {
+            let prev_non_blank = if line_start == 0 {
+                false
+            } else {
+                let prev_end = line_start - 1;
+                let prev_start = source[..prev_end].rfind('\n').map_or(0, |i| i + 1);
+                !is_blank_container_line(&source[prev_start..prev_end])
+            };
+            let lead = if prev_non_blank {
+                format!("{blank_line}\n")
+            } else {
+                String::new()
+            };
+            (line_start, lead)
+        } else if is_bare_list_marker_line(before_on_line) {
+            // Under CommonMark §5.2, a blank line after `- ` creates an empty orphan bullet;
+            // emit a single newline so the first block stays directly inside this list item.
+            (range.start, "\n".to_owned())
+        } else {
+            (range.start, format!("\n{blank_line}\n"))
+        };
+
+    let range_ends_with_nl = source[..range.end].ends_with('\n');
+    let after = &source[range.end..];
+    let (edit_end, trailing) = if range_ends_with_nl {
+        let trail = if after.is_empty() {
+            "\n".to_owned()
+        } else {
+            let next_line_end = after.find('\n').unwrap_or(after.len());
+            if is_blank_container_line(&after[..next_line_end]) {
+                "\n".to_owned()
+            } else {
+                format!("\n{blank_line}\n")
+            }
+        };
+        (range.end, trail)
+    } else {
+        let rest_of_line_end = after.find('\n').unwrap_or(after.len());
+        let rest_of_line = &after[..rest_of_line_end];
+        if rest_of_line.trim().is_empty() {
+            let trail = if rest_of_line_end == after.len() {
+                String::new()
+            } else {
+                let after_nl = &after[rest_of_line_end + 1..];
+                if after_nl.is_empty() {
+                    String::new()
+                } else {
+                    let next_line_end = after_nl.find('\n').unwrap_or(after_nl.len());
+                    if is_blank_container_line(&after_nl[..next_line_end]) {
+                        String::new()
+                    } else {
+                        format!("\n{blank_line}")
+                    }
+                }
+            };
+            (range.end, trail)
+        } else {
+            // Consume horizontal spaces immediately after `range.end` so extra spaces cannot
+            // push trailing prose past 4 spaces into an indented code block inside list items.
+            let ws_len = rest_of_line.len() - rest_of_line.trim_start_matches([' ', '\t']).len();
+            (range.end + ws_len, format!("\n{blank_line}\n{cont_prefix}"))
+        }
+    };
+
+    let mut replacement = String::with_capacity(leading.len() + block_body.len() + trailing.len());
+    replacement.push_str(&leading);
+    replacement.push_str(&block_body);
+    replacement.push_str(&trailing);
+    (edit_start..edit_end, replacement)
 }
 
 fn find_matching_end(
@@ -627,142 +988,203 @@ fn estimate_latex_math_width_dxa(latex: &str) -> f32 {
     (units * 220.0).max(240.0)
 }
 
-/// Convert math expressions into Pandoc-native `$`/`$$` (preserving Word OMML and
-/// LaTeX editability), rewriting `\def` macro prefixes into `\providecommand` and
-/// falling back ONLY Pandoc-unsupported commands (e.g. mhchem `\ce`/`\pu`) to RaTeX PNG.
-#[allow(clippy::too_many_arguments)]
-fn format_math_for_pandoc(
+/// Convert inline math into Pandoc-native `$...$` (or selective RaTeX PNG fallback
+/// for Pandoc-unsupported commands such as mhchem `\ce`/`\pu`).
+fn format_inline_math_for_pandoc(
     expanded: &str,
-    display: bool,
     target_format: &str,
-    prefix: &str,
     assets: &mut AssetSink<'_>,
-    eq_sentinel_prefix: &str,
-    docx_equations: &mut Vec<crate::docx_polish::DocxEquationBlock>,
 ) -> Option<String> {
     let cleaned = rewrite_def_macros_to_providecommand(expanded);
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return Some(String::new());
     }
+    if target_format != "latex"
+        && needs_math_image_fallback(trimmed)
+        && let Some(rgba) = crate::rich::render(crate::rich::Kind::Inline, expanded, [25; 3])
+        && let Ok(name) = assets.write_png("math", &rgba)
+    {
+        return Some(format!("![]({name}){{height=1.2em}}"));
+    }
+    // Inline `$...$` in Pandoc must not start/end with whitespace or contain blank lines.
+    let one_line = trimmed.replace('\r', "").replace('\n', " ");
+    Some(format!("${}$", one_line.trim()))
+}
+
+/// Convert display math (`$$...$$` or fenced ` ```math `) into container-isolated
+/// Pandoc Markdown, emitting collision-free sentinel-delimited OMML slots for tagged
+/// DOCX equations across top-level paragraphs, lists, and blockquotes.
+#[allow(clippy::too_many_arguments)]
+fn format_display_math_edit(
+    source: &str,
+    range: Range<usize>,
+    expanded: &str,
+    target_format: &str,
+    container_stack: &[ContainerFrame],
+    in_table: bool,
+    min_start: usize,
+    assets: &mut AssetSink<'_>,
+    eq_sentinel_prefix: &str,
+    docx_equations: &mut Vec<crate::docx_polish::DocxEquationBlock>,
+) -> Option<(Range<usize>, String)> {
+    let cleaned = rewrite_def_macros_to_providecommand(expanded);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return Some((range, String::new()));
+    }
 
     if target_format != "latex" && needs_math_image_fallback(trimmed) {
-        let kind = if display {
-            crate::rich::Kind::Display
-        } else {
-            crate::rich::Kind::Inline
-        };
+        let kind = crate::rich::Kind::Display;
         if let Some(rgba) = crate::rich::render(kind, expanded, [25; 3])
             && let Ok(name) = assets.write_png("math", &rgba)
         {
-            return if display {
-                let logical_w = rgba.width() as f32 * kind.export_scale();
-                let attr = image_width_attr(logical_w, target_format);
-                Some(format!("{prefix}![]({name}){attr}"))
-            } else {
-                Some(format!("![]({name}){{height=1.2em}}"))
-            };
+            let logical_w = rgba.width() as f32 * kind.export_scale();
+            let attr = image_width_attr(logical_w, target_format);
+            let img = format!("![]({name}){attr}");
+            if in_table {
+                return Some((range, img));
+            }
+            return Some(splice_block_edit(
+                source,
+                range,
+                &[img],
+                container_stack,
+                min_start,
+            ));
         }
     }
 
-    if display {
-        if target_format == "docx" && prefix.is_empty() {
-            let (macros, body) = split_leading_providecommand(trimmed);
-            if let Some(tagged) = papyrus_markdown::equations::split_tagged_display_equation(body) {
-                let idx = docx_equations.len();
-                let start_marker = format!("{eq_sentinel_prefix}{idx}START");
-                let end_marker = format!("{eq_sentinel_prefix}{idx}END");
-                let macro_prefix = if macros.is_empty() {
-                    String::new()
-                } else {
-                    format!("{macros}\n")
-                };
-                let mut md = format!("{start_marker}\n\n");
-                let mut rows_meta = Vec::with_capacity(tagged.rows.len());
-                for row in &tagged.rows {
-                    if tagged.is_aligned
-                        && let Some((lhs, rhs)) = &row.aligned_split
-                    {
-                        let has_lhs = !lhs.is_empty();
-                        let has_rhs = !rhs.is_empty();
-                        if has_lhs {
-                            md.push_str(&format!("$$\n{macro_prefix}{lhs}\n$$\n\n"));
-                        }
-                        if has_rhs {
-                            md.push_str(&format!("$$\n{macro_prefix}{rhs}\n$$\n\n"));
-                        }
-                        rows_meta.push(crate::docx_polish::DocxEquationRowMeta {
-                            has_lhs,
-                            has_rhs,
-                            tag: row.tag.clone(),
-                            est_lhs_dxa: if has_lhs {
-                                estimate_latex_math_width_dxa(lhs)
-                            } else {
-                                0.0
-                            },
-                            est_rhs_dxa: if has_rhs {
-                                estimate_latex_math_width_dxa(rhs)
-                            } else {
-                                0.0
-                            },
-                        });
-                    } else {
-                        let row_tex = if row.latex.contains('&') && !row.latex.contains(r"\begin{")
-                        {
-                            format!("\\begin{{aligned}}\n{}\n\\end{{aligned}}", row.latex)
-                        } else {
-                            row.latex.clone()
-                        };
-                        md.push_str(&format!("$$\n{macro_prefix}{row_tex}\n$$\n\n"));
-                        rows_meta.push(crate::docx_polish::DocxEquationRowMeta {
-                            has_lhs: false,
-                            has_rhs: true,
-                            tag: row.tag.clone(),
-                            est_lhs_dxa: 0.0,
-                            est_rhs_dxa: estimate_latex_math_width_dxa(&row.latex),
-                        });
+    if in_table {
+        let one_line = trimmed.replace('\r', "").replace('\n', " ");
+        return Some((range, format!("$${}$$", one_line.trim())));
+    }
+
+    if target_format == "docx" {
+        let (macros, body) = split_leading_providecommand(trimmed);
+        if let Some(tagged) = papyrus_markdown::equations::split_tagged_display_equation(body) {
+            let idx = docx_equations.len();
+            let start_marker = format!("{eq_sentinel_prefix}{idx}START");
+            let end_marker = format!("{eq_sentinel_prefix}{idx}END");
+            let mut lines: Vec<String> = Vec::new();
+            lines.push(start_marker.clone());
+            lines.push(String::new());
+
+            let push_math_slot = |lines: &mut Vec<String>, slot_tex: &str| {
+                lines.push("$$".to_owned());
+                if !macros.is_empty() {
+                    for l in macros.lines() {
+                        lines.push(l.to_owned());
                     }
                 }
-                md.push_str(&end_marker);
-                docx_equations.push(crate::docx_polish::DocxEquationBlock {
-                    start_marker,
-                    end_marker,
-                    is_aligned: tagged.is_aligned,
-                    rows: rows_meta,
-                });
-                return Some(md);
+                for l in slot_tex.lines() {
+                    lines.push(l.to_owned());
+                }
+                lines.push("$$".to_owned());
+                lines.push(String::new());
+            };
+
+            let mut rows_meta = Vec::with_capacity(tagged.rows.len());
+            for row in &tagged.rows {
+                if tagged.is_aligned
+                    && let Some((lhs, rhs)) = &row.aligned_split
+                {
+                    let has_lhs = !lhs.is_empty();
+                    let has_rhs = !rhs.is_empty();
+                    if has_lhs {
+                        push_math_slot(&mut lines, lhs);
+                    }
+                    if has_rhs {
+                        push_math_slot(&mut lines, rhs);
+                    }
+                    rows_meta.push(crate::docx_polish::DocxEquationRowMeta {
+                        has_lhs,
+                        has_rhs,
+                        tag: row.tag.clone(),
+                        est_lhs_dxa: if has_lhs {
+                            estimate_latex_math_width_dxa(lhs)
+                        } else {
+                            0.0
+                        },
+                        est_rhs_dxa: if has_rhs {
+                            estimate_latex_math_width_dxa(rhs)
+                        } else {
+                            0.0
+                        },
+                        fallback_lhs: lhs.clone(),
+                        fallback_rhs: rhs.clone(),
+                    });
+                } else {
+                    let row_tex = if row.latex.contains('&') && !row.latex.contains(r"\begin{") {
+                        format!("\\begin{{aligned}}\n{}\n\\end{{aligned}}", row.latex)
+                    } else {
+                        row.latex.clone()
+                    };
+                    push_math_slot(&mut lines, &row_tex);
+                    rows_meta.push(crate::docx_polish::DocxEquationRowMeta {
+                        has_lhs: false,
+                        has_rhs: true,
+                        tag: row.tag.clone(),
+                        est_lhs_dxa: 0.0,
+                        est_rhs_dxa: estimate_latex_math_width_dxa(&row.latex),
+                        fallback_lhs: String::new(),
+                        fallback_rhs: row.latex.clone(),
+                    });
+                }
             }
+            lines.push(end_marker.clone());
+            docx_equations.push(crate::docx_polish::DocxEquationBlock {
+                start_marker,
+                end_marker,
+                is_aligned: tagged.is_aligned,
+                rows: rows_meta,
+            });
+            return Some(splice_block_edit(
+                source,
+                range,
+                &lines,
+                container_stack,
+                min_start,
+            ));
         }
-        if target_format == "latex" {
-            let clean_tex = prepare_display_math_for_latex(trimmed);
-            if let Some(raw_env) = clean_tex.strip_prefix("RAW_ENV:") {
-                return Some(raw_env.to_owned());
-            }
-            if prefix.is_empty() {
-                return Some(format!("$$\n{clean_tex}\n$$"));
-            }
-            let indented = clean_tex
-                .lines()
-                .map(|l| format!("{prefix}{l}"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            return Some(format!("{prefix}$$\n{indented}\n{prefix}$$"));
-        }
-        if prefix.is_empty() {
-            Some(format!("$$\n{trimmed}\n$$"))
-        } else {
-            let indented = trimmed
-                .lines()
-                .map(|l| format!("{prefix}{l}"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            Some(format!("{prefix}$$\n{indented}\n{prefix}$$"))
-        }
-    } else {
-        // Inline `$...$` in Pandoc must not start/end with whitespace or contain blank lines.
-        let one_line = trimmed.replace('\r', "").replace('\n', " ");
-        Some(format!("${}$", one_line.trim()))
     }
+
+    if target_format == "latex" {
+        let clean_tex = prepare_display_math_for_latex(trimmed);
+        if let Some(raw_env) = clean_tex.strip_prefix("RAW_ENV:") {
+            let lines: Vec<String> = raw_env.lines().map(str::to_owned).collect();
+            return Some(splice_block_edit(
+                source,
+                range,
+                &lines,
+                container_stack,
+                min_start,
+            ));
+        }
+        let mut lines = Vec::new();
+        lines.push("$$".to_owned());
+        lines.extend(clean_tex.lines().map(str::to_owned));
+        lines.push("$$".to_owned());
+        return Some(splice_block_edit(
+            source,
+            range,
+            &lines,
+            container_stack,
+            min_start,
+        ));
+    }
+
+    let mut lines = Vec::new();
+    lines.push("$$".to_owned());
+    lines.extend(trimmed.lines().map(str::to_owned));
+    lines.push("$$".to_owned());
+    Some(splice_block_edit(
+        source,
+        range,
+        &lines,
+        container_stack,
+        min_start,
+    ))
 }
 
 /// Prepare a display math block specifically for LaTeX output:
@@ -2015,5 +2437,165 @@ flowchart LR
             unwrapped.starts_with("RAW_ENV:\\providecommand{\\R}{\\mathbb{R}}\n\\begin{align}"),
             "standalone align must not be nested inside $$...$$: {unwrapped}"
         );
+    }
+
+    #[test]
+    fn docx_equation_isolation_preserves_surrounding_text_lists_and_blockquotes() {
+        let temp = tempfile::tempdir().unwrap();
+        let dialect = papyrus_config::DialectOptions {
+            enable_inline_math: true,
+            ..Default::default()
+        };
+
+        // Case 2: inline display math surrounded by prose on the same line
+        let prep_inline = prepare_markdown(
+            "前文保留 $$E=mc^2 \\tag{7}$$ 后文保留\n",
+            "docx",
+            None,
+            &dialect,
+            temp.path(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(prep_inline.docx_equations.len(), 1);
+        let eq = &prep_inline.docx_equations[0];
+        assert!(
+            prep_inline
+                .markdown
+                .contains(&format!("前文保留 \n\n{}\n\n", eq.start_marker))
+        );
+        assert!(
+            prep_inline
+                .markdown
+                .contains(&format!("\n\n{}\n\n后文保留", eq.end_marker))
+        );
+
+        // Case 4: list item with inline display math keeps list continuation indent
+        let prep_list = prepare_markdown(
+            "- 前文保留 $$x^2 \\tag{7}$$ 后文保留\n- 下一行\n",
+            "docx",
+            None,
+            &dialect,
+            temp.path(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(prep_list.docx_equations.len(), 1);
+        let eq_l = &prep_list.docx_equations[0];
+        assert!(
+            prep_list
+                .markdown
+                .contains(&format!("\n\n  {}\n\n", eq_l.start_marker))
+        );
+        assert!(prep_list.markdown.contains(&format!(
+            "\n\n  {}\n\n  后文保留\n- 下一行",
+            eq_l.end_marker
+        )));
+
+        // Case 4b: extra trailing spaces after inline display math must not become a code block,
+        // and trailing ==highlight== still rewrites cleanly without edit-range overlap.
+        let prep_spaces = prepare_markdown(
+            "- 前文 $$x^2 \\tag{7}$$     ==后文==\n- 下一行\n",
+            "docx",
+            None,
+            &papyrus_config::DialectOptions {
+                enable_inline_math: true,
+                enable_highlight: true,
+                ..Default::default()
+            },
+            temp.path(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(prep_spaces.docx_equations.len(), 1);
+        assert!(
+            prep_spaces
+                .markdown
+                .contains("\n\n  [后文]{.mark}\n- 下一行"),
+            "trailing spaces must be trimmed while preserving highlight: {}",
+            prep_spaces.markdown
+        );
+
+        // Case 4c: list item beginning immediately with a display equation must not emit
+        // a blank line after the bare `- ` marker (CommonMark §5.2 orphan bullet).
+        let prep_bare = prepare_markdown(
+            "- $$x^2 \\tag{7}$$\n- 下一行\n",
+            "docx",
+            None,
+            &dialect,
+            temp.path(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(prep_bare.docx_equations.len(), 1);
+        assert!(
+            prep_bare.markdown.starts_with(&format!(
+                "- \n  {}\n\n",
+                prep_bare.docx_equations[0].start_marker
+            )),
+            "bare list marker must not gain an empty blank line: {:?}",
+            prep_bare.markdown
+        );
+
+        // Footnotes, headings, bold, and links must stay on compact single-line branch (no sentinels).
+        let prep_compact = prepare_markdown(
+            concat!(
+                "# 标题 $$a=b \\tag{1}$$\n\n",
+                "**加粗 $$c=d \\tag{2}$$ 尾部**\n\n",
+                "[链接 $$e=f \\tag{3}$$](https://example.com)\n\n",
+                "正文[^fn1]\n\n",
+                "[^fn1]: 脚注公式 $$g=h \\tag{4}$$ 结束\n",
+            ),
+            "docx",
+            None,
+            &dialect,
+            temp.path(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            prep_compact.docx_equations.is_empty(),
+            "footnotes/headings/bold/links must not emit multiline sentinel blocks: {}",
+            prep_compact.markdown
+        );
+        assert!(prep_compact.eq_sentinel_prefix.is_empty());
+        assert!(prep_compact.markdown.contains("# 标题 $$a=b \\tag{1}$$"));
+        assert!(
+            prep_compact
+                .markdown
+                .contains("**加粗 $$c=d \\tag{2}$$ 尾部**")
+        );
+        assert!(
+            prep_compact
+                .markdown
+                .contains("[^fn1]: 脚注公式 $$g=h \\tag{4}$$ 结束")
+        );
+
+        // Case 6: multiline blockquote must NEVER double-emit `> >`
+        let prep_bq = prepare_markdown(
+            "> 前文保留\n> $$a^2+b^2=c^2 \\tag{8}$$\n> 后文保留\n",
+            "docx",
+            None,
+            &dialect,
+            temp.path(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(prep_bq.docx_equations.len(), 1);
+        assert!(
+            !prep_bq.markdown.contains("> >"),
+            "blockquote prefix must not duplicate: {}",
+            prep_bq.markdown
+        );
+        assert!(prep_bq.markdown.contains("> 前文保留\n> \n> "));
+        assert!(prep_bq.markdown.contains("\n> \n> 后文保留"));
+
+        // Collision safety: user text containing legacy or matching sentinel prefixes
+        let hostile = "PAPYRUSEQBLOCK0START\n\n$$x^2 \\tag{1}$$\n";
+        let prep_hostile =
+            prepare_markdown(hostile, "docx", None, &dialect, temp.path(), None).unwrap();
+        assert!(!prep_hostile.eq_sentinel_prefix.is_empty());
+        assert!(!hostile.contains(&prep_hostile.eq_sentinel_prefix));
+        assert!(prep_hostile.markdown.contains("PAPYRUSEQBLOCK0START"));
     }
 }

@@ -1518,6 +1518,84 @@ fn split_single_top_level_amp(row: &str) -> Option<(String, String)> {
     ))
 }
 
+/// Resolve all uniquely-defined document-scoped equation labels (`key -> number`)
+/// from `source` using the exact same parser and numbering pass as [`Equations`].
+/// Duplicated (ambiguous) labels are omitted so callers never resolve ambiguous references.
+pub fn collect_document_labels(
+    source: &str,
+    options: pulldown_cmark::Options,
+    dialect: &papyrus_config::DialectOptions,
+) -> HashMap<String, String> {
+    if !doc_has_eq_labels(source) {
+        return HashMap::new();
+    }
+    let normalized = crate::math_input::input(source, options, dialect);
+    let coalesce = dialect.enable_subscript || dialect.enable_superscript;
+    let mut equations = Equations::default();
+    for (idx, (ev, r)) in crate::math_input::literal_runs(
+        source,
+        pulldown_cmark::Parser::new_ext(&normalized, options).into_offset_iter(),
+        coalesce,
+    )
+    .enumerate()
+    {
+        let adapted = crate::math_input::adapt(source, dialect, ev, r.clone());
+        equations.observe_at(idx, &adapted, r.start as u64..r.end as u64);
+    }
+    equations
+        .labels
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|n| (k, n)))
+        .collect()
+}
+
+/// Replace bare `\eqref{key}` -> `(N)` and `\ref{key}` -> `N` in plain prose text
+/// using uniquely-defined `labels`. Escaped `\\` sequences and unknown/ambiguous
+/// keys are preserved verbatim. Returns `None` when nothing changed.
+pub fn resolve_prose_equation_refs(text: &str, labels: &HashMap<String, String>) -> Option<String> {
+    if labels.is_empty() || (!text.contains(r"\eqref{") && !text.contains(r"\ref{")) {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut changed = false;
+    while let Some((before, after_bs)) = rest.split_once('\\') {
+        out.push_str(before);
+        if let Some(stripped) = after_bs.strip_prefix('\\') {
+            out.push_str(r"\\");
+            rest = stripped;
+            continue;
+        }
+        let parsed = after_bs
+            .strip_prefix("eqref{")
+            .map(|b| (true, b))
+            .or_else(|| after_bs.strip_prefix("ref{").map(|b| (false, b)));
+        if let Some((is_eqref, body)) = parsed
+            && let Some((key, tail)) = body.split_once('}')
+            && is_valid_key(key)
+            && let Some(num) = labels.get(key)
+        {
+            if is_eqref {
+                out.push('(');
+                out.push_str(num);
+                out.push(')');
+            } else {
+                out.push_str(num);
+            }
+            changed = true;
+            rest = tail;
+            continue;
+        }
+        out.push('\\');
+        rest = after_bs;
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1749,5 +1827,33 @@ h(x) &= y \tag*{A.1}
 
         // Untagged display math returns None so exporters keep standard centered OMML.
         assert_eq!(split_tagged_display_equation("E = mc^2"), None);
+    }
+
+    #[test]
+    fn collect_document_labels_and_resolve_prose_refs() {
+        let d = papyrus_config::DialectOptions {
+            enable_inline_math: true,
+            ..Default::default()
+        };
+        let opts = crate::options_from_dialect(&d);
+        let src = concat!(
+            "前文保留\n",
+            "$$E=mc^2 \\label{einstein}$$\n",
+            "$$a=b \\label{dup}$$\n",
+            "$$c=d \\label{dup}$$\n",
+            "后文保留，参见 \\eqref{einstein}、\\ref{einstein}、\\eqref{dup}、\\eqref{missing}。\n",
+        );
+        let labels = collect_document_labels(src, opts, &d);
+        assert_eq!(labels.get("einstein").map(String::as_str), Some("1"));
+        assert!(!labels.contains_key("dup"));
+
+        let prose =
+            r"后文保留，参见 \eqref{einstein}、\ref{einstein}、\eqref{dup}、\\eqref{einstein}。";
+        let resolved = resolve_prose_equation_refs(prose, &labels).expect("should resolve");
+        assert_eq!(
+            resolved,
+            r"后文保留，参见 (1)、1、\eqref{dup}、\\eqref{einstein}。"
+        );
+        assert_eq!(resolve_prose_equation_refs("无引用", &labels), None);
     }
 }

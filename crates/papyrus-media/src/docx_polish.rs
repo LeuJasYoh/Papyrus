@@ -50,6 +50,10 @@ pub(crate) struct DocxEquationRowMeta {
     pub(crate) tag: Option<String>,
     pub(crate) est_lhs_dxa: f32,
     pub(crate) est_rhs_dxa: f32,
+    /// Clean LaTeX fallback for the LHS cell when Pandoc cannot emit OMML.
+    pub(crate) fallback_lhs: String,
+    /// Clean LaTeX fallback for the RHS / main equation cell when Pandoc cannot emit OMML.
+    pub(crate) fallback_rhs: String,
 }
 
 /// Sentinel-delimited Word display equation block whose Pandoc-generated native OMML
@@ -65,7 +69,11 @@ pub(crate) struct DocxEquationBlock {
 
 /// Polish a Pandoc-generated `.docx` file in place. If the file is not a valid ZIP
 /// archive (e.g. a synthetic stub in tests), returns `Ok(())` without modifying it.
-pub(crate) fn polish_docx_in_place(path: &Path, equations: &[DocxEquationBlock]) -> io::Result<()> {
+pub(crate) fn polish_docx_in_place(
+    path: &Path,
+    equations: &[DocxEquationBlock],
+    sentinel_prefix: &str,
+) -> io::Result<()> {
     let raw = fs::read(path)?;
     if raw.len() < 22 || !raw.starts_with(b"PK\x03\x04") {
         return Ok(());
@@ -74,25 +82,54 @@ pub(crate) fn polish_docx_in_place(path: &Path, equations: &[DocxEquationBlock])
         return Ok(());
     };
 
+    let strict_sentinels = !equations.is_empty() || !sentinel_prefix.is_empty();
+    let mut saw_document_xml = false;
     let mut changed = false;
     for entry in &mut entries {
         if entry.name == b"word/document.xml" {
+            saw_document_xml = true;
+            let Some(xml) = decompress_entry(entry) else {
+                if strict_sentinels {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "failed to decompress word/document.xml",
+                    ));
+                }
+                continue;
+            };
+            let polished = polish_document_xml_checked(&xml, equations, sentinel_prefix)?;
+            if polished != xml {
+                recompress_entry(entry, polished.as_bytes())?;
+                changed = true;
+            }
+        } else if entry.name == b"word/styles.xml" {
             if let Some(xml) = decompress_entry(entry) {
-                let polished = polish_document_xml(&xml, equations);
+                let polished = polish_styles_xml(&xml);
                 if polished != xml {
                     recompress_entry(entry, polished.as_bytes())?;
                     changed = true;
                 }
             }
-        } else if entry.name == b"word/styles.xml"
-            && let Some(xml) = decompress_entry(entry)
+        } else if strict_sentinels
+            && entry.name.starts_with(b"word/")
+            && entry.name.ends_with(b".xml")
         {
-            let polished = polish_styles_xml(&xml);
-            if polished != xml {
-                recompress_entry(entry, polished.as_bytes())?;
-                changed = true;
-            }
+            let entry_label = String::from_utf8_lossy(&entry.name);
+            let Some(xml) = decompress_entry(entry) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("failed to decompress {entry_label} for sentinel verification"),
+                ));
+            };
+            verify_no_leaked_sentinels(&xml, &entry_label, equations, sentinel_prefix)?;
         }
+    }
+
+    if strict_sentinels && !saw_document_xml {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "DOCX archive missing word/document.xml",
+        ));
     }
 
     if !changed {
@@ -137,6 +174,19 @@ const WORD_CELL_P_SPACING: &str =
 /// Patch `word/document.xml` to optimize table column widths from cell content,
 /// enforce `<w:cantSplit/>` on every row, add crisp subtle borders, header shading,
 /// vertical centering, clean cell spacing, and borderless numbered OMML equation tables.
+///
+/// Validates the final `word/document.xml` with `roxmltree::Document::parse` and guarantees
+/// zero leaked internal sentinel markers before returning `Ok`.
+fn polish_document_xml_checked(
+    xml: &str,
+    equations: &[DocxEquationBlock],
+    sentinel_prefix: &str,
+) -> io::Result<String> {
+    let polished = polish_document_xml(xml, equations);
+    verify_polished_document_xml(&polished, equations, sentinel_prefix)?;
+    Ok(polished)
+}
+
 fn polish_document_xml(xml: &str, equations: &[DocxEquationBlock]) -> String {
     let text_width_dxa = detect_page_text_width_dxa(xml).unwrap_or(DEFAULT_WORD_TEXT_WIDTH_DXA);
     let mut out = String::with_capacity(xml.len() + 2048);
@@ -863,8 +913,247 @@ fn ensure_table_style_font_size(xml: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Borderless Fixed-Layout Numbered OMML Equation Tables
+// Borderless Fixed-Layout Numbered OMML Equation Tables (roxmltree-backed)
 // ---------------------------------------------------------------------------
+
+const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+const M_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/math";
+const FRAGMENT_PREFIX: &str = concat!(
+    "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" ",
+    "xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\">"
+);
+const FRAGMENT_SUFFIX: &str = "</w:document>";
+
+enum SlotContent {
+    /// Native editable Word OMML `<m:oMathPara>...</m:oMathPara>`.
+    Omml(String),
+    /// Existing inline OOXML runs/drawings/oMath preserved directly inside `<w:p>`.
+    RawInline(String),
+    /// Clean readable LaTeX fallback when Pandoc could not convert an unsupported command.
+    FallbackLatex(String),
+}
+
+fn is_w_tag(node: roxmltree::Node<'_, '_>, name: &str) -> bool {
+    node.is_element() && node.tag_name().name() == name && node.tag_name().namespace() == Some(W_NS)
+}
+
+fn is_m_tag(node: roxmltree::Node<'_, '_>, name: &str) -> bool {
+    node.is_element() && node.tag_name().name() == name && node.tag_name().namespace() == Some(M_NS)
+}
+
+fn parse_xml_with_fragment_support(xml: &str) -> Option<(String, usize)> {
+    if xml.contains("xmlns:w=") {
+        Some((xml.to_owned(), 0))
+    } else {
+        let mut wrapped =
+            String::with_capacity(FRAGMENT_PREFIX.len() + xml.len() + FRAGMENT_SUFFIX.len());
+        wrapped.push_str(FRAGMENT_PREFIX);
+        wrapped.push_str(xml);
+        wrapped.push_str(FRAGMENT_SUFFIX);
+        Some((wrapped, FRAGMENT_PREFIX.len()))
+    }
+}
+
+fn paragraph_concat_text(p: roxmltree::Node<'_, '_>) -> String {
+    let mut out = String::new();
+    for desc in p.descendants() {
+        if is_w_tag(desc, "t")
+            && let Some(t) = desc.text()
+        {
+            out.push_str(t);
+        }
+    }
+    out
+}
+
+fn extract_paragraph_bookmarks(xml: &str, offset: usize, p: roxmltree::Node<'_, '_>) -> String {
+    let mut out = String::new();
+    for desc in p.descendants() {
+        if is_w_tag(desc, "bookmarkStart") || is_w_tag(desc, "bookmarkEnd") {
+            let r = desc.range();
+            if let Some(slice) =
+                xml.get(r.start.saturating_sub(offset)..r.end.saturating_sub(offset))
+            {
+                out.push_str(slice);
+            }
+        }
+    }
+    out
+}
+
+/// Detect container left/right indentation (in dxa) from `<w:pPr>` on a sentinel paragraph
+/// so blockquote (`BlockText`) and list continuation (`<w:ind w:left="..."/>`) equation
+/// tables align cleanly with surrounding container text.
+fn detect_container_indent_dxa(p: roxmltree::Node<'_, '_>) -> (u32, u32) {
+    let mut left = 0u32;
+    let mut right = 0u32;
+    for child in p.children() {
+        if !is_w_tag(child, "pPr") {
+            continue;
+        }
+        for prop in child.children() {
+            if is_w_tag(prop, "pStyle") && prop.attribute((W_NS, "val")) == Some("BlockText") {
+                left = left.max(720);
+                right = right.max(720);
+            } else if is_w_tag(prop, "ind") {
+                if let Some(v) = prop
+                    .attribute((W_NS, "left"))
+                    .and_then(|s| s.parse::<u32>().ok())
+                {
+                    left = left.max(v.min(2880));
+                }
+                if let Some(v) = prop
+                    .attribute((W_NS, "right"))
+                    .and_then(|s| s.parse::<u32>().ok())
+                {
+                    right = right.max(v.min(2880));
+                }
+            }
+        }
+    }
+    (left, right)
+}
+
+fn extract_non_ppr_inner_xml(xml: &str, offset: usize, p: roxmltree::Node<'_, '_>) -> String {
+    let mut out = String::new();
+    for child in p.children() {
+        if !child.is_element() || is_w_tag(child, "pPr") {
+            continue;
+        }
+        let r = child.range();
+        if let Some(slice) = xml.get(r.start.saturating_sub(offset)..r.end.saturating_sub(offset)) {
+            out.push_str(slice);
+        }
+    }
+    out
+}
+
+fn extract_slot_content(
+    xml: &str,
+    offset: usize,
+    p: roxmltree::Node<'_, '_>,
+    fallback_latex: &str,
+) -> SlotContent {
+    for desc in p.descendants() {
+        if is_m_tag(desc, "oMathPara") {
+            let r = desc.range();
+            if let Some(slice) =
+                xml.get(r.start.saturating_sub(offset)..r.end.saturating_sub(offset))
+            {
+                return SlotContent::Omml(slice.to_owned());
+            }
+        }
+    }
+    let has_rich_inline = p
+        .descendants()
+        .any(|d| is_w_tag(d, "drawing") || is_m_tag(d, "oMath"));
+    if has_rich_inline {
+        let inner = extract_non_ppr_inner_xml(xml, offset, p);
+        if !inner.trim().is_empty() {
+            return SlotContent::RawInline(inner);
+        }
+    }
+    let trimmed_fb = fallback_latex.trim();
+    if !trimmed_fb.is_empty() {
+        return SlotContent::FallbackLatex(trimmed_fb.to_owned());
+    }
+    SlotContent::RawInline(extract_non_ppr_inner_xml(xml, offset, p))
+}
+
+/// Surgically remove `marker` from a `<w:p>`'s `<w:t>` runs while preserving 100% of any
+/// surrounding user text and XML structure (handles markers split across multiple `<w:r><w:t>`).
+fn strip_marker_from_paragraph_xml(
+    xml: &str,
+    offset: usize,
+    p: roxmltree::Node<'_, '_>,
+    marker: &str,
+) -> Option<(usize, usize, String)> {
+    let p_range = p.range();
+    let p_start = p_range.start.checked_sub(offset)?;
+    let p_end = p_range.end.checked_sub(offset)?;
+    let p_slice = xml.get(p_start..p_end)?;
+
+    let mut t_nodes: Vec<(usize, usize, String)> = Vec::new();
+    let mut full = String::new();
+    let mut spans_in_full: Vec<(usize, usize)> = Vec::new();
+    for desc in p.descendants() {
+        if is_w_tag(desc, "t") {
+            let r = desc.range();
+            let rel_start = r.start.checked_sub(p_range.start)?;
+            let rel_end = r.end.checked_sub(p_range.start)?;
+            let txt = desc.text().unwrap_or("").to_owned();
+            let full_start = full.len();
+            full.push_str(&txt);
+            let full_end = full.len();
+            t_nodes.push((rel_start, rel_end, txt));
+            spans_in_full.push((full_start, full_end));
+        }
+    }
+
+    let hit = full.find(marker)?;
+    let hit_end = hit + marker.len();
+
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    for ((rel_start, rel_end, txt), (full_start, full_end)) in
+        t_nodes.into_iter().zip(spans_in_full)
+    {
+        if full_end <= hit || full_start >= hit_end {
+            continue;
+        }
+        let cut_start = hit.saturating_sub(full_start).min(txt.len());
+        let cut_end = hit_end.saturating_sub(full_start).min(txt.len());
+        let mut kept = String::with_capacity(txt.len());
+        kept.push_str(&txt[..cut_start]);
+        kept.push_str(&txt[cut_end..]);
+        let node_xml = &p_slice[rel_start..rel_end];
+        let needs_preserve =
+            kept.starts_with(char::is_whitespace) || kept.ends_with(char::is_whitespace);
+        let replacement = if let Some(gt) = node_xml.find('>')
+            && node_xml.ends_with("</w:t>")
+        {
+            let open_tag = &node_xml[..=gt];
+            if needs_preserve && !open_tag.contains("xml:space=") {
+                format!(
+                    "<w:t xml:space=\"preserve\">{}</w:t>",
+                    escape_xml_text(&kept)
+                )
+            } else {
+                format!("{open_tag}{}</w:t>", escape_xml_text(&kept))
+            }
+        } else {
+            format!(
+                "<w:t xml:space=\"preserve\">{}</w:t>",
+                escape_xml_text(&kept)
+            )
+        };
+        edits.push((rel_start, rel_end, replacement));
+    }
+
+    let mut rebuilt = String::with_capacity(p_slice.len());
+    let mut cursor = 0usize;
+    for (s, e, rep) in edits {
+        if s >= cursor && e <= p_slice.len() {
+            rebuilt.push_str(&p_slice[cursor..s]);
+            rebuilt.push_str(&rep);
+            cursor = e;
+        }
+    }
+    rebuilt.push_str(&p_slice[cursor..]);
+    Some((p_start, p_end, rebuilt))
+}
+
+fn slot_fallbacks_for_equation(eq: &DocxEquationBlock) -> Vec<&str> {
+    let mut out = Vec::new();
+    for row in &eq.rows {
+        if row.has_lhs {
+            out.push(row.fallback_lhs.as_str());
+        }
+        if row.has_rhs {
+            out.push(row.fallback_rhs.as_str());
+        }
+    }
+    out
+}
 
 fn replace_equation_blocks(
     xml: &str,
@@ -876,60 +1165,276 @@ fn replace_equation_blocks(
     }
     let mut cur = xml.to_owned();
     for eq in equations {
-        let Some((start_p_begin, start_p_end)) = find_paragraph_containing(&cur, &eq.start_marker)
-        else {
-            continue;
-        };
-        let Some((end_p_begin_rel, end_p_end_rel)) =
-            find_paragraph_containing(&cur[start_p_end..], &eq.end_marker)
-        else {
-            continue;
-        };
-        let end_p_begin = start_p_end + end_p_begin_rel;
-        let end_p_end = start_p_end + end_p_end_rel;
-        let inner = &cur[start_p_end..end_p_begin];
-        let omaths = extract_omath_paras(inner);
-        let expected_slots: usize = eq
-            .rows
-            .iter()
-            .map(|r| usize::from(r.has_lhs) + usize::from(r.has_rhs))
-            .sum();
-        if omaths.len() != expected_slots || omaths.is_empty() {
-            continue;
-        }
-        let table = build_equation_table(eq, &omaths, text_width_dxa);
-        cur.replace_range(start_p_begin..end_p_end, &table);
+        cur = replace_single_equation_block(&cur, eq, text_width_dxa);
     }
     cur
 }
 
-fn find_paragraph_containing(xml: &str, needle: &str) -> Option<(usize, usize)> {
-    let hit = xml.find(needle)?;
-    // Walk backwards to locate the enclosing `<w:p>` or `<w:p ...>`, skipping `<w:pPr>` / `<w:pStyle>`.
-    let mut search_end = hit;
-    let p_start = loop {
-        let pos = xml[..search_end].rfind("<w:p")?;
-        if matches!(xml.as_bytes().get(pos + 4), Some(b'>' | b' ')) {
-            break pos;
-        }
-        search_end = pos;
+fn replace_single_equation_block(xml: &str, eq: &DocxEquationBlock, text_width_dxa: f32) -> String {
+    let Some((wrapped, offset)) = parse_xml_with_fragment_support(xml) else {
+        return xml.to_owned();
     };
-    let end_rel = xml[hit..].find("</w:p>")?;
-    Some((p_start, hit + end_rel + "</w:p>".len()))
+    let Ok(doc) = roxmltree::Document::parse(&wrapped) else {
+        return xml.to_owned();
+    };
+
+    let paragraphs: Vec<(roxmltree::Node<'_, '_>, String)> = doc
+        .descendants()
+        .filter(|n| is_w_tag(*n, "p"))
+        .map(|p| (p, paragraph_concat_text(p)))
+        .collect();
+
+    let start_entry = paragraphs
+        .iter()
+        .enumerate()
+        .find(|(_, (_, txt))| txt.contains(&eq.start_marker));
+    let Some((start_idx, (start_p, start_txt))) = start_entry else {
+        // Start marker absent; still clean any stray end marker if present.
+        return strip_stray_marker(xml, &eq.end_marker);
+    };
+
+    let end_entry = paragraphs[start_idx..]
+        .iter()
+        .find(|(_, txt)| txt.contains(&eq.end_marker));
+    let Some((end_p, end_txt)) = end_entry else {
+        // End marker absent; never swallow following content, strip only the stray start marker.
+        return strip_stray_marker(xml, &eq.start_marker);
+    };
+
+    let start_is_dedicated = start_txt.trim() == eq.start_marker;
+    let end_is_dedicated = end_txt.trim() == eq.end_marker;
+    let same_parent = start_p.parent().is_some() && start_p.parent() == end_p.parent();
+    let in_table_cell = start_p.ancestors().any(|a| is_w_tag(a, "tc"));
+
+    if start_p.id() == end_p.id()
+        || !start_is_dedicated
+        || !end_is_dedicated
+        || !same_parent
+        || in_table_cell
+    {
+        // Defense in depth: never delete user text sharing a paragraph or cross container boundaries.
+        let mut out = strip_stray_marker(xml, &eq.end_marker);
+        out = strip_stray_marker(&out, &eq.start_marker);
+        return out;
+    }
+
+    let parent = start_p.parent().expect("same_parent checked");
+    let mut between: Vec<roxmltree::Node<'_, '_>> = Vec::new();
+    let mut inside = false;
+    for child in parent.children() {
+        if !child.is_element() {
+            continue;
+        }
+        if child.id() == start_p.id() {
+            inside = true;
+            continue;
+        }
+        if child.id() == end_p.id() {
+            break;
+        }
+        if inside {
+            between.push(child);
+        }
+    }
+
+    let start_range = start_p.range();
+    let end_range = end_p.range();
+    let replace_start = start_range.start.saturating_sub(offset);
+    let replace_end = end_range.end.saturating_sub(offset);
+    if replace_start > replace_end || replace_end > xml.len() {
+        return xml.to_owned();
+    }
+
+    let mut bookmarks = extract_paragraph_bookmarks(xml, offset, *start_p);
+    for node in &between {
+        bookmarks.push_str(&extract_paragraph_bookmarks(xml, offset, *node));
+    }
+    bookmarks.push_str(&extract_paragraph_bookmarks(xml, offset, *end_p));
+    let (indent_left, indent_right) = detect_container_indent_dxa(*start_p);
+
+    let fallbacks = slot_fallbacks_for_equation(eq);
+    let expected_slots = fallbacks.len();
+    let all_paragraphs = between.iter().all(|n| is_w_tag(*n, "p"));
+
+    if expected_slots > 0 && all_paragraphs && between.len() == expected_slots {
+        let slots: Vec<SlotContent> = between
+            .iter()
+            .zip(fallbacks.iter())
+            .map(|(p, fb)| extract_slot_content(xml, offset, *p, fb))
+            .collect();
+        let table = build_equation_table(eq, &slots, text_width_dxa, indent_left, indent_right);
+        let mut out = String::with_capacity(xml.len() + table.len());
+        out.push_str(&xml[..replace_start]);
+        out.push_str(&bookmarks);
+        out.push_str(&table);
+        out.push_str(&xml[replace_end..]);
+        return out;
+    }
+
+    if expected_slots > 0 && between.is_empty() {
+        // Pandoc emitted nothing between sentinels: render clean fallback table with tags.
+        let slots: Vec<SlotContent> = fallbacks
+            .iter()
+            .map(|fb| SlotContent::FallbackLatex((*fb).to_owned()))
+            .collect();
+        let table = build_equation_table(eq, &slots, text_width_dxa, indent_left, indent_right);
+        let mut out = String::with_capacity(xml.len() + table.len());
+        out.push_str(&xml[..replace_start]);
+        out.push_str(&bookmarks);
+        out.push_str(&table);
+        out.push_str(&xml[replace_end..]);
+        return out;
+    }
+
+    if eq.rows.len() == 1 && !eq.is_aligned && expected_slots == 1 && all_paragraphs {
+        // Single equation whose Pandoc output split across multiple paragraphs: preserve OMML if
+        // present, otherwise render clean fallback formula + tag without losing content.
+        let omath = between.iter().find_map(|p| {
+            p.descendants()
+                .find(|d| is_m_tag(*d, "oMathPara"))
+                .and_then(|m| {
+                    let r = m.range();
+                    xml.get(r.start.saturating_sub(offset)..r.end.saturating_sub(offset))
+                        .map(str::to_owned)
+                })
+        });
+        let slot = if let Some(omml) = omath {
+            SlotContent::Omml(omml)
+        } else if !fallbacks[0].trim().is_empty() {
+            SlotContent::FallbackLatex(fallbacks[0].trim().to_owned())
+        } else {
+            let combined: String = between
+                .iter()
+                .map(|p| extract_non_ppr_inner_xml(xml, offset, *p))
+                .collect();
+            SlotContent::RawInline(combined)
+        };
+        let table = build_equation_table(eq, &[slot], text_width_dxa, indent_left, indent_right);
+        let mut out = String::with_capacity(xml.len() + table.len());
+        out.push_str(&xml[..replace_start]);
+        out.push_str(&bookmarks);
+        out.push_str(&table);
+        out.push_str(&xml[replace_end..]);
+        return out;
+    }
+
+    // Unexpected multi-row slot count mismatch: NEVER delete inner siblings and NEVER leak sentinels!
+    // Remove ONLY the dedicated start_p and end_p paragraphs, preserving everything between them.
+    let start_p_start = start_range.start.saturating_sub(offset);
+    let start_p_end = start_range.end.saturating_sub(offset);
+    let end_p_start = end_range.start.saturating_sub(offset);
+    let end_p_end = end_range.end.saturating_sub(offset);
+    let mut out = String::with_capacity(xml.len());
+    out.push_str(&xml[..start_p_start]);
+    out.push_str(&extract_paragraph_bookmarks(xml, offset, *start_p));
+    out.push_str(&xml[start_p_end..end_p_start]);
+    out.push_str(&extract_paragraph_bookmarks(xml, offset, *end_p));
+    out.push_str(&xml[end_p_end..]);
+    out
 }
 
-fn extract_omath_paras(xml: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut rest = xml;
-    while let Some(pos) = rest.find("<m:oMathPara") {
-        let Some(end_rel) = rest[pos..].find("</m:oMathPara>") else {
+fn strip_stray_marker(xml: &str, marker: &str) -> String {
+    if marker.is_empty() {
+        return xml.to_owned();
+    }
+    let mut cur = xml.to_owned();
+    for _ in 0..8 {
+        let Some((wrapped, offset)) = parse_xml_with_fragment_support(&cur) else {
             break;
         };
-        let end = pos + end_rel + "</m:oMathPara>".len();
-        out.push(rest[pos..end].to_owned());
-        rest = &rest[end..];
+        let Ok(doc) = roxmltree::Document::parse(&wrapped) else {
+            break;
+        };
+        let hit = doc.descendants().find_map(|n| {
+            if !is_w_tag(n, "p") {
+                return None;
+            }
+            let txt = paragraph_concat_text(n);
+            txt.contains(marker).then_some((n, txt))
+        });
+        let Some((p, txt)) = hit else {
+            break;
+        };
+        if txt.trim() == marker {
+            let r = p.range();
+            let s = r.start.saturating_sub(offset);
+            let e = r.end.saturating_sub(offset);
+            let bm = extract_paragraph_bookmarks(&cur, offset, p);
+            cur.replace_range(s..e, &bm);
+        } else if let Some((s, e, rep)) = strip_marker_from_paragraph_xml(&cur, offset, p, marker) {
+            cur.replace_range(s..e, &rep);
+        } else {
+            break;
+        }
     }
-    out
+    cur
+}
+
+/// Strictly verify that the final `word/document.xml` is well-formed XML and contains
+/// zero leaked internal sentinel markers (in raw XML or concatenated across split `<w:t>` runs).
+fn verify_polished_document_xml(
+    xml: &str,
+    equations: &[DocxEquationBlock],
+    sentinel_prefix: &str,
+) -> io::Result<()> {
+    verify_no_leaked_sentinels(xml, "word/document.xml", equations, sentinel_prefix)
+}
+
+/// Strictly verify that an OOXML part (e.g. `word/document.xml`, `word/footnotes.xml`,
+/// `word/endnotes.xml`) is well-formed XML and contains zero leaked internal sentinels.
+fn verify_no_leaked_sentinels(
+    xml: &str,
+    part_name: &str,
+    equations: &[DocxEquationBlock],
+    sentinel_prefix: &str,
+) -> io::Result<()> {
+    let doc = roxmltree::Document::parse(xml).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("OOXML part {part_name} is not well-formed XML: {err}"),
+        )
+    })?;
+
+    let mut needles: Vec<&str> = Vec::with_capacity(equations.len() * 2 + 1);
+    if !sentinel_prefix.is_empty() {
+        needles.push(sentinel_prefix);
+    }
+    for eq in equations {
+        if !eq.start_marker.is_empty() {
+            needles.push(&eq.start_marker);
+        }
+        if !eq.end_marker.is_empty() {
+            needles.push(&eq.end_marker);
+        }
+    }
+    if needles.is_empty() {
+        return Ok(());
+    }
+
+    for &needle in &needles {
+        if xml.contains(needle) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("internal DOCX equation sentinel leaked into {part_name} ({needle})"),
+            ));
+        }
+    }
+    for node in doc.descendants() {
+        if is_w_tag(node, "p") {
+            let txt = paragraph_concat_text(node);
+            for &needle in &needles {
+                if txt.contains(needle) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "internal DOCX equation sentinel leaked across XML runs in {part_name} ({needle})"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn with_omath_jc(omath_para: &str, jc: &str) -> String {
@@ -953,6 +1458,18 @@ fn with_omath_jc(omath_para: &str, jc: &str) -> String {
     omath_para.to_owned()
 }
 
+fn render_slot_into_paragraph(slot: &SlotContent, jc: &str) -> String {
+    match slot {
+        SlotContent::Omml(omml) => with_omath_jc(omml, jc),
+        SlotContent::RawInline(raw) => raw.clone(),
+        SlotContent::FallbackLatex(latex) => format!(
+            "<w:r><w:rPr><w:rFonts w:ascii=\"Cambria Math\" w:hAnsi=\"Cambria Math\"/></w:rPr>\
+             <w:t xml:space=\"preserve\">{}</w:t></w:r>",
+            escape_xml_text(latex)
+        ),
+    }
+}
+
 fn escape_xml_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -968,22 +1485,30 @@ fn escape_xml_text(s: &str) -> String {
     out
 }
 
-fn build_equation_table(eq: &DocxEquationBlock, omaths: &[String], text_width_dxa: f32) -> String {
-    let total = text_width_dxa.round().max(4000.0) as u32;
+fn build_equation_table(
+    eq: &DocxEquationBlock,
+    slots: &[SlotContent],
+    text_width_dxa: f32,
+    indent_left_dxa: u32,
+    indent_right_dxa: u32,
+) -> String {
+    let effective_width =
+        (text_width_dxa - (indent_left_dxa + indent_right_dxa) as f32).max(4000.0);
+    let total = effective_width.round() as u32;
     let max_tag_w = eq
         .rows
         .iter()
         .filter_map(|r| r.tag.as_deref())
         .map(|t| estimate_word_text_width_dxa(t, false, false))
         .fold(0.0f32, f32::max);
-    let w_tag = ((max_tag_w + 180.0).max(900.0).min(text_width_dxa * 0.22)).round() as u32;
+    let w_tag = ((max_tag_w + 180.0).max(900.0).min(effective_width * 0.22)).round() as u32;
 
     let (w0, w1, w2) = if eq.is_aligned {
         let usable = total.saturating_sub(w_tag);
         let max_lhs = eq.rows.iter().map(|r| r.est_lhs_dxa).fold(0.0f32, f32::max);
         let max_rhs = eq.rows.iter().map(|r| r.est_rhs_dxa).fold(0.0f32, f32::max);
         let total_est = max_lhs + max_rhs;
-        let ideal_lhs = ((text_width_dxa - total_est) * 0.5).max(120.0) + max_lhs;
+        let ideal_lhs = ((effective_width - total_est) * 0.5).max(120.0) + max_lhs;
         let min_lhs = (max_lhs + 180.0).min(usable as f32 * 0.48);
         let max_allowed_lhs = (usable as f32 - max_rhs.min(usable as f32 * 0.58))
             .max(min_lhs)
@@ -1001,6 +1526,11 @@ fn build_equation_table(eq: &DocxEquationBlock, omaths: &[String], text_width_dx
     out.push_str("<w:tbl><w:tblPr>");
     out.push_str("<w:tblStyle w:val=\"TableNormal\"/>");
     out.push_str(&format!("<w:tblW w:w=\"{total}\" w:type=\"dxa\"/>"));
+    if indent_left_dxa > 0 {
+        out.push_str(&format!(
+            "<w:tblInd w:w=\"{indent_left_dxa}\" w:type=\"dxa\"/>"
+        ));
+    }
     out.push_str(concat!(
         "<w:tblBorders>",
         "<w:top w:val=\"nil\"/>",
@@ -1042,8 +1572,8 @@ fn build_equation_table(eq: &DocxEquationBlock, omaths: &[String], text_width_dx
                  <w:vAlign w:val=\"center\"/></w:tcPr>\
                  <w:p><w:pPr>{keep_next}<w:spacing w:before=\"30\" w:after=\"30\"/><w:jc w:val=\"right\"/></w:pPr>"
             ));
-            if row.has_lhs {
-                out.push_str(&with_omath_jc(&omaths[slot], "right"));
+            if row.has_lhs && slot < slots.len() {
+                out.push_str(&render_slot_into_paragraph(&slots[slot], "right"));
                 slot += 1;
             }
             out.push_str("</w:p></w:tc>");
@@ -1054,8 +1584,8 @@ fn build_equation_table(eq: &DocxEquationBlock, omaths: &[String], text_width_dx
                  <w:vAlign w:val=\"center\"/></w:tcPr>\
                  <w:p><w:pPr>{keep_next}<w:spacing w:before=\"30\" w:after=\"30\"/><w:jc w:val=\"left\"/></w:pPr>"
             ));
-            if row.has_rhs {
-                out.push_str(&with_omath_jc(&omaths[slot], "left"));
+            if row.has_rhs && slot < slots.len() {
+                out.push_str(&render_slot_into_paragraph(&slots[slot], "left"));
                 slot += 1;
             }
             out.push_str("</w:p></w:tc>");
@@ -1065,13 +1595,13 @@ fn build_equation_table(eq: &DocxEquationBlock, omaths: &[String], text_width_dx
                 "<w:tc><w:tcPr><w:tcW w:w=\"{w0}\" w:type=\"dxa\"/><w:vAlign w:val=\"center\"/></w:tcPr>\
                  <w:p><w:pPr>{keep_next}<w:spacing w:before=\"30\" w:after=\"30\"/></w:pPr></w:p></w:tc>"
             ));
-            // Col 1: centered native OMML display equation.
+            // Col 1: centered native OMML display equation (or readable fallback).
             out.push_str(&format!(
                 "<w:tc><w:tcPr><w:tcW w:w=\"{w1}\" w:type=\"dxa\"/><w:vAlign w:val=\"center\"/></w:tcPr>\
                  <w:p><w:pPr>{keep_next}<w:spacing w:before=\"30\" w:after=\"30\"/><w:jc w:val=\"center\"/></w:pPr>"
             ));
-            if row.has_rhs {
-                out.push_str(&with_omath_jc(&omaths[slot], "center"));
+            if row.has_rhs && slot < slots.len() {
+                out.push_str(&render_slot_into_paragraph(&slots[slot], "center"));
                 slot += 1;
             }
             out.push_str("</w:p></w:tc>");
@@ -1376,6 +1906,8 @@ mod tests {
                     tag: Some("(1)".to_owned()),
                     est_lhs_dxa: 0.0,
                     est_rhs_dxa: 1800.0,
+                    fallback_lhs: String::new(),
+                    fallback_rhs: "E=mc^2".to_owned(),
                 }],
             },
             DocxEquationBlock {
@@ -1389,6 +1921,8 @@ mod tests {
                         tag: Some("(2)".to_owned()),
                         est_lhs_dxa: 600.0,
                         est_rhs_dxa: 1200.0,
+                        fallback_lhs: "f(x)".to_owned(),
+                        fallback_rhs: "=x^2".to_owned(),
                     },
                     DocxEquationRowMeta {
                         has_lhs: false,
@@ -1396,6 +1930,8 @@ mod tests {
                         tag: None,
                         est_lhs_dxa: 0.0,
                         est_rhs_dxa: 1200.0,
+                        fallback_lhs: String::new(),
+                        fallback_rhs: "=g(x)".to_owned(),
                     },
                 ],
             },
@@ -1411,6 +1947,200 @@ mod tests {
         let pass2 = polish_document_xml(&out, &[]);
         assert_eq!(pass2, out);
         assert!(!pass2.contains("w:color=\"9AA5B4\""));
+    }
+
+    #[test]
+    fn equation_blocks_handle_split_runs_omml_fallback_and_never_swallow_user_text() {
+        let wrap = |body: &str| {
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                 <w:document xmlns:w=\"{W_NS}\" xmlns:m=\"{M_NS}\"><w:body>{body}</w:body></w:document>"
+            )
+        };
+
+        // 1. Sentinel split across multiple <w:r><w:t> runs + OMML failure (Pandoc plain-text downgrade).
+        let doc1 = wrap(concat!(
+            "<w:p><w:r><w:t>前文保留</w:t></w:r></w:p>",
+            "<w:p><w:r><w:t>TOK0</w:t></w:r><w:r><w:t>START</w:t></w:r></w:p>",
+            "<w:p><w:r><w:t>$$\\unsupportedFoo{x}$$</w:t></w:r></w:p>",
+            "<w:p><w:r><w:t>TOK0</w:t></w:r><w:r><w:t>END</w:t></w:r></w:p>",
+            "<w:p><w:r><w:t>后文保留</w:t></w:r></w:p>",
+        ));
+        let eq1 = vec![DocxEquationBlock {
+            start_marker: "TOK0START".to_owned(),
+            end_marker: "TOK0END".to_owned(),
+            is_aligned: false,
+            rows: vec![DocxEquationRowMeta {
+                has_lhs: false,
+                has_rhs: true,
+                tag: Some("(7)".to_owned()),
+                est_lhs_dxa: 0.0,
+                est_rhs_dxa: 1800.0,
+                fallback_lhs: String::new(),
+                fallback_rhs: r"\unsupportedFoo{x}".to_owned(),
+            }],
+        }];
+        let out1 = polish_document_xml_checked(&doc1, &eq1, "TOK").expect("valid xml + no leaks");
+        assert!(out1.contains("前文保留"));
+        assert!(out1.contains("后文保留"));
+        assert!(out1.contains(r"\unsupportedFoo{x}"));
+        assert!(out1.contains("<w:t>(7)</w:t>"));
+        assert!(!out1.contains("TOK0START") && !out1.contains("TOK0END"));
+
+        // 2. Defense in depth: if a sentinel shares a paragraph with user text, NEVER delete user text!
+        let doc2 = wrap(concat!(
+            "<w:p><w:r><w:t>重要前文 </w:t></w:r><w:r><w:t>TOK1</w:t></w:r><w:r><w:t>START</w:t></w:r></w:p>",
+            "<w:p><m:oMathPara><m:oMath><m:r><m:t>E=mc^2</m:t></m:r></m:oMath></m:oMathPara></w:p>",
+            "<w:p><w:r><w:t>TOK1END 重要后文</w:t></w:r></w:p>",
+        ));
+        let eq2 = vec![DocxEquationBlock {
+            start_marker: "TOK1START".to_owned(),
+            end_marker: "TOK1END".to_owned(),
+            is_aligned: false,
+            rows: vec![DocxEquationRowMeta {
+                has_lhs: false,
+                has_rhs: true,
+                tag: Some("(9)".to_owned()),
+                est_lhs_dxa: 0.0,
+                est_rhs_dxa: 1400.0,
+                fallback_lhs: String::new(),
+                fallback_rhs: "E=mc^2".to_owned(),
+            }],
+        }];
+        let out2 = polish_document_xml_checked(&doc2, &eq2, "TOK1").expect("zero sentinel leaks");
+        assert!(
+            out2.contains("重要前文"),
+            "must preserve user text in start_p: {out2}"
+        );
+        assert!(
+            out2.contains("重要后文"),
+            "must preserve user text in end_p: {out2}"
+        );
+        assert!(
+            out2.contains("E=mc^2"),
+            "must preserve equation content: {out2}"
+        );
+        assert!(!out2.contains("TOK1START") && !out2.contains("TOK1END"));
+
+        // 3. Blockquote indentation (`BlockText`) emits valid <w:tblInd> before <w:tblBorders>.
+        let doc3 = wrap(concat!(
+            "<w:p><w:pPr><w:pStyle w:val=\"BlockText\"/></w:pPr><w:r><w:t>TOK2START</w:t></w:r></w:p>",
+            "<w:p><w:pPr><w:pStyle w:val=\"BlockText\"/></w:pPr><m:oMathPara><m:oMath><m:r><m:t>x^2</m:t></m:r></m:oMath></m:oMathPara></w:p>",
+            "<w:p><w:pPr><w:pStyle w:val=\"BlockText\"/></w:pPr><w:r><w:t>TOK2END</w:t></w:r></w:p>",
+        ));
+        let eq3 = vec![DocxEquationBlock {
+            start_marker: "TOK2START".to_owned(),
+            end_marker: "TOK2END".to_owned(),
+            is_aligned: false,
+            rows: vec![DocxEquationRowMeta {
+                has_lhs: false,
+                has_rhs: true,
+                tag: Some("(3)".to_owned()),
+                est_lhs_dxa: 0.0,
+                est_rhs_dxa: 800.0,
+                fallback_lhs: String::new(),
+                fallback_rhs: "x^2".to_owned(),
+            }],
+        }];
+        let out3 =
+            polish_document_xml_checked(&doc3, &eq3, "TOK2").expect("valid blockquote table");
+        let ind_pos = out3
+            .find("<w:tblInd w:w=\"720\" w:type=\"dxa\"/>")
+            .expect("tblInd");
+        let bdr_pos = out3.find("<w:tblBorders>").expect("tblBorders");
+        assert!(
+            ind_pos < bdr_pos,
+            "ECMA-376 requires <w:tblInd> before <w:tblBorders>"
+        );
+        assert!(out3.contains("<w:t>(3)</w:t>"));
+
+        // 4. Leak verifier catches stray prefix across split runs.
+        let leaked = wrap("<w:p><w:r><w:t>LEAK_</w:t></w:r><w:r><w:t>PREFIX</w:t></w:r></w:p>");
+        assert!(verify_polished_document_xml(&leaked, &[], "LEAK_PREFIX").is_err());
+
+        // 5. Bookmarks inside `between` paragraphs are preserved when assembling equation tables,
+        //    and stripping a marker that leaves leading/trailing spaces adds xml:space="preserve".
+        let doc5 = wrap(concat!(
+            "<w:p><w:r><w:t>TOK5START</w:t></w:r></w:p>",
+            "<w:p><w:bookmarkStart w:id=\"42\" w:name=\"eq_bm\"/>",
+            "<m:oMathPara><m:oMath><m:r><m:t>E=mc^2</m:t></m:r></m:oMath></m:oMathPara>",
+            "<w:bookmarkEnd w:id=\"42\"/></w:p>",
+            "<w:p><w:r><w:t>TOK5END</w:t></w:r></w:p>",
+        ));
+        let eq5 = vec![DocxEquationBlock {
+            start_marker: "TOK5START".to_owned(),
+            end_marker: "TOK5END".to_owned(),
+            is_aligned: false,
+            rows: vec![DocxEquationRowMeta {
+                has_lhs: false,
+                has_rhs: true,
+                tag: Some("(5)".to_owned()),
+                est_lhs_dxa: 0.0,
+                est_rhs_dxa: 1200.0,
+                fallback_lhs: String::new(),
+                fallback_rhs: "E=mc^2".to_owned(),
+            }],
+        }];
+        let out5 = polish_document_xml_checked(&doc5, &eq5, "TOK5").expect("preserve bookmarks");
+        assert!(out5.contains("w:name=\"eq_bm\""));
+        assert!(out5.contains("<w:bookmarkEnd w:id=\"42\"/>"));
+
+        let doc_ws = wrap("<w:p><w:r><w:t>前文 TOKWS 后文</w:t></w:r></w:p>");
+        let out_ws = strip_stray_marker(&doc_ws, "TOKWS");
+        assert!(out_ws.contains("前文  后文"));
+        let doc_lead_ws = wrap("<w:p><w:r><w:t>TOKWS 后文</w:t></w:r></w:p>");
+        let out_lead_ws = strip_stray_marker(&doc_lead_ws, "TOKWS");
+        assert!(
+            out_lead_ws.contains("<w:t xml:space=\"preserve\"> 后文</w:t>"),
+            "must preserve leading space after stripping marker: {out_lead_ws}"
+        );
+
+        // 6. ZIP-level polish_docx_in_place checks ALL word/*.xml entries (e.g. word/footnotes.xml)
+        //    for sentinel leaks and rejects corrupt word/document.xml when sentinels are active.
+        let make_entry = |name: &[u8], data: &[u8]| ZipEntry {
+            name: name.to_vec(),
+            method: METHOD_STORE,
+            flags: 0,
+            mod_time: 0,
+            mod_date: 0,
+            crc32: crc32fast::hash(data),
+            comp_size: data.len() as u32,
+            uncomp_size: data.len() as u32,
+            ext_attrs: 0,
+            data: data.to_vec(),
+        };
+        let clean_doc_xml = wrap("<w:p><w:r><w:t>OK</w:t></w:r></w:p>");
+        let leaked_fn_xml = wrap("<w:p><w:r><w:t>LEAKEDTOK</w:t></w:r></w:p>");
+        let zip_bytes = write_zip(&[
+            make_entry(b"word/document.xml", clean_doc_xml.as_bytes()),
+            make_entry(b"word/footnotes.xml", leaked_fn_xml.as_bytes()),
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let leaked_zip = tmp.path().join("leaked_fn.docx");
+        fs::write(&leaked_zip, &zip_bytes).unwrap();
+        let err = polish_docx_in_place(&leaked_zip, &[], "LEAKEDTOK")
+            .expect_err("must reject sentinel leak inside word/footnotes.xml");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("word/footnotes.xml"));
+
+        // Corrupt deflate entry for word/document.xml with active equations must return Err.
+        let bad_entry = ZipEntry {
+            name: b"word/document.xml".to_vec(),
+            method: METHOD_DEFLATE,
+            flags: 0,
+            mod_time: 0,
+            mod_date: 0,
+            crc32: 0,
+            comp_size: 4,
+            uncomp_size: 10,
+            ext_attrs: 0,
+            data: vec![0xFF, 0xFF, 0xFF, 0xFF],
+        };
+        let corrupt_zip = tmp.path().join("corrupt.docx");
+        fs::write(&corrupt_zip, write_zip(&[bad_entry])).unwrap();
+        let err2 = polish_docx_in_place(&corrupt_zip, &eq5, "TOK5")
+            .expect_err("must reject unreadable word/document.xml when equations exist");
+        assert_eq!(err2.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
