@@ -1055,6 +1055,43 @@ fn format_display_math_edit(
         }
     }
 
+    // Preserve the containing paragraph's numbering, style and hyperlinks.
+    // Pandoc emits editable inline OMML and a neighbouring text run for the tag.
+    let line_start = source[..range.start].rfind('\n').map_or(0, |i| i + 1);
+    if target_format == "docx"
+        && (in_table || is_bare_list_marker_line(&source[line_start..range.start]))
+    {
+        let (macros, body) = split_leading_providecommand(trimmed);
+        if let Some(tagged) = papyrus_markdown::equations::split_tagged_display_equation(body) {
+            let mut parts = Vec::new();
+            for row in tagged.rows {
+                let mut tex = row.latex;
+                if tex.contains('&') && !tex.contains(r"\begin{") {
+                    tex = format!("\\begin{{aligned}}{tex}\\end{{aligned}}");
+                }
+                let math = format!("{macros}\n{tex}");
+                if let Some(slot) = format_inline_math_for_pandoc(&math, target_format, assets) {
+                    parts.push(slot);
+                }
+                if let Some(tag) = row.tag {
+                    let mut escaped = String::new();
+                    for ch in tag.chars() {
+                        if ch.is_ascii_punctuation() {
+                            escaped.push('\\');
+                        }
+                        escaped.push(ch);
+                    }
+                    parts.push(escaped);
+                }
+            }
+            return Some((range, parts.join(" ")));
+        }
+        return Some((
+            range,
+            format_inline_math_for_pandoc(trimmed, target_format, assets)?,
+        ));
+    }
+
     if in_table {
         let one_line = trimmed.replace('\r', "").replace('\n', " ");
         return Some((range, format!("$${}$$", one_line.trim())));
@@ -2527,15 +2564,8 @@ flowchart LR
             None,
         )
         .unwrap();
-        assert_eq!(prep_bare.docx_equations.len(), 1);
-        assert!(
-            prep_bare.markdown.starts_with(&format!(
-                "- \n  {}\n\n",
-                prep_bare.docx_equations[0].start_marker
-            )),
-            "bare list marker must not gain an empty blank line: {:?}",
-            prep_bare.markdown
-        );
+        assert!(prep_bare.docx_equations.is_empty());
+        assert!(prep_bare.markdown.starts_with(r"- $x^2$ \(7\)"));
 
         // Footnotes, headings, bold, and links must stay on compact single-line branch (no sentinels).
         let prep_compact = prepare_markdown(
@@ -2559,16 +2589,12 @@ flowchart LR
             prep_compact.markdown
         );
         assert!(prep_compact.eq_sentinel_prefix.is_empty());
-        assert!(prep_compact.markdown.contains("# 标题 $$a=b \\tag{1}$$"));
+        assert!(prep_compact.markdown.contains(r"# 标题 $a=b$ \(1\)"));
+        assert!(prep_compact.markdown.contains(r"**加粗 $c=d$ \(2\) 尾部**"));
         assert!(
             prep_compact
                 .markdown
-                .contains("**加粗 $$c=d \\tag{2}$$ 尾部**")
-        );
-        assert!(
-            prep_compact
-                .markdown
-                .contains("[^fn1]: 脚注公式 $$g=h \\tag{4}$$ 结束")
+                .contains(r"[^fn1]: 脚注公式 $g=h$ \(4\) 结束")
         );
 
         // Case 6: multiline blockquote must NEVER double-emit `> >`

@@ -561,7 +561,8 @@ fn real_pandoc_extra_edge_cases_partial_align_highlight_and_pipe_table() {
     let p3 = inspect_docx(&out3);
     assert_no_internal_sentinels(&p3, "pipe_table");
     assert!(p3.all_text.contains("质能"));
-    assert!(p3.table_count >= 1);
+    assert_eq!(p3.table_count, 1);
+    assert!(p3.all_text.contains("(7)"));
 
     // 4. List item starting immediately with a numbered display equation (must not create orphan empty bullet)
     let out4 = tmp.path().join("list_immediate_eq.docx");
@@ -574,13 +575,10 @@ fn real_pandoc_extra_edge_cases_partial_align_highlight_and_pipe_table() {
         "lost 下一行: {}",
         p4.all_text
     );
-    assert_eq!(p4.omath_para_count, 1);
+    assert_eq!(p4.omath_para_count, 0);
     assert!(p4.all_text.contains("(7)"));
-    assert_eq!(
-        p4.list_paragraph_count, 1,
-        "bare `- $$...$$` must not emit an empty orphan bullet paragraph before the equation table: {:#?}",
-        p4.paragraphs
-    );
+    assert_eq!(p4.list_paragraph_count, 2);
+    assert_eq!(p4.table_count, 0);
 
     // 5. Footnotes, headings, bold, and links containing display math must not break containers or leak sentinels
     let out5 = tmp.path().join("inline_containers_and_footnotes.docx");
@@ -600,6 +598,76 @@ fn real_pandoc_extra_edge_cases_partial_align_highlight_and_pipe_table() {
     let fn_xml = read_zip_entry(&out5, "word/footnotes.xml");
     assert!(!fn_xml.contains("PAPYRUSEQ"));
     assert!(fn_xml.contains("脚注前文") && fn_xml.contains("脚注后文"));
+
+    for tag in ["(1)", "(2)", "(3)"] {
+        assert!(p5.all_text.contains(tag));
+    }
+    assert!(fn_xml.contains("(4)"));
+
+    let cases = concat!(
+        "公式见 \\eqref{eqtable}。脚注[^a]，公式见 \\eqref{f}。\n\n",
+        "| 序 | 公式 |\n| --- | --- |\n| 1 | $$x^2 \\label{eqtable}$$ |\n\n",
+        "[^a]: 公式 $$X=Y \\label{f}$$ 末尾。\n\n",
+        "1. $$X=Y \\tag{7}$$\n2. 后一个\n3. 后一个\n",
+    );
+    let out = tmp.path().join("numbering.docx");
+    export_docx(&pandoc, cases, None, &out).unwrap();
+    let parsed = inspect_docx(&out);
+    assert_no_internal_sentinels(&parsed, "numbering");
+    assert!(parsed.all_text.contains("公式见 (1)") && parsed.all_text.contains("公式见 (2)"));
+    let notes = read_zip_entry(&out, "word/footnotes.xml");
+    let doc = roxmltree::Document::parse(&parsed.raw_xml).unwrap();
+    let footnotes = roxmltree::Document::parse(&notes).unwrap();
+    let check_math = |node: roxmltree::Node<'_, '_>, tag: &str| {
+        assert!(node.descendants().any(|n| n.has_tag_name((M_NS, "oMath"))));
+        assert!(
+            node.descendants()
+                .any(|n| n.has_tag_name((W_NS, "t")) && n.text().is_some_and(|s| s.contains(tag)))
+        );
+    };
+    check_math(
+        doc.descendants()
+            .find(|n| n.has_tag_name((W_NS, "tbl")))
+            .unwrap(),
+        "(1)",
+    );
+    check_math(footnotes.root(), "(2)");
+    let list: Vec<_> = doc
+        .descendants()
+        .filter(|n| {
+            n.has_tag_name((W_NS, "p")) && n.descendants().any(|d| d.has_tag_name((W_NS, "numPr")))
+        })
+        .collect();
+    assert_eq!(list.len(), 3);
+    check_math(list[0], "(7)");
+    let ids: Vec<_> = list
+        .iter()
+        .map(|p| {
+            p.descendants()
+                .find(|n| n.has_tag_name((W_NS, "numId")))
+                .unwrap()
+                .attribute((W_NS, "val"))
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(ids, [ids[0]; 3]);
+    for xml in [&p5.raw_xml, &fn_xml, &parsed.raw_xml, &notes] {
+        let tree = roxmltree::Document::parse(xml).unwrap();
+        assert!(!xml.contains("PAPYRUSEQ") && !xml.contains(r"\tag{") && !xml.contains(r"\label{"));
+        let expected = if xml == &p5.raw_xml {
+            3
+        } else if xml == &parsed.raw_xml {
+            2
+        } else {
+            1
+        };
+        assert_eq!(
+            tree.descendants()
+                .filter(|n| n.has_tag_name((M_NS, "oMath")))
+                .count(),
+            expected
+        );
+    }
 
     // Optional QA artifact export for Word COM visual verification (when PAPYRUS_QA_EXPORT_DIR is set).
     if let Ok(qa_dir) = std::env::var("PAPYRUS_QA_EXPORT_DIR")
@@ -629,11 +697,17 @@ fn real_pandoc_extra_edge_cases_partial_align_highlight_and_pipe_table() {
         );
         let qa_docx = qa_path.join("equations_qa.docx");
         let _ = fs::remove_file(&qa_docx);
-        export_docx(&pandoc, qa_doc, None, &qa_docx).expect("export equations_qa.docx");
+        export_docx(
+            &pandoc,
+            &format!("{cases}\n{src5}\n{qa_doc}"),
+            None,
+            &qa_docx,
+        )
+        .expect("export equations_qa.docx");
         let p_qa = inspect_docx(&qa_docx);
         assert_eq!(p_qa.all_text.matches("PAPYRUSEQBLOCK0START").count(), 1);
         assert_eq!(p_qa.all_text.matches("PAPYRUSEQBLOCK0END").count(), 1);
-        assert!(p_qa.all_text.contains("参见 (1)"));
+        assert!(p_qa.all_text.contains("参见 (3)"));
         assert!(p_qa.all_text.contains("unsupportedFoo"));
         assert!(p_qa.omath_para_count >= 7);
 
