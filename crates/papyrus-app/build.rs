@@ -1,4 +1,27 @@
 fn main() {
+    // cargo run must work from any current directory. Release staging uses
+    // the same allowlist explicitly in package_release.ps1.
+    if std::env::var("PROFILE").as_deref() == Ok("debug") {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let stage = root.join("scripts/stage_assets.ps1");
+        for source in [
+            root.join("themes"),
+            root.join("assets/fonts"),
+            stage.clone(),
+        ] {
+            println!("cargo:rerun-if-changed={}", source.display());
+        }
+        let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        let dest = out.ancestors().nth(3).expect("Cargo profile directory");
+        let status = std::process::Command::new("pwsh")
+            .args(["-NoProfile", "-File"])
+            .arg(stage)
+            .arg("-Destination")
+            .arg(dest)
+            .status()
+            .expect("stage development assets");
+        assert!(status.success(), "development asset staging failed");
+    }
     #[cfg(target_os = "windows")]
     embed_windows_resources();
 }

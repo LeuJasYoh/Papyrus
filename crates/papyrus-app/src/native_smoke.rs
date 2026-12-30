@@ -23,7 +23,10 @@ fn sample_frames(w: &mut Window, mut samples: Vec<u128>) {
     w.refresh();
 }
 
-pub(super) fn run() {
+pub(super) fn run(index: papyrus_theme::Catalog, safe: bool) {
+    if let Ok(case) = std::env::var("PAPYRUS_THEME_CASE") {
+        return theme_case(case, index, safe);
+    }
     if let Ok(mode) = std::env::var("PAPYRUS_FONT_CASE") {
         return font_case(mode);
     }
@@ -85,9 +88,7 @@ Ready --> [*]: $$\Delta E > 0$$
                     }
                 });
                 let mut startup_input=Some(enter);
-                app.active_theme = ThemeId::PapyrusTexFd;
-                app.editor
-                    .update(cx, |editor, cx| editor.set_theme(ThemeId::PapyrusTexFd, cx));
+                app.preview_snapshot(papyrus_theme::ThemeId::PapyrusTexFd.id(),cx);
                 cx.spawn_in(w, async move |view, cx| {
                     cx.background_executor()
                         .timer(Duration::from_millis(1200))
@@ -193,17 +194,13 @@ Ready --> [*]: $$\Delta E > 0$$
                                             editor.update(cx, |e, c| e.toggle_preview(w, c));
                                             assert!(editor.read(cx).is_preview());
                                             // Sweep all 5 themes × 4 zoom levels (100%, 125%, 150%, 200%).
-                                            for theme_id in ThemeId::ALL {
-                                                app.active_theme = theme_id;
-                                                editor.update(cx, |e, c| e.set_theme(theme_id, c));
+                                            for theme_id in papyrus_theme::ThemeId::ALL {
+                                                app.preview_snapshot(theme_id.id(),cx);
                                                 for level in [0i8, 2, 4, 7] {
                                                     app.apply_zoom(ViewZoom::new(level), w, cx);
                                                 }
                                             }
-                                            app.active_theme = ThemeId::PapyrusTexFd;
-                                            editor.update(cx, |e, c| {
-                                                e.set_theme(ThemeId::PapyrusTexFd, c)
-                                            });
+                                            app.preview_snapshot(papyrus_theme::ThemeId::PapyrusTexFd.id(),cx);
                                             app.apply_zoom(ViewZoom::new(0), w, cx);
                                             eprintln!("theme_zoom_matrix themes=5 zooms=4 ok");
                                             w.dispatch_action(
@@ -360,7 +357,7 @@ fn font_case(mode: String) {
         let peer=if mode=="multi"{
             Some(cx.open_window(WindowOptions::default(),|w,cx|{
                 let view=cx.new(|c|Papyrus::new(w,c,None,true));
-                view.update(cx,|app,c|app.request_fonts(true,c));
+                view.update(cx,|app,c|{app.select_theme("Vellum",w,c)});
                 view
             }).unwrap())
         }else{None};
@@ -373,7 +370,7 @@ fn font_case(mode: String) {
                 let service=cx.default_global::<font_loader::Service>();
                 let catalog=service.catalog.clone();
                 w.on_next_frame(move|w,_|eprintln!("frame_us={} scale={} size={:?}",start.elapsed().as_micros(),w.scale_factor(),w.viewport_size()));
-                if matches!(mode.as_str(),"default"|"missing"|"delayed"|"registration-error"|"multi"){app.request_fonts(true,cx);}
+                if matches!(mode.as_str(),"default"|"missing"|"delayed"|"registration-error"|"multi"){app.select_theme("Vellum",w,cx);}
                 cx.spawn_in(w,async move|view,cx|{
                     if matches!(mode.as_str(),"switch"|"delayed"|"export"){
                         cx.background_executor().timer(Duration::from_millis(350)).await;
@@ -385,7 +382,7 @@ fn font_case(mode: String) {
                                 e.set_preview(false,c);
                                 e.align_viewport(321.,c);
                             });
-                            app.request_fonts(true,cx);
+                            app.select_theme("Vellum",w,cx);
                         }
                         if mode=="delayed" {
                             app.editor.update(cx,|e,c|e.replace_and_mark_text_in_range(None,"zhong",Some(5..5),w,c));
@@ -477,6 +474,145 @@ fn font_case(mode: String) {
                 }).detach();
             });
             app
+        }).unwrap();
+        cx.activate(true);
+    });
+}
+
+/// Native-only catalog probe. All writable paths are provided by the isolated launcher.
+fn theme_case(case: String, index: papyrus_theme::Catalog, safe: bool) {
+    use papyrus_commands::ThemeAction;
+    use papyrus_config::{DocumentMode as Mode, PatternSetting as Paper};
+    use std::sync::atomic::Ordering::Relaxed;
+    assert!(
+        std::env::var_os("PAPYRUS_CONFIG_DIR").is_some()
+            && std::env::var_os("PAPYRUS_DATA_DIR").is_some()
+    );
+    let prefs = if safe {
+        Default::default()
+    } else {
+        SettingsStore::new(StoragePaths::resolve().unwrap())
+            .load()
+            .unwrap()
+            .settings
+    };
+    let expected = std::env::var("PAPYRUS_EXPECT_ID").unwrap();
+    let source="# 主题窗口 · 繁體字 e\u{301}\n\n正文 中文、English 42 👨‍👩‍👧‍👦 与行内代码\n\n~~~rust\nlet ink = 42; // 注释\n~~~\n".repeat(8);
+    gpui_platform::application().run(move|cx|{
+        papyrus_editor::bind_keys(cx);
+        theme_catalog::install(index,&prefs,cx);
+        let peer=if case=="matrix"{
+            Some(cx.open_window(WindowOptions::default(),|w,c|c.new(|c|Papyrus::new(w,c,None,safe))).unwrap())
+        }else{None};
+        cx.open_window(WindowOptions::default(),move|w,cx|{
+            let view=cx.new(|c|Papyrus::new(w,c,None,safe));
+            view.update(cx,|app,c|{
+                app.editor.update(c,|e,c|e.replace_document(Document::new(&source),w,c));
+                eprintln!("startup id={} dark={} catalog={} diagnostics={} status={} scale={} size={:?} safe={}",app.active_theme.id,app.active_theme.is_dark,app.themes.len(),app.themes.diagnostics.len(),app.status,w.scale_factor(),w.viewport_size(),app.safe_mode);
+                let expected=if expected=="@shell"{
+                    let d=AppSettings::default();
+                    if d.use_separate_dark_theme && theme_catalog::dark(w){d.dark_theme_id}else{d.light_theme_id}
+                }else{expected};
+                assert_eq!(app.active_theme.id,expected);
+                assert!(app.theme_actions().iter().any(|(action,_,on)|*on && matches!(action,ThemeAction::SelectTheme(id) if id==&expected)));
+                if case=="safe"{assert_eq!(app.themes.len(),6);assert!(app.themes.get("LocalInk").is_none());}
+                if case=="fallback"{assert!(!app.status.is_empty());assert_ne!(app.settings.light_theme_id,expected);}
+                if case=="matrix"{app.dispatch_theme(ThemeAction::SelectTheme("Vellum".into()),w,c);}
+                if case=="user" {
+                    let dir=std::path::PathBuf::from(std::env::var_os("PAPYRUS_CONFIG_DIR").unwrap()).join("themes").join("NewInk");
+                    std::fs::create_dir(&dir).unwrap();
+                    let file=std::fs::read_to_string(dir.with_file_name("LocalInk").join("theme.json")).unwrap();
+                    std::fs::write(dir.join("theme.json"),file.replace("LocalInk","NewInk")).unwrap();
+                    assert!(app.themes.get("NewInk").is_none());
+                    app.dispatch_theme(ThemeAction::RescanThemes,w,c);
+                }
+                c.spawn_in(w,async move|weak,cx|{
+                    for _ in 0..300{
+                        cx.background_executor().timer(Duration::from_millis(30)).await;
+                        if cx.update(|_,c|weak.update(c,|app,_|!app.font_request.pending && (case!="user" || app.themes.get("NewInk").is_some()))).unwrap().unwrap(){break}
+                    }
+                    cx.background_executor().timer(Duration::from_millis(150)).await;
+                    cx.update(|w,c|weak.update(c,|app,c|{
+                        assert!(!app.font_request.pending);
+                        let service=c.default_global::<font_loader::Service>();
+                        let reads=service.catalog.opens.load(Relaxed);
+                        let attempts=service.attempts;
+                        eprintln!("stable id={} family={} code={} opens={} batches={} status={}",app.active_theme.id,app.editor.read(c).theme().body_font_family,app.editor.read(c).theme().mono_font_family,reads,attempts,app.status);
+                        if case=="user" {
+                            let action=ThemeAction::SelectTheme("NewInk".into());
+                            assert!(app.theme_actions().iter().any(|(a,_,_)|a==&action));
+                            app.dispatch_theme(action,w,c);
+                            assert_eq!(app.active_theme.id,"NewInk");
+                            assert_eq!(app.editor.read(c).document.prefix(8192).unwrap(),source);
+                            eprintln!("manual_rescan=ok id=NewInk");
+                        }
+                        if case=="broken-font"{
+                            assert!(!app.font_request.faces.body);
+                            assert!(app.font_request.faces.code);
+                            assert!(app.status.contains("wenkai.regular"));
+                        }
+                        if case=="matrix"{
+                            assert!(app.font_request.faces.body && app.font_request.faces.code);
+                            let mut geometry=None;
+                            let mut paints=std::collections::BTreeSet::new();
+                            for mode in [Mode::Light,Mode::Dark]{
+                                app.dispatch_theme(ThemeAction::DocumentMode(mode),w,c);
+                                for pattern in [Paper::Plain,Paper::Dots,Paper::Ruled]{
+                                    app.dispatch_theme(ThemeAction::Paper(pattern),w,c);
+                                    let r=&app.active_theme;
+                                    assert_eq!(r.is_dark,mode==Mode::Dark);
+                                    assert_eq!(*geometry.get_or_insert(r.layout_key),r.layout_key);
+                                    assert!(paints.insert(r.paint_key));
+                                    assert_eq!(app.editor.read(c).document.prefix(8192).unwrap(),source);
+                                    eprintln!("matrix {} {:?} {:?} digest={:x?}",r.id,mode,r.paper.pattern,r.digest);
+                                }
+                            }
+                            assert_eq!(paints.len(),6);
+                            app.editor.update(c,|e,c|e.replace_and_mark_text_in_range(None,"ni",Some(2..2),w,c));
+                            for i in 0..10{
+                                app.dispatch_theme(ThemeAction::DocumentMode(if i%2==0{Mode::Light}else{Mode::Dark}),w,c);
+                            }
+                            app.editor.update(c,|e,c|{
+                                assert!(e.is_composing());
+                                assert_eq!(e.document.version(),0);
+                                assert!(!e.document.can_undo()&&!e.document.can_redo()&&!e.document.is_dirty());
+                                assert!(e.marked_text_range(w,c).is_some());
+                                e.replace_text_in_range(None,"你",w,c);
+                                e.undo(w,c);
+                                assert_eq!(e.document.prefix(8192).unwrap(),source);
+                                assert!(!e.document.is_dirty());
+                            });
+                            app.new_tab(w,c);
+                            assert!(Arc::ptr_eq(&app.active_theme,app.editor.read(c).snapshot()));
+                            app.next_tab(w,c);
+                            assert!(Arc::ptr_eq(&app.active_theme,app.editor.read(c).snapshot()));
+                            eprintln!("matrix_pass selected={} composition=ok undo=ok stable_source=true",app.active_theme.id);
+                        }else if case=="restart"{
+                            assert!(app.active_theme.is_dark);
+                            assert_eq!(app.active_theme.paper.pattern,papyrus_theme::Pattern::Ruled);
+                            assert!(app.font_request.faces.body);
+                        }else if case=="write-failure"{
+                            app.dispatch_theme(ThemeAction::SelectTheme("Vellum".into()),w,c);
+                            assert_eq!(app.active_theme.id,"Vellum");
+                            app.dispatch_theme(ThemeAction::DocumentMode(Mode::Dark),w,c);
+                            assert!(app.active_theme.is_dark);
+                            assert!(app.status.contains("仅本次生效"),"{}",app.status);
+                            eprintln!("write_failure {}",app.status);
+                        }
+                    })).unwrap().unwrap();
+                    cx.background_executor().timer(Duration::from_millis(250)).await;
+                    cx.update(|_,c|{
+                        if let Some(peer)=peer{
+                            let current=weak.upgrade().unwrap();
+                            assert!(Arc::ptr_eq(&current.read(c).active_theme,&peer.read(c).unwrap().active_theme));
+                            eprintln!("multi_window_snapshot=true");
+                        }
+                        eprintln!("THEME_PASS {case}");
+                        c.quit();
+                    }).unwrap();
+                }).detach();
+            });
+            view
         }).unwrap();
         cx.activate(true);
     });

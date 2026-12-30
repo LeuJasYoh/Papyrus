@@ -68,7 +68,11 @@ impl Papyrus {
     }
     fn activate_tab(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.editor.update(cx, |e, c| {
-            e.install_fonts(self.font_request.faces.clone(), c)
+            e.install_snapshot(
+                self.active_theme.clone(),
+                self.font_request.faces.clone(),
+                c,
+            )
         });
         self.editor.read(cx).focus_handle(cx).focus(w, cx);
         if self.editor.read(cx).document.is_large()
@@ -216,7 +220,7 @@ impl Papyrus {
         self.activate_tab(w, cx);
     }
     pub(crate) fn tab_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = papyrus_theme::preset(self.active_theme);
+        let theme = self.active_theme.clone();
         let strip_bg = rgb(theme.surface_bg.to_u32_rgb());
         let active_bg = rgb(theme.page_bg.to_u32_rgb());
         let border = rgb(theme.border_color.to_u32_rgb());

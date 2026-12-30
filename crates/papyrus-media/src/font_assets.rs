@@ -253,3 +253,44 @@ impl FontAsset {
             .collect()
     }
 }
+
+/// Called only after the local user grants permission for this exact digest.
+pub fn imported_family(data: &[u8], digest: &str) -> Result<String, String> {
+    if data.len() > 48 * 1024 * 1024
+        || data.get(..4) != Some(&[0, 1, 0, 0])
+        || format!("{:x}", Sha256::digest(data)) != digest
+    {
+        return Err("original.ttf: size, format or SHA-256 mismatch".into());
+    }
+    let face = ttf_parser::Face::parse(data, 0).map_err(|e| e.to_string())?;
+    if face.is_italic()
+        || face.weight().to_number() != 400
+        || face.is_variable()
+        || face.tables().glyf.is_none()
+        || face.tables().cmap.is_none()
+        || face
+            .raw_face()
+            .table_records
+            .into_iter()
+            .any(|r| face.raw_face().table(r.tag).is_none())
+        || face.glyph_index('A').is_none()
+        || face
+            .names()
+            .into_iter()
+            .all(|n| n.name_id != 6 || n.to_string().is_none())
+    {
+        return Err("original.ttf: expected a static Regular TrueType face".into());
+    }
+    face.names()
+        .into_iter()
+        .filter(|n| n.name_id == 1)
+        .filter_map(|n| n.to_string())
+        .find(|name| {
+            !name.trim().is_empty()
+                && name.len() <= 128
+                && name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+        })
+        .ok_or_else(|| "original.ttf: invalid family name".into())
+}

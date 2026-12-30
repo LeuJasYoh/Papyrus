@@ -23,6 +23,7 @@ papyrus-theme = { path = "../papyrus-theme" }
 papyrus-platform = { path = "../papyrus-platform" }
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 

@@ -272,8 +272,11 @@ impl Papyrus {
         self.font_request.pending = false;
         self.font_request.faces = faces.clone();
         for editor in std::iter::once(&self.editor).chain(self.tabs.iter().map(|t| &t.editor)) {
-            editor.update(cx, |e, c| e.install_fonts(faces.clone(), c));
+            editor.update(cx, |e, c| {
+                e.install_snapshot(self.active_theme.clone(), faces.clone(), c)
+            });
         }
+        self.sync_auxiliary_editor_themes(cx);
         if self.status.starts_with("正在加载字体") {
             self.status.clear()
         }

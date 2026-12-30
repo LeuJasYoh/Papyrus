@@ -201,7 +201,7 @@ impl Element for SourceSurface {
                         let font_size = *font_size;
                         let line_height = *line_height;
                         let mut font = window.text_style().font();
-                        font.family = theme.mono_font_family.into();
+                        font.family = theme.mono_font_family.clone().into();
                         let run = TextRun {
                             len: label.len(),
                             font,
@@ -229,7 +229,7 @@ impl Element for SourceSurface {
                         let font_size = *font_size;
                         let line_height = *line_height;
                         let mut font = window.text_style().font();
-                        font.family = theme.mono_font_family.into();
+                        font.family = theme.mono_font_family.clone().into();
                         let run = TextRun {
                             len: lang.len(),
                             font,

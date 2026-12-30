@@ -169,11 +169,7 @@ pub fn evaluate_command(id: CommandId, ctx: &CommandContext) -> CommandState {
         CommandId::ViewTypewriterMode => ctx.typewriter_mode,
         CommandId::ViewStatusBar => ctx.show_status_bar,
         CommandId::ViewToolbar => ctx.show_toolbar,
-        CommandId::ThemeSelectGithub => ctx.active_theme_id == "github",
-        CommandId::ThemeSelectFl => ctx.active_theme_id == "papyrus-tex-fl",
-        CommandId::ThemeSelectNl => ctx.active_theme_id == "papyrus-tex-nl",
-        CommandId::ThemeSelectFd => ctx.active_theme_id == "papyrus-tex-fd",
-        CommandId::ThemeSelectNd => ctx.active_theme_id == "papyrus-tex-nd",
+
         _ => false,
     };
 

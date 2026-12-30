@@ -68,3 +68,16 @@ JetBrainsMono-Bold 的 name 2 为 Bold，OS/2.usWeightClass 原值为 558。清�
 | jetbrains-mono/JetBrainsMono-Italic.ttf | 2.305 | 276084 | 6dc8e1322d4b2013b64e277bf66abc6748207c46a590471d4296876c2c235d0c | [上游](https://github.com/JetBrains/JetBrainsMono/blob/19371302b95d218af43299bce79ddbddd0bc364d/fonts/ttf/JetBrainsMono-Italic.ttf) |
 | jetbrains-mono/JetBrainsMono-Bold.ttf | 2.305 | 274096 | d22c4f3821d725eb01210d278d95dfcfcaadc34699a06658d47c8a5cc5830ada | [上游](https://github.com/JetBrains/JetBrainsMono/blob/19371302b95d218af43299bce79ddbddd0bc364d/fonts/ttf/JetBrainsMono-Bold.ttf) |
 | jetbrains-mono/OFL.txt | 2.305 | 4492 | 4d9694c4844a13ea377458c3f98c90d2bf83d3c214612dcae2b7808406520708 | [上游](https://github.com/JetBrains/JetBrainsMono/blob/19371302b95d218af43299bce79ddbddd0bc364d/OFL.txt) |
+
+## 内置文档主题
+
+六个 Papyrus 原创 JSON 文件采用 MIT 许可。每项以源文件原样暂存至同级安装路径，进入安装包与便携目录白名单。旧五包保留拆分前的排版和配色，新增双模式包依据本项目的 Vellum 方案。各自引用的字体适用上面的独立许可。
+
+| 文件 | SHA-256 |
+| --- | --- |
+| `themes/github/theme.json` | `61d7e93bdf349dd771ff26727025bd61afb7c8f93b7990e5e4ffdd874f70b3f5` |
+| `themes/papyrus-tex-fd/theme.json` | `a6ff230c9661231858990687dc0f4a00b7da33c37bc891b089dd666e87114802` |
+| `themes/papyrus-tex-fl/theme.json` | `69454dc07d5e0529261d4ad92db28758a8228c2a956a2ba916dc0ffa8107a9a8` |
+| `themes/papyrus-tex-nd/theme.json` | `da425492b6e70c6dce3bcf8f0af8412c6e58d268fae18b3015990684c0e96aeb` |
+| `themes/papyrus-tex-nl/theme.json` | `8edd47330262e1752063250e989ff28c4447ca992862cc6c392fcc2113a9e604` |
+| `themes/Vellum/theme.json` | `266fcd701d1625aaf83384fadf0e106e6696e318d91a89af14d041c72cd5c67b` |

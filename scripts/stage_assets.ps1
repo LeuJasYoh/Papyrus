@@ -20,6 +20,32 @@ $actual = Get-ChildItem $root -Recurse -File -Force | ForEach-Object {
 if ($paths.Count -ne 7 -or (Compare-Object $paths $actual -CaseSensitive)) {
     throw 'Unexpected font asset inventory'
 }
+$themeRoot = Join-Path (Split-Path $PSScriptRoot) 'themes'
+$themeIds = @('github', 'papyrus-tex-fd', 'papyrus-tex-fl', 'papyrus-tex-nd', 'papyrus-tex-nl', 'Vellum')
+$themePaths = @($themeIds | ForEach-Object { "$_/theme.json" })
+$ledger=Get-Content -LiteralPath (Join-Path (Split-Path $PSScriptRoot) 'docs/asset_ledger.md') -Raw -Encoding utf8
+if ((Get-Item $themeRoot).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'linked theme root' }
+$subdirs=Get-ChildItem -LiteralPath $themeRoot -Directory -Force
+if (Compare-Object $themeIds $subdirs.Name -CaseSensitive) {throw 'unexpected theme directory'}
+foreach ($folder in $subdirs) {
+    if ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint) {throw "Theme link: $folder"}
+    if (Get-ChildItem -LiteralPath $folder.FullName -Directory -Force) {throw "Nested theme folder: $folder"}
+}
+$inventory = Get-ChildItem -LiteralPath $themeRoot -Recurse -Force -File | ForEach-Object {
+    if ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Theme link: $($_.FullName)" }
+    [IO.Path]::GetRelativePath($themeRoot,$_.FullName).Replace('\','/')
+}
+if (Compare-Object $themePaths $inventory -CaseSensitive) { throw "Invalid theme inventory" }
+foreach ($id in $themeIds) {
+    $folder=Get-Item -LiteralPath "$themeRoot/$id"
+    if ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Theme link: $id" }
+    $digest=(Get-FileHash -LiteralPath "$themeRoot/$id/theme.json").Hash.ToLowerInvariant()
+    if (!$ledger.Contains('| ' + [char]96 + "themes/$id/theme.json" + [char]96 + ' | ' + [char]96 + $digest + [char]96 + ' |')) {
+        throw "Theme ledger hash mismatch: $id"
+    }
+    $json=Get-Content -LiteralPath "$themeRoot/$id/theme.json" -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+    if ($json.id -cne $id -or $json.schemaVersion -ne 1) { throw "Invalid package: $id" }
+}
 if ($CheckOnly) { return }
 if (!$Destination) { throw 'Missing staging destination' }
 foreach ($relative in $paths) {
@@ -29,5 +55,15 @@ foreach ($relative in $paths) {
     Copy-Item -LiteralPath $source -Destination $target
     if ((Get-FileHash $target).Hash -ne (Get-FileHash $source).Hash) {
         throw "Staging mismatch: $target"
+    }
+}
+
+foreach ($relative in $themePaths) {
+    $target = Join-Path $Destination "themes/$relative"
+    New-Item -ItemType Directory -Force -Path (Split-Path $target) | Out-Null
+    $source = Join-Path $themeRoot $relative
+    Copy-Item -LiteralPath $source -Destination $target
+    if ((Get-FileHash $target).Hash -ne (Get-FileHash $source).Hash) {
+        throw "Theme staging mismatch: $target"
     }
 }

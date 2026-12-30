@@ -1,0 +1,189 @@
+{
+  "schemaVersion": 1,
+  "id": "Vellum",
+  "name": "Vellum",
+  "modes": {
+    "Light": {
+      "paper": {
+        "background": "#F8F6F0",
+        "code": "#EFEDE6",
+        "surface": "#F2F0E9",
+        "pattern": "plain",
+        "dots": {
+          "spacingPx": 24,
+          "diameterPx": 1.2,
+          "opacity": 0.08
+        },
+        "ruled": {
+          "opacity": 0.05,
+          "offsetEm": 0.18
+        }
+      },
+      "ink": {
+        "body": "#303632",
+        "secondary": "#60645F",
+        "heading": "#285775",
+        "link": "#285775",
+        "annotation": "#984B36",
+        "highlight": "#F3CB48",
+        "rule": "#52645E",
+        "selection": "#C7DFED",
+        "selectionText": "#152F42",
+        "math": "#303632",
+        "diagramLine": "#285775",
+        "diagramFill": "#EFEDE6",
+        "diagramText": "#303632",
+        "syntaxComment": "#555F55",
+        "syntaxKeyword": "#285775",
+        "syntaxString": "#804132"
+      }
+    },
+    "Dark": {
+      "paper": {
+        "background": "#202626",
+        "code": "#303837",
+        "surface": "#28302F",
+        "pattern": "plain",
+        "dots": {
+          "spacingPx": 24,
+          "diameterPx": 1.2,
+          "opacity": 0.08
+        },
+        "ruled": {
+          "opacity": 0.05,
+          "offsetEm": 0.18
+        }
+      },
+      "ink": {
+        "body": "#DEDFD5",
+        "secondary": "#ABB4AC",
+        "heading": "#94C9E3",
+        "link": "#94C9E3",
+        "annotation": "#ECA78B",
+        "highlight": "#E2B953",
+        "rule": "#A8BBB4",
+        "selection": "#355669",
+        "selectionText": "#FAFAF3",
+        "math": "#DEDFD5",
+        "diagramLine": "#94C9E3",
+        "diagramFill": "#303837",
+        "diagramText": "#DEDFD5",
+        "syntaxComment": "#ABB4AC",
+        "syntaxKeyword": "#94C9E3",
+        "syntaxString": "#ECA78B"
+      }
+    }
+  },
+  "typography": {
+    "h1Centered": false,
+    "tableThreeLine": false,
+    "headingUnderlineH1H2": false,
+    "blockquoteAlwaysBar": false,
+    "pageFrameBorder": false,
+    "codeBlockRadiusPx": 0.0
+  },
+  "fontRoles": {
+    "body": {
+      "faces": [
+        "wenkai.regular",
+        "system.cjk",
+        "system.symbol",
+        "system.emoji"
+      ],
+      "sizePx": 17,
+      "weight": 400,
+      "lineHeight": 1.8
+    },
+    "heading": {
+      "faces": [
+        "wenkai.regular",
+        "system.cjk"
+      ],
+      "sizePx": 17,
+      "weight": 400,
+      "lineHeight": 1.45
+    },
+    "code": {
+      "faces": [
+        "jb.regular",
+        "wenkai.regular",
+        "system.mono",
+        "system.cjk",
+        "system.symbol"
+      ],
+      "sizePx": 15,
+      "weight": 400,
+      "lineHeight": 1.6
+    },
+    "annotation": {
+      "faces": [
+        "wenkai.regular",
+        "system.cjk"
+      ],
+      "sizePx": 16,
+      "weight": 400,
+      "lineHeight": 1.65
+    },
+    "mathText": {
+      "faces": [
+        "wenkai.regular",
+        "system.cjk",
+        "system.symbol"
+      ],
+      "sizePx": 17,
+      "weight": 400,
+      "lineHeight": 1.8
+    },
+    "diagram": {
+      "faces": [
+        "wenkai.regular",
+        "system.cjk",
+        "system.symbol"
+      ],
+      "sizePx": 16,
+      "weight": 400,
+      "lineHeight": 1.5
+    },
+    "codeItalic": "jb.italic",
+    "codeBold": "jb.bold",
+    "italicComments": true,
+    "codeLigatures": true,
+    "headingScales": [
+      1.65,
+      1.35,
+      1.15,
+      1.08,
+      1.0,
+      1.0
+    ],
+    "paragraphGapEm": 0.65,
+    "columnWidthPx": 800
+  },
+  "strokes": {
+    "version": 1,
+    "quote": {
+      "widthPx": 1.6,
+      "amplitudePx": 0.35,
+      "opacity": 0.8
+    },
+    "divider": {
+      "widthPx": 1.0,
+      "amplitudePx": 0.35,
+      "opacity": 0.62
+    },
+    "highlight": {
+      "opacity": 0.24,
+      "heightEm": 0.72,
+      "overhangPx": 1.5
+    },
+    "table": {
+      "widthPx": 1,
+      "amplitudePx": 0,
+      "opacity": 0.42
+    },
+    "annotation": {
+      "markerWidthPx": 2,
+      "showMarker": true
+    }
+  }
+}

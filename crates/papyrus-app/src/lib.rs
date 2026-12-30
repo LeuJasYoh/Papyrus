@@ -332,8 +332,35 @@ mod tests {
         }
     }
 
+    // These isolated editor windows bypass Papyrus::new and the application bootstrap.
+    fn seed_editor_themes(cx: &mut TestAppContext) {
+        use std::{fs, path::Path};
+        let temp = tempfile::tempdir().unwrap();
+        let staged = temp.path().join("独立窗口/themes");
+        for id in papyrus_theme::BUILTINS {
+            let dir = staged.join(id);
+            fs::create_dir_all(&dir).unwrap();
+            fs::copy(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../themes")
+                    .join(id)
+                    .join("theme.json"),
+                dir.join("theme.json"),
+            )
+            .unwrap();
+        }
+        let index = papyrus_theme::Catalog::scan(&staged, None, |p| fs::File::open(p)).unwrap();
+        assert_eq!(index.len(), 6, "{:?}", index.diagnostics);
+        let theme = index.choose(
+            &papyrus_config::AppSettings::default().light_theme_id,
+            Default::default(),
+        );
+        cx.update(|app| app.set_global(papyrus_editor::ThemeSeed(theme)));
+    }
+
     #[gpui::test]
     fn ime_preedit_stays_out_of_document_until_commit(cx: &mut TestAppContext) {
+        seed_editor_themes(cx);
         use gpui::EntityInputHandler;
         use papyrus_core::Document;
         use papyrus_editor::Editor;
@@ -364,6 +391,7 @@ mod tests {
 
     #[gpui::test]
     fn chinese_composition_replaces_only_the_selected_table_text(cx: &mut TestAppContext) {
+        seed_editor_themes(cx);
         use gpui::EntityInputHandler;
         use papyrus_core::Document;
         use papyrus_editor::Editor;
@@ -448,6 +476,7 @@ mod tests {
 
     #[gpui::test]
     fn auto_pair_handles_cjk_boundaries_and_ime_coexistence(cx: &mut TestAppContext) {
+        seed_editor_themes(cx);
         use gpui::EntityInputHandler;
         use papyrus_core::Document;
         use papyrus_editor::Editor;

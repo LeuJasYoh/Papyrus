@@ -6,6 +6,7 @@ mod placement;
 mod recovery;
 mod save;
 mod shell;
+mod theme_catalog;
 use gpui::Focusable;
 mod export_ui;
 mod logging;
@@ -31,7 +32,7 @@ use papyrus_commands::{MenuGroup, OverlayManager};
 use papyrus_config::{AppSettings, SessionState, SessionStore, SettingsStore, StoragePaths};
 use papyrus_core::Document;
 use papyrus_editor::Editor;
-use papyrus_theme::{ThemeId, ViewZoom};
+use papyrus_theme::{ResolvedTheme, ViewZoom};
 use papyrus_vfs::{Encoding, FileSession, LoadedDocument};
 
 actions!(
@@ -150,7 +151,9 @@ struct Papyrus {
     record_history: std::rc::Rc<std::cell::Cell<bool>>,
     session_state: std::rc::Rc<std::cell::RefCell<SessionState>>,
     font_request: font_loader::Request,
-    active_theme: ThemeId,
+    active_theme: Arc<ResolvedTheme>,
+    themes: Arc<papyrus_theme::Catalog>,
+    dark_window: bool,
     zoom: ViewZoom,
     zoom_hint_rev: u64,
     zoom_hint_visible: bool,
@@ -176,6 +179,7 @@ impl Papyrus {
         path: Option<PathBuf>,
         safe_mode: bool,
     ) -> Self {
+        theme_catalog::initialize(safe_mode, cx);
         let editor = cx.new(|cx| Editor::new(Document::new(""), cx));
         editor.read(cx).focus_handle(cx).focus(window, cx);
         Self::attach_editor_subscriptions(&editor, window, cx);
@@ -204,13 +208,13 @@ impl Papyrus {
             window.appearance(),
             gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
         );
-        let theme_key = if settings.use_separate_dark_theme && is_dark_window {
-            settings.dark_theme_id.as_str()
-        } else {
-            settings.light_theme_id.as_str()
-        };
-        let wants_fonts = theme_key == "Vellum";
-        let active_theme = ThemeId::from_id(theme_key).unwrap_or_default();
+        let mut settings = settings;
+        let service = cx.global::<theme_catalog::Themes>();
+        service.prefs.apply(&mut settings);
+        let themes = service.index.clone();
+        let active_theme = service.resolve(&settings, is_dark_window);
+        let initial_issue =
+            theme_catalog::diagnostic(&themes, &settings, is_dark_window, &active_theme);
         let zoom = ViewZoom::new(settings.default_zoom_level);
         let custom_font = settings
             .use_custom_font_size
@@ -228,7 +232,7 @@ impl Papyrus {
         let heading_style = settings.heading_style;
         editor.update(cx, |e, cx| {
             e.preferred_newline = default_newline(&settings).into();
-            e.theme_id = active_theme;
+            e.install_snapshot(active_theme.clone(), Default::default(), cx);
             e.zoom = zoom;
             e.custom_font_size = custom_font;
             e.zoom_by_ctrl_wheel = zoom_wheel;
@@ -285,6 +289,8 @@ impl Papyrus {
             session_state: std::rc::Rc::new(std::cell::RefCell::new(session_state)),
             font_request: Default::default(),
             active_theme,
+            themes,
+            dark_window: is_dark_window,
             zoom,
             zoom_hint_rev: 0,
             zoom_hint_visible: false,
@@ -302,8 +308,18 @@ impl Papyrus {
             sidebar_before_source: None,
             pending_close_after_save: None,
         };
-        this.sync_auxiliary_editor_themes(active_theme, cx);
-        let init_dark = papyrus_theme::preset(active_theme).is_dark;
+        this.sync_auxiliary_editor_themes(cx);
+        cx.observe_global_in::<theme_catalog::Themes>(window, |app, w, c| {
+            app.dark_window = theme_catalog::dark(w);
+            app.sync_snapshot(c);
+        })
+        .detach();
+        cx.observe_window_appearance(window, |app, w, c| {
+            app.dark_window = theme_catalog::dark(w);
+            app.sync_snapshot(c);
+        })
+        .detach();
+        let init_dark = this.active_theme.is_dark;
         cx.on_next_frame(window, move |_, _, _| {
             papyrus_platform::sync_window_dark_titlebar(init_dark);
         });
@@ -316,7 +332,10 @@ impl Papyrus {
         } else if !safe_mode {
             this.apply_startup_action(window, cx);
         }
-        if !safe_mode && wants_fonts {
+        if let Some(message) = initial_issue {
+            this.status = message;
+        }
+        if !this.active_theme.roles.embedded().is_empty() {
             this.request_fonts(true, cx);
         }
         this
@@ -823,7 +842,7 @@ impl Papyrus {
             "Papyrus {}\nOS: {}\nTheme: {}\nZoom: {}%\nSpellcheck packs: {:?}",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
-            self.active_theme.id(),
+            self.active_theme.id,
             self.zoom.percent(),
             langs,
         );
@@ -987,7 +1006,7 @@ impl Papyrus {
         }
     }
 
-    fn sync_auxiliary_editor_themes(&self, theme: ThemeId, cx: &mut Context<Self>) {
+    fn sync_auxiliary_editor_themes(&self, cx: &mut Context<Self>) {
         for input in [
             &self.search_drawer.query_input,
             &self.search_drawer.replace_input,
@@ -997,30 +1016,14 @@ impl Papyrus {
             &self.knowledge.rename.input,
             &self.sidebar.query,
         ] {
-            input.update(cx, |e, c| e.set_theme(theme, c));
+            input.update(cx, |e, c| {
+                e.install_snapshot(
+                    self.active_theme.clone(),
+                    self.font_request.faces.clone(),
+                    c,
+                )
+            });
         }
-    }
-
-    fn select_theme(&mut self, theme: ThemeId, window: &Window, cx: &mut Context<Self>) {
-        self.request_fonts(false, cx);
-        self.active_theme = theme;
-        self.editor.update(cx, |e, c| e.set_theme(theme, c));
-        for tab in &self.tabs {
-            tab.editor.update(cx, |e, c| e.set_theme(theme, c));
-        }
-        self.sync_auxiliary_editor_themes(theme, cx);
-        papyrus_platform::sync_window_dark_titlebar(papyrus_theme::preset(theme).is_dark);
-        let is_dark_window = matches!(
-            window.appearance(),
-            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
-        );
-        if self.settings.use_separate_dark_theme && is_dark_window {
-            self.settings.dark_theme_id = theme.id().to_string();
-        } else {
-            self.settings.light_theme_id = theme.id().to_string();
-        }
-        self.persist_settings();
-        cx.notify();
     }
 
     fn apply_zoom(&mut self, zoom: ViewZoom, window: &mut Window, cx: &mut Context<Self>) {
@@ -1514,9 +1517,20 @@ fn main() {
         env!("CARGO_PKG_VERSION"),
         cli.safe_mode
     );
+    let catalog = match theme_catalog::discover(cli.safe_mode) {
+        Ok(catalog) => catalog,
+        Err(error) => {
+            log::error!("{error}");
+            eprintln!("{error}");
+            if !cli.native_smoke {
+                papyrus_platform::diagnostics::show_error_dialog("Papyrus", &error);
+            }
+            std::process::exit(2)
+        }
+    };
     #[cfg(feature = "native-smoke")]
     if cli.native_smoke {
-        return native_smoke::run();
+        return native_smoke::run(catalog, cli.safe_mode);
     }
     match papyrus_platform::diagnostics::preflight_graphics() {
         papyrus_platform::diagnostics::GraphicsPreflight::Hardware => {}
@@ -1551,6 +1565,7 @@ fn main() {
                 .map(|o| o.settings)
                 .unwrap_or_default()
         };
+        theme_catalog::install(catalog, &startup_settings, cx);
         bind_all_keybindings(&startup_settings.custom_keybindings, cx);
         cx.on_window_closed(|cx, id| {
             log::info!("Closed {id:?}, {} windows remaining", cx.windows().len());
@@ -2031,8 +2046,12 @@ mod cli_tests {
                 app.shortcuts_open = false;
 
                 // Theme selection persists in the active appearance slot even when picking dark theme on light window
-                app.select_theme(ThemeId::PapyrusTexFd, w, cx);
-                assert_eq!(app.active_theme, ThemeId::PapyrusTexFd);
+                app.dispatch_theme(
+                    papyrus_commands::ThemeAction::SelectTheme("papyrus-tex-fd".into()),
+                    w,
+                    cx,
+                );
+                assert_eq!(app.active_theme.id, "papyrus-tex-fd");
                 assert_eq!(app.settings.light_theme_id, "papyrus-tex-fd");
 
                 // File tree filter mode (Supported vs All vs Custom)

@@ -1,7 +1,36 @@
 use serde::{Deserialize, Serialize};
+mod catalog;
+mod contrast;
+mod resolve;
+mod schema;
+pub use catalog::*;
+pub use contrast::{composite, contrast};
+pub use resolve::*;
+pub use schema::*;
+#[cfg(test)]
+mod frozen;
+
+impl Serialize for Color {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        ser.serialize_str(&self.to_hex())
+    }
+}
+impl<'de> Deserialize<'de> for Color {
+    fn deserialize<D: serde::Deserializer<'de>>(des: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(des)?;
+        if s.starts_with('#')
+            && matches!(s.len(), 7 | 9)
+            && s.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
+            && let Some(c) = Self::from_hex(&s)
+        {
+            return Ok(c);
+        }
+        Err(serde::de::Error::custom("expected #RRGGBB or #RRGGBBAA"))
+    }
+}
 
 /// Pure GPUI-independent RGBA color value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Color {
     pub r: u8,
     pub g: u8,
@@ -20,6 +49,9 @@ impl Color {
 
     pub fn from_hex(hex: &str) -> Option<Self> {
         let s = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
+        if !s.is_ascii() {
+            return None;
+        }
         match s.len() {
             6 => {
                 let r = u8::from_str_radix(&s[0..2], 16).ok()?;
@@ -154,7 +186,8 @@ pub fn resolve_document_theme(
 }
 
 /// Semantic syntax highlighting palette for fenced code blocks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SyntaxPalette {
     pub keyword: Color,
     pub ty: Color,
@@ -170,41 +203,12 @@ pub struct SyntaxPalette {
     pub variable: Color,
 }
 
-const LIGHT_SYNTAX: SyntaxPalette = SyntaxPalette {
-    keyword: Color::rgb(0xCF, 0x22, 0x2E),
-    ty: Color::rgb(0x95, 0x38, 0x00),
-    string: Color::rgb(0x0A, 0x30, 0x69),
-    number: Color::rgb(0x05, 0x50, 0xAE),
-    comment: Color::rgb(0x6E, 0x77, 0x81),
-    function: Color::rgb(0x82, 0x50, 0xDF),
-    attribute: Color::rgb(0x11, 0x63, 0x29),
-    operator: Color::rgb(0xCF, 0x22, 0x2E),
-    punctuation: Color::rgb(0x57, 0x60, 0x6A),
-    constant: Color::rgb(0x05, 0x50, 0xAE),
-    tag: Color::rgb(0x11, 0x63, 0x29),
-    variable: Color::rgb(0x95, 0x38, 0x00),
-};
-
-const DARK_SYNTAX: SyntaxPalette = SyntaxPalette {
-    keyword: Color::rgb(0xFF, 0x7B, 0x72),
-    ty: Color::rgb(0xFF, 0xA6, 0x57),
-    string: Color::rgb(0xA5, 0xD6, 0xFF),
-    number: Color::rgb(0x79, 0xC0, 0xFF),
-    comment: Color::rgb(0x8B, 0x94, 0x9E),
-    function: Color::rgb(0xD2, 0xA8, 0xFF),
-    attribute: Color::rgb(0x7E, 0xE7, 0x87),
-    operator: Color::rgb(0xFF, 0x7B, 0x72),
-    punctuation: Color::rgb(0x8B, 0x94, 0x9E),
-    constant: Color::rgb(0x79, 0xC0, 0xFF),
-    tag: Color::rgb(0x7E, 0xE7, 0x87),
-    variable: Color::rgb(0xFF, 0xA6, 0x57),
-};
-
 /// Shared semantic typography and color skeleton for Papyrus documents.
 /// Consumed by `papyrus-editor`, `papyrus-typeset`, and `papyrus-media`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DocumentTheme {
-    pub id: ThemeId,
+    pub id: String,
     pub is_dark: bool,
     pub syntax: SyntaxPalette,
     pub page_bg: Color,
@@ -249,313 +253,12 @@ pub struct DocumentTheme {
     pub heading_scales: [f32; 6],
     pub h1_centered: bool,
     pub heading_underline_h1_h2: bool,
-    pub body_font_family: &'static str,
-    pub body_font_fallbacks: &'static [&'static str],
-    pub mono_font_family: &'static str,
-    pub mono_font_fallbacks: &'static [&'static str],
-    pub body_font_stack: &'static str,
-    pub mono_font_stack: &'static str,
-}
-
-const SERIF_PRIMARY: &str = "Times New Roman";
-const SERIF_FALLBACKS: &[&str] = &["Source Han Serif SC", "PingFang SC", "Microsoft YaHei"];
-const SANS_PRIMARY: &str = "Segoe UI";
-const SANS_FALLBACKS: &[&str] = &["Microsoft YaHei UI", "PingFang SC", "Arial"];
-const MONO_PRIMARY: &str = "Consolas";
-const MONO_FALLBACKS: &[&str] = &[
-    "Cascadia Mono",
-    "Source Han Serif SC",
-    "PingFang SC",
-    "Microsoft YaHei",
-];
-const SERIF_STACK: &str = "'Times New Roman', Georgia, Cambria, 'Source Han Serif SC', 'Noto Serif CJK SC', 'Songti SC', 'Microsoft YaHei UI', serif";
-const SANS_STACK: &str =
-    "'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', Helvetica, Arial, sans-serif";
-const MONO_STACK: &str = "'Cascadia Mono', Consolas, 'Courier New', monospace";
-
-const HEADING_SCALES: [f32; 6] = [1.90, 1.50, 1.25, 1.15, 1.10, 1.10];
-const GITHUB_HEADING_SCALES: [f32; 6] = [2.25, 1.75, 1.50, 1.25, 1.00, 1.00];
-
-const ALERT_NOTE: Color = Color::rgb(0x09, 0x69, 0xDA);
-const ALERT_TIP: Color = Color::rgb(0x1F, 0x88, 0x3D);
-const ALERT_IMPORTANT: Color = Color::rgb(0x82, 0x50, 0xDF);
-const ALERT_WARNING: Color = Color::rgb(0x9A, 0x67, 0x00);
-const ALERT_CAUTION: Color = Color::rgb(0xCF, 0x22, 0x2E);
-
-const DARK_ALERT_NOTE: Color = Color::rgb(0x58, 0xA6, 0xFF);
-const DARK_ALERT_TIP: Color = Color::rgb(0x3F, 0xB9, 0x50);
-const DARK_ALERT_IMPORTANT: Color = Color::rgb(0xA3, 0x71, 0xF7);
-const DARK_ALERT_WARNING: Color = Color::rgb(0xD2, 0x99, 0x22);
-const DARK_ALERT_CAUTION: Color = Color::rgb(0xF8, 0x51, 0x49);
-
-pub fn preset(id: ThemeId) -> DocumentTheme {
-    match id {
-        ThemeId::Github => DocumentTheme {
-            id,
-            is_dark: false,
-            syntax: LIGHT_SYNTAX,
-            page_bg: Color::rgb(0xFF, 0xFF, 0xFF),
-            page_frame_border: None,
-            surface_bg: Color::rgb(0xFA, 0xFA, 0xFA),
-            popover_bg: Color::rgb(0xFF, 0xFF, 0xFF),
-            text_primary: Color::rgb(0x33, 0x33, 0x33),
-            bold_color: Color::rgb(0x22, 0x22, 0x22),
-            text_muted: Color::rgb(0x77, 0x77, 0x77),
-            syntax_muted: Color::rgb(0xA7, 0xA7, 0xA7),
-            meta_color: Color::rgb(0xB4, 0x65, 0x4D),
-            heading_color: Color::rgb(0x22, 0x22, 0x22),
-            link_color: Color::rgb(0x41, 0x83, 0xC4),
-            selection_bg: Color::rgb(0xB5, 0xD6, 0xFC),
-            selection_fg: Color::rgb(0x00, 0x00, 0x00),
-            active_item_bg: Color::rgb(0xE6, 0xF0, 0xFE),
-            active_item_fg: Color::rgb(0x22, 0x22, 0x22),
-            caret_color: Color::rgb(0x33, 0x33, 0x33),
-            border_color: Color::rgb(0xEE, 0xEE, 0xEE),
-            blockquote_border: Color::rgb(0xDF, 0xE2, 0xE5),
-            blockquote_bg: Color::rgb(0xFF, 0xFF, 0xFF),
-            blockquote_always_bar: true,
-            inline_code_bg: Color::rgb(0xF3, 0xF4, 0xF4),
-            code_block_bg: Color::rgb(0xF8, 0xF8, 0xF8),
-            code_block_border: Color::rgb(0xE7, 0xEA, 0xED),
-            code_block_radius_px: 3.0,
-            table_header_bg: Color::rgb(0xF8, 0xF8, 0xF8),
-            table_border: Color::rgb(0xDF, 0xE2, 0xE5),
-            table_three_line: false,
-            hr_color: Color::rgb(0xE7, 0xE7, 0xE7),
-            highlight_bg: Color::rgb(0xFF, 0xFF, 0x00),
-            highlight_fg: Color::rgb(0x00, 0x00, 0x00),
-            alert_note: ALERT_NOTE,
-            alert_tip: ALERT_TIP,
-            alert_important: ALERT_IMPORTANT,
-            alert_warning: ALERT_WARNING,
-            alert_caution: ALERT_CAUTION,
-            writing_column_max_width_px: 860.0,
-            base_font_size_px: 16.0,
-            line_height: 1.6,
-            paragraph_spacing_px: 13.0,
-            heading_scales: GITHUB_HEADING_SCALES,
-            h1_centered: false,
-            heading_underline_h1_h2: true,
-            body_font_family: SANS_PRIMARY,
-            body_font_fallbacks: SANS_FALLBACKS,
-            mono_font_family: MONO_PRIMARY,
-            mono_font_fallbacks: MONO_FALLBACKS,
-            body_font_stack: SANS_STACK,
-            mono_font_stack: MONO_STACK,
-        },
-        ThemeId::PapyrusTexFl => DocumentTheme {
-            id,
-            is_dark: false,
-            syntax: LIGHT_SYNTAX,
-            page_bg: Color::rgb(0xFF, 0xFF, 0xFF),
-            page_frame_border: Some(Color::rgb(0xA8, 0xA8, 0xA8)),
-            surface_bg: Color::rgb(0xFF, 0xFF, 0xFF),
-            popover_bg: Color::rgb(0xFF, 0xFF, 0xFF),
-            text_primary: Color::rgb(0x00, 0x00, 0x00),
-            bold_color: Color::rgb(0x00, 0x00, 0x00),
-            text_muted: Color::rgb(0x66, 0x66, 0x66),
-            syntax_muted: Color::rgb(0xC7, 0xC5, 0xC5),
-            meta_color: Color::rgb(0x5B, 0x80, 0x8D),
-            heading_color: Color::rgb(0x00, 0x00, 0x00),
-            link_color: Color::rgb(0x7E, 0x8B, 0x92),
-            selection_bg: Color::rgb(0xDA, 0xE3, 0xEA),
-            selection_fg: Color::rgb(0x00, 0x00, 0x00),
-            active_item_bg: Color::rgb(0xC0, 0xC0, 0xC0),
-            active_item_fg: Color::rgb(0x00, 0x00, 0x00),
-            caret_color: Color::rgb(0x00, 0x00, 0x00),
-            border_color: Color::rgb(0xEA, 0xEA, 0xEA),
-            blockquote_border: Color::rgb(0xB3, 0xB3, 0xB3),
-            blockquote_bg: Color::rgb(0xFF, 0xFF, 0xFF),
-            blockquote_always_bar: false,
-            inline_code_bg: Color::rgb(0xEE, 0xEE, 0xEE),
-            code_block_bg: Color::rgb(0xFF, 0xFF, 0xFF),
-            code_block_border: Color::rgb(0x80, 0x80, 0x80),
-            code_block_radius_px: 0.0,
-            table_header_bg: Color::rgb(0xFF, 0xFF, 0xFF),
-            table_border: Color::rgb(0x00, 0x00, 0x00),
-            table_three_line: true,
-            hr_color: Color::rgb(0x00, 0x00, 0x00),
-            highlight_bg: Color::rgb(0xFF, 0xFF, 0x00),
-            highlight_fg: Color::rgb(0x00, 0x00, 0x00),
-            alert_note: ALERT_NOTE,
-            alert_tip: ALERT_TIP,
-            alert_important: ALERT_IMPORTANT,
-            alert_warning: ALERT_WARNING,
-            alert_caution: ALERT_CAUTION,
-            writing_column_max_width_px: 832.0,
-            base_font_size_px: 16.1,
-            line_height: 1.618,
-            paragraph_spacing_px: 16.1,
-            heading_scales: HEADING_SCALES,
-            h1_centered: true,
-            heading_underline_h1_h2: false,
-            body_font_family: SERIF_PRIMARY,
-            body_font_fallbacks: SERIF_FALLBACKS,
-            mono_font_family: MONO_PRIMARY,
-            mono_font_fallbacks: MONO_FALLBACKS,
-            body_font_stack: SERIF_STACK,
-            mono_font_stack: MONO_STACK,
-        },
-        ThemeId::PapyrusTexNl => DocumentTheme {
-            id,
-            is_dark: false,
-            syntax: LIGHT_SYNTAX,
-            page_bg: Color::rgb(0xFF, 0xFF, 0xFF),
-            page_frame_border: Some(Color::rgb(0xA8, 0xA8, 0xA8)),
-            surface_bg: Color::rgb(0xFA, 0xFA, 0xFA),
-            popover_bg: Color::rgb(0xFF, 0xFF, 0xFF),
-            text_primary: Color::rgb(0x00, 0x00, 0x00),
-            bold_color: Color::rgb(0x00, 0x00, 0x00),
-            text_muted: Color::rgb(0x66, 0x66, 0x66),
-            syntax_muted: Color::rgb(0xC7, 0xC5, 0xC5),
-            meta_color: Color::rgb(0x5B, 0x80, 0x8D),
-            heading_color: Color::rgb(0x00, 0x00, 0x00),
-            link_color: Color::rgb(0x7E, 0x8B, 0x92),
-            selection_bg: Color::rgb(0xDA, 0xE3, 0xEA),
-            selection_fg: Color::rgb(0x00, 0x00, 0x00),
-            active_item_bg: Color::rgb(0xF0, 0xF0, 0xF0),
-            active_item_fg: Color::rgb(0x00, 0x00, 0x00),
-            caret_color: Color::rgb(0x00, 0x00, 0x00),
-            border_color: Color::rgb(0xE6, 0xE6, 0xE6),
-            blockquote_border: Color::rgb(0xB3, 0xB3, 0xB3),
-            blockquote_bg: Color::rgb(0xFF, 0xFF, 0xFF),
-            blockquote_always_bar: false,
-            inline_code_bg: Color::rgb(0xEE, 0xEE, 0xEE),
-            code_block_bg: Color::rgb(0xFA, 0xFA, 0xFA),
-            code_block_border: Color::rgb(0x7D, 0x7D, 0x7D),
-            code_block_radius_px: 0.0,
-            table_header_bg: Color::rgb(0xFF, 0xFF, 0xFF),
-            table_border: Color::rgb(0x00, 0x00, 0x00),
-            table_three_line: true,
-            hr_color: Color::rgb(0x00, 0x00, 0x00),
-            highlight_bg: Color::rgb(0xFF, 0xFF, 0x00),
-            highlight_fg: Color::rgb(0x00, 0x00, 0x00),
-            alert_note: ALERT_NOTE,
-            alert_tip: ALERT_TIP,
-            alert_important: ALERT_IMPORTANT,
-            alert_warning: ALERT_WARNING,
-            alert_caution: ALERT_CAUTION,
-            writing_column_max_width_px: 832.0,
-            base_font_size_px: 16.1,
-            line_height: 1.618,
-            paragraph_spacing_px: 16.1,
-            heading_scales: HEADING_SCALES,
-            h1_centered: true,
-            heading_underline_h1_h2: false,
-            body_font_family: SERIF_PRIMARY,
-            body_font_fallbacks: SERIF_FALLBACKS,
-            mono_font_family: MONO_PRIMARY,
-            mono_font_fallbacks: MONO_FALLBACKS,
-            body_font_stack: SERIF_STACK,
-            mono_font_stack: MONO_STACK,
-        },
-        ThemeId::PapyrusTexFd => DocumentTheme {
-            id,
-            is_dark: true,
-            syntax: DARK_SYNTAX,
-            page_bg: Color::rgb(0x22, 0x22, 0x22),
-            page_frame_border: Some(Color::rgb(0xB4, 0xB4, 0xB4)),
-            surface_bg: Color::rgb(0x22, 0x22, 0x22),
-            popover_bg: Color::rgb(0x2A, 0x2A, 0x2A),
-            text_primary: Color::rgb(0xB4, 0xB4, 0xB4),
-            bold_color: Color::rgb(0xFF, 0xFF, 0xFF),
-            text_muted: Color::rgb(0x80, 0x80, 0x80),
-            syntax_muted: Color::rgb(0x68, 0x68, 0x68),
-            meta_color: Color::rgb(0x7D, 0xA3, 0xB0),
-            heading_color: Color::rgb(0xC8, 0xC8, 0xC8),
-            link_color: Color::rgb(0x80, 0x80, 0x80),
-            selection_bg: Color::rgb(0x46, 0x46, 0x46),
-            selection_fg: Color::rgb(0xFF, 0xFF, 0xFF),
-            active_item_bg: Color::rgb(0x46, 0x46, 0x46),
-            active_item_fg: Color::rgb(0xFF, 0xFF, 0xFF),
-            caret_color: Color::rgb(0xB4, 0xB4, 0xB4),
-            border_color: Color::rgb(0x36, 0x36, 0x36),
-            blockquote_border: Color::rgb(0xB3, 0xB3, 0xB3),
-            blockquote_bg: Color::rgb(0x22, 0x22, 0x22),
-            blockquote_always_bar: false,
-            inline_code_bg: Color::rgb(0x49, 0x49, 0x49),
-            code_block_bg: Color::rgb(0x22, 0x22, 0x22),
-            code_block_border: Color::rgb(0x91, 0x91, 0x91),
-            code_block_radius_px: 0.0,
-            table_header_bg: Color::rgb(0x22, 0x22, 0x22),
-            table_border: Color::rgb(0xB4, 0xB4, 0xB4),
-            table_three_line: true,
-            hr_color: Color::rgb(0xB4, 0xB4, 0xB4),
-            highlight_bg: Color::rgb(0x5C, 0x52, 0x18),
-            highlight_fg: Color::rgb(0xF2, 0xEC, 0xBF),
-            alert_note: DARK_ALERT_NOTE,
-            alert_tip: DARK_ALERT_TIP,
-            alert_important: DARK_ALERT_IMPORTANT,
-            alert_warning: DARK_ALERT_WARNING,
-            alert_caution: DARK_ALERT_CAUTION,
-            writing_column_max_width_px: 832.0,
-            base_font_size_px: 16.1,
-            line_height: 1.618,
-            paragraph_spacing_px: 16.1,
-            heading_scales: HEADING_SCALES,
-            h1_centered: true,
-            heading_underline_h1_h2: false,
-            body_font_family: SERIF_PRIMARY,
-            body_font_fallbacks: SERIF_FALLBACKS,
-            mono_font_family: MONO_PRIMARY,
-            mono_font_fallbacks: MONO_FALLBACKS,
-            body_font_stack: SERIF_STACK,
-            mono_font_stack: MONO_STACK,
-        },
-        ThemeId::PapyrusTexNd => DocumentTheme {
-            id,
-            is_dark: true,
-            syntax: DARK_SYNTAX,
-            page_bg: Color::rgb(0x28, 0x28, 0x28),
-            page_frame_border: Some(Color::rgb(0xB4, 0xB4, 0xB4)),
-            surface_bg: Color::rgb(0x32, 0x32, 0x32),
-            popover_bg: Color::rgb(0x32, 0x32, 0x32),
-            text_primary: Color::rgb(0xB4, 0xB4, 0xB4),
-            bold_color: Color::rgb(0xFF, 0xFF, 0xFF),
-            text_muted: Color::rgb(0x80, 0x80, 0x80),
-            syntax_muted: Color::rgb(0x6E, 0x6E, 0x6E),
-            meta_color: Color::rgb(0x7D, 0xA3, 0xB0),
-            heading_color: Color::rgb(0xC8, 0xC8, 0xC8),
-            link_color: Color::rgb(0x80, 0x80, 0x80),
-            selection_bg: Color::rgb(0x46, 0x46, 0x46),
-            selection_fg: Color::rgb(0xFF, 0xFF, 0xFF),
-            active_item_bg: Color::rgb(0x46, 0x46, 0x46),
-            active_item_fg: Color::rgb(0xFF, 0xFF, 0xFF),
-            caret_color: Color::rgb(0xB4, 0xB4, 0xB4),
-            border_color: Color::rgb(0x3E, 0x3E, 0x3E),
-            blockquote_border: Color::rgb(0xB3, 0xB3, 0xB3),
-            blockquote_bg: Color::rgb(0x28, 0x28, 0x28),
-            blockquote_always_bar: false,
-            inline_code_bg: Color::rgb(0x46, 0x46, 0x46),
-            code_block_bg: Color::rgb(0x32, 0x32, 0x32),
-            code_block_border: Color::rgb(0x99, 0x99, 0x99),
-            code_block_radius_px: 0.0,
-            table_header_bg: Color::rgb(0x28, 0x28, 0x28),
-            table_border: Color::rgb(0xB4, 0xB4, 0xB4),
-            table_three_line: true,
-            hr_color: Color::rgb(0xB4, 0xB4, 0xB4),
-            highlight_bg: Color::rgb(0x5C, 0x52, 0x18),
-            highlight_fg: Color::rgb(0xF2, 0xEC, 0xBF),
-            alert_note: DARK_ALERT_NOTE,
-            alert_tip: DARK_ALERT_TIP,
-            alert_important: DARK_ALERT_IMPORTANT,
-            alert_warning: DARK_ALERT_WARNING,
-            alert_caution: DARK_ALERT_CAUTION,
-            writing_column_max_width_px: 832.0,
-            base_font_size_px: 16.1,
-            line_height: 1.618,
-            paragraph_spacing_px: 16.1,
-            heading_scales: HEADING_SCALES,
-            h1_centered: true,
-            heading_underline_h1_h2: false,
-            body_font_family: SERIF_PRIMARY,
-            body_font_fallbacks: SERIF_FALLBACKS,
-            mono_font_family: MONO_PRIMARY,
-            mono_font_fallbacks: MONO_FALLBACKS,
-            body_font_stack: SERIF_STACK,
-            mono_font_stack: MONO_STACK,
-        },
-    }
+    pub body_font_family: String,
+    pub body_font_fallbacks: Vec<String>,
+    pub mono_font_family: String,
+    pub mono_font_fallbacks: Vec<String>,
+    pub body_font_stack: String,
+    pub mono_font_stack: String,
 }
 
 /// Discrete Windows zoom levels `-3..=6` matching 57%–298% body scaling.
@@ -623,6 +326,17 @@ impl ViewZoom {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn preset(id: ThemeId) -> DocumentTheme {
+        test_snapshot(id).document.clone()
+    }
+    #[test]
+    fn frozen_legacy_fields() {
+        let originals: std::collections::BTreeMap<String, DocumentTheme> =
+            serde_json::from_str(super::frozen::ORIGINAL).unwrap();
+        for id in ThemeId::ALL {
+            assert_eq!(&preset(id), &originals[id.id()], "{}", id.id());
+        }
+    }
 
     #[test]
     fn color_hex_roundtrip() {
@@ -641,7 +355,7 @@ mod tests {
         for id in ThemeId::ALL {
             assert_eq!(ThemeId::from_id(id.id()), Some(id));
             let t = preset(id);
-            assert_eq!(t.id, id);
+            assert_eq!(t.id, id.id());
             assert_eq!(t.is_dark, id.is_dark());
             assert!(t.writing_column_max_width_px >= 600.0);
             assert!(t.line_height > 1.2);

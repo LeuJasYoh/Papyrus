@@ -196,11 +196,6 @@ pub enum CommandId {
     ViewSwitchDocuments,
 
     // --- Themes ---
-    ThemeSelectGithub,
-    ThemeSelectFl,
-    ThemeSelectNl,
-    ThemeSelectFd,
-    ThemeSelectNd,
 
     // --- Help ---
     HelpShortcuts,
@@ -1384,12 +1379,6 @@ const SPECS: &[CommandSpec] = &[
         Some("ctrl-tab"),
         Global
     ),
-    // Themes (5 built-in presets, radio group)
-    cmd!(ThemeSelectGithub, "theme.github", Themes, Command, None, Global, radio: "theme"),
-    cmd!(ThemeSelectFl, "theme.papyrus-tex-fl", Themes, Command, None, Global, radio: "theme"),
-    cmd!(ThemeSelectNl, "theme.papyrus-tex-nl", Themes, Command, None, Global, radio: "theme"),
-    cmd!(ThemeSelectFd, "theme.papyrus-tex-fd", Themes, Command, None, Global, radio: "theme"),
-    cmd!(ThemeSelectNd, "theme.papyrus-tex-nd", Themes, Command, None, Global, radio: "theme"),
     // Help
     cmd!(HelpShortcuts, "help.shortcuts", Help, Command, None, Global),
     cmd!(
@@ -1427,5 +1416,32 @@ impl CommandCatalog {
 
     pub fn by_canonical_id(canonical: &str) -> Option<&'static CommandSpec> {
         SPECS.iter().find(|s| s.canonical_id == canonical)
+    }
+}
+
+/// Runtime entries carry owned ids. Static command specifications keep their
+/// small Copy keys for keybindings, persistence and the shortcut editor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThemeAction {
+    SelectTheme(String),
+    DocumentMode(papyrus_config::DocumentMode),
+    Paper(papyrus_config::PatternSetting),
+    ResetPaper,
+    ImportThemeFont,
+    OpenThemeFolder,
+    RescanThemes,
+}
+
+impl ThemeAction {
+    pub fn key(&self) -> String {
+        match self {
+            Self::SelectTheme(id) => format!("theme.{id}"),
+            Self::DocumentMode(mode) => format!("mode.{mode:?}"),
+            Self::Paper(paper) => format!("paper.{paper:?}"),
+            Self::ResetPaper => "paper.reset".into(),
+            Self::ImportThemeFont => "themes.importFont".into(),
+            Self::OpenThemeFolder => "themes.open".into(),
+            Self::RescanThemes => "themes.rescan".into(),
+        }
     }
 }

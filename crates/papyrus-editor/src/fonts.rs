@@ -12,25 +12,35 @@ pub struct DocumentFonts {
 
 impl DocumentFonts {
     pub fn apply(&self, theme: &mut papyrus_theme::DocumentTheme) {
-        if self.body {
-            theme.body_font_family = "LXGW WenKai";
-            theme.body_font_fallbacks = &[
+        if !self.body && theme.body_font_family == "LXGW WenKai" {
+            theme.body_font_family = "Microsoft YaHei".into();
+        }
+        if !self.code && theme.mono_font_family == "JetBrains Mono" {
+            theme.mono_font_family = "Consolas".into();
+        }
+        if self.body && theme.body_font_family == "LXGW WenKai" {
+            theme.body_font_family = "LXGW WenKai".into();
+            theme.body_font_fallbacks = [
                 "Microsoft YaHei",
                 "SimSun",
                 "Segoe UI Symbol",
                 "Cambria Math",
                 "Segoe UI Emoji",
-            ];
+            ]
+            .map(String::from)
+            .to_vec();
         }
-        if self.code {
-            theme.mono_font_family = "JetBrains Mono";
-            theme.mono_font_fallbacks = &[
+        if self.code && theme.mono_font_family == "JetBrains Mono" {
+            theme.mono_font_family = "JetBrains Mono".into();
+            theme.mono_font_fallbacks = [
                 "Consolas",
                 "Microsoft YaHei",
                 "SimSun",
                 "Segoe UI Symbol",
                 "Segoe UI Emoji",
-            ];
+            ]
+            .map(String::from)
+            .to_vec();
         }
     }
 
@@ -149,14 +159,31 @@ impl Editor {
         if self.is_composing() {
             return;
         }
-        if let Some(fonts) = self.pending_fonts.take()
-            && self.document_fonts != fonts
-        {
+        let Some(fonts) = self.pending_fonts.take() else {
+            return;
+        };
+        let next = self
+            .pending_theme
+            .take()
+            .unwrap_or_else(|| self.snapshot.clone());
+        if self.document_fonts != fonts || !Arc::ptr_eq(&self.snapshot, &next) {
             let anchor = self.viewport_anchor();
+            let geometry_changed = self.document_fonts != fonts
+                || self.snapshot.font_generation != next.font_generation
+                || self.snapshot.layout_key != next.layout_key;
+            self.snapshot = next;
             self.document_fonts = fonts;
+            let mut doc = self.snapshot.document.clone();
+            self.document_fonts.apply(&mut doc);
+            self.rendered = Arc::new(doc);
+            // ShapedLine still owns colored runs. Never reuse a stale paint.
             self.shapes = Default::default();
-            self.pin = None;
             self.rows.clear();
+            if !geometry_changed {
+                cx.notify();
+                return;
+            }
+            self.pin = None;
             for grid in &mut self.grid.0 {
                 grid.metrics = None;
             }
@@ -169,6 +196,7 @@ impl Editor {
 mod tests {
     use super::{Bounds, Document, DocumentFonts, Editor, EntityInputHandler, point, px, size};
     use gpui::AppContext;
+    use std::sync::Arc;
     use unicode_segmentation::UnicodeSegmentation;
 
     #[gpui::test]
@@ -188,12 +216,14 @@ mod tests {
                 e.move_to(at as u64, false, w, c);
                 e.replace_and_mark_text_in_range(None, "zhong", Some(5..5), w, c);
                 let marked = e.marked_text_range(w, c);
-                let before = e.theme().mono_font_family;
+                let mut requested = e.snapshot.clone();
+                Arc::make_mut(&mut requested).document.mono_font_family = "JetBrains Mono".into();
+                let before = e.theme().mono_font_family.clone();
                 let faces = DocumentFonts {
                     code: true,
                     ..Default::default()
                 };
-                e.install_fonts(faces.clone(), c);
+                e.install_snapshot(requested.clone(), faces.clone(), c);
                 e.layout_surface(area, w, c);
                 assert_eq!(e.theme().mono_font_family, before);
                 assert_eq!(e.marked_text_range(w, c), marked);

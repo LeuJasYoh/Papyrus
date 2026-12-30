@@ -198,6 +198,45 @@ fn file_identity(_: &File) -> io::Result<((u64, u64), u64)> {
     ))
 }
 
+/// Check the opened handle against the expected absolute path, including
+/// ancestors. Never accept a junction that redirects the package at open time.
+pub fn check_open_path(file: &File, path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+        let mut buf = vec![0u16; 32768];
+        // SAFETY: the file remains alive and the UTF-16 buffer is writable for
+        // the advertised character count. Reject a truncated result.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
+        };
+        if n == 0 || n as usize >= buf.len() {
+            return Err(io::Error::last_os_error());
+        }
+        let actual = PathBuf::from(std::ffi::OsString::from_wide(&buf[..n as usize]));
+        let desired = path.to_string_lossy().replace('/', r"\");
+        let actual = actual.to_string_lossy();
+        if !actual
+            .trim_start_matches(r"\\?\")
+            .eq_ignore_ascii_case(desired.trim_start_matches(r"\\?\"))
+        {
+            return Err(io::Error::other(
+                "opened file path changed or crossed a link",
+            ));
+        }
+    }
+    #[cfg(not(windows))]
+    if file_stamp(file)?.identity != file_stamp(&open_regular(path)?)?.identity
+        || path.canonicalize()? != path
+    {
+        return Err(io::Error::other(
+            "opened file path changed or crossed a link",
+        ));
+    }
+    Ok(())
+}
+
 pub fn open_regular(path: &Path) -> io::Result<File> {
     if fs::symlink_metadata(path)?.file_type().is_symlink() {
         return Err(io::Error::new(

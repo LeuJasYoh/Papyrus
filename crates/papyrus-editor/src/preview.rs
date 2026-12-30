@@ -217,24 +217,24 @@ fn styled(
                 run.color = rgb(theme.highlight_fg.to_u32_rgb()).into();
             }
             Style::Code => {
-                run.font.family = theme.mono_font_family.into();
+                run.font.family = theme.mono_font_family.clone().into();
                 run.font.fallbacks = Some(FontFallbacks::from_fonts(
                     theme
                         .mono_font_fallbacks
                         .iter()
-                        .map(|s| (*s).to_string())
+                        .map(|s| s.to_string())
                         .collect(),
                 ));
                 run.color = rgb(theme.text_primary.to_u32_rgb()).into();
                 run.background_color = Some(rgb(theme.inline_code_bg.to_u32_rgb()).into());
             }
             Style::CodeBlock => {
-                run.font.family = theme.mono_font_family.into();
+                run.font.family = theme.mono_font_family.clone().into();
                 run.font.fallbacks = Some(FontFallbacks::from_fonts(
                     theme
                         .mono_font_fallbacks
                         .iter()
-                        .map(|s| (*s).to_string())
+                        .map(|s| s.to_string())
                         .collect(),
                 ));
                 run.color = rgb(theme.text_primary.to_u32_rgb()).into();
@@ -747,7 +747,7 @@ mod tests {
         let text = "- 第一项\r\n- 第二项\r\n\r\n***嵌套***\r\n";
         let projection = project_text(text);
         let second = text.find("- 第二项").unwrap() as u64;
-        let theme = papyrus_theme::preset(papyrus_theme::ThemeId::default());
+        let theme = crate::test_theme(papyrus_theme::ThemeId::default());
         let row = row(
             &projection,
             "- 第二项",
@@ -769,7 +769,7 @@ mod tests {
             second + "- 第二项".len() as u64
         );
         let start = text.find("***").unwrap() as u64;
-        let theme = papyrus_theme::preset(papyrus_theme::ThemeId::default());
+        let theme = crate::test_theme(papyrus_theme::ThemeId::default());
         let collapsed =
             super::row(&projection, "***嵌套***", start, 0, &base(), &theme, 16.).unwrap();
         assert_eq!(collapsed.text, "嵌套");
@@ -790,7 +790,7 @@ mod tests {
     fn partial_link_selection_ends_before_hidden_destination() {
         let text = "[链接](https://example.com) 完";
         let projection = project_text(text);
-        let theme = papyrus_theme::preset(papyrus_theme::ThemeId::default());
+        let theme = crate::test_theme(papyrus_theme::ThemeId::default());
         let row = row(
             &projection,
             text,
@@ -815,7 +815,7 @@ mod tests {
         let text =
             "# 一级标题\n\n## 二级标题\n\n---\n\n```rust\nlet x = 1;\n```\n\n**亮白粗体** 正文\n";
         let projection = project_text(text);
-        let fd = papyrus_theme::preset(papyrus_theme::ThemeId::PapyrusTexFd);
+        let fd = crate::test_theme(papyrus_theme::ThemeId::PapyrusTexFd);
 
         let h1 = row(
             &projection,
@@ -910,7 +910,7 @@ mod tests {
         assert_eq!(bold_typing.text, "**亮白粗体** 正文");
 
         // Github preset adds H1/H2 underline decoration and left-aligned headings.
-        let gh = papyrus_theme::preset(papyrus_theme::ThemeId::Github);
+        let gh = crate::test_theme(papyrus_theme::ThemeId::Github);
         let gh_h1 = row(
             &projection,
             "# 一级标题",
@@ -946,7 +946,7 @@ mod tests {
     fn single_line_details_summary_never_leaks_closing_tag_in_preview() {
         let doc = "<details><summary>实验记录</summary>测量完成</details>\n";
         let proj = project_text(doc);
-        let theme = papyrus_theme::preset(papyrus_theme::ThemeId::PapyrusTexFl);
+        let theme = crate::test_theme(papyrus_theme::ThemeId::PapyrusTexFl);
         let line = doc.trim_end();
         let preview_row = row(&proj, line, 0, doc.len() as u64, &base(), &theme, 16.1).unwrap();
         assert!(

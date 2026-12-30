@@ -88,17 +88,17 @@ fn plain(text: String, base: &TextRun, font_size: f32, line_height: f32) -> Prev
 fn base(window: &Window, theme: &papyrus_theme::DocumentTheme, preview_mode: bool) -> TextRun {
     let mut font = window.text_style().font();
     font.family = if preview_mode {
-        theme.body_font_family.into()
+        theme.body_font_family.clone().into()
     } else {
-        theme.mono_font_family.into()
+        theme.mono_font_family.clone().into()
     };
     let fallbacks = if preview_mode {
-        theme.body_font_fallbacks
+        &theme.body_font_fallbacks
     } else {
-        theme.mono_font_fallbacks
+        &theme.mono_font_fallbacks
     };
     font.fallbacks = Some(FontFallbacks::from_fonts(
-        fallbacks.iter().map(|s| (*s).to_string()).collect(),
+        fallbacks.iter().map(|s| s.to_string()).collect(),
     ));
     TextRun {
         len: 0,
@@ -917,7 +917,7 @@ mod split_tests {
             underline: None,
             strikethrough: None,
         };
-        let theme = papyrus_theme::preset(papyrus_theme::ThemeId::default());
+        let theme = crate::test_theme(papyrus_theme::ThemeId::default());
 
         let pct = |samples: &mut Vec<u128>, p: f64| -> f64 {
             samples.sort_unstable();

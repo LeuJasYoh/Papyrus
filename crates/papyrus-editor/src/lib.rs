@@ -256,7 +256,9 @@ pub struct SpellingIssueSpan {
 pub struct Editor {
     pub document: Document,
     pub path: Option<std::path::PathBuf>,
-    pub theme_id: papyrus_theme::ThemeId,
+    snapshot: Arc<papyrus_theme::ResolvedTheme>,
+    pending_theme: Option<Arc<papyrus_theme::ResolvedTheme>>,
+    rendered: Arc<papyrus_theme::DocumentTheme>,
     pub zoom: papyrus_theme::ViewZoom,
     pub custom_font_size: Option<u8>,
     pub zoom_by_ctrl_wheel: bool,
@@ -319,12 +321,47 @@ pub struct Editor {
     code_highlights: CodeHighlightCache,
 }
 
+pub struct ThemeSeed(pub Arc<papyrus_theme::ResolvedTheme>);
+impl gpui::Global for ThemeSeed {}
+fn initial_snapshot(cx: &App) -> Arc<papyrus_theme::ResolvedTheme> {
+    if let Some(seed) = cx.try_global::<ThemeSeed>() {
+        return seed.0.clone();
+    }
+    #[cfg(test)]
+    {
+        test_theme(Default::default())
+    }
+    #[cfg(not(test))]
+    {
+        panic!("theme catalog must be validated before constructing an editor")
+    }
+}
+#[cfg(test)]
+fn test_theme(id: papyrus_theme::ThemeId) -> Arc<papyrus_theme::ResolvedTheme> {
+    static INDEX: std::sync::OnceLock<papyrus_theme::Catalog> = std::sync::OnceLock::new();
+    INDEX
+        .get_or_init(|| {
+            papyrus_theme::Catalog::scan(
+                &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes"),
+                None,
+                |p| std::fs::File::open(p),
+            )
+            .unwrap()
+        })
+        .choose(id.id(), Default::default())
+}
+
 impl Editor {
     pub fn new(document: Document, cx: &mut Context<Self>) -> Self {
+        let snapshot = initial_snapshot(cx);
+        let mut initial = snapshot.document.clone();
+        DocumentFonts::default().apply(&mut initial);
         Self {
             document,
             path: None,
-            theme_id: papyrus_theme::ThemeId::default(),
+            rendered: Arc::new(initial),
+            snapshot,
+            pending_theme: None,
             zoom: papyrus_theme::ViewZoom::default(),
             custom_font_size: None,
             zoom_by_ctrl_wheel: true,
@@ -750,25 +787,25 @@ impl Editor {
         cx.notify();
     }
 
-    pub fn theme(&self) -> papyrus_theme::DocumentTheme {
-        let mut theme = papyrus_theme::preset(self.theme_id);
-        self.document_fonts.apply(&mut theme);
-        theme
+    pub fn theme(&self) -> Arc<papyrus_theme::DocumentTheme> {
+        self.rendered.clone()
+    }
+    pub fn snapshot(&self) -> &Arc<papyrus_theme::ResolvedTheme> {
+        &self.snapshot
+    }
+    pub fn install_snapshot(
+        &mut self,
+        theme: Arc<papyrus_theme::ResolvedTheme>,
+        fonts: DocumentFonts,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_theme = Some(theme);
+        self.install_fonts(fonts, cx);
     }
 
     pub fn effective_font_size_px(&self) -> f32 {
         self.zoom
             .effective_font_size_px(self.theme().base_font_size_px, self.custom_font_size)
-    }
-
-    pub fn set_theme(&mut self, id: papyrus_theme::ThemeId, cx: &mut Context<Self>) {
-        if self.theme_id != id {
-            self.theme_id = id;
-            for g in &mut self.grid.0 {
-                g.metrics = None;
-            }
-            cx.notify();
-        }
     }
 
     pub fn set_dialect(&mut self, dialect: papyrus_config::DialectOptions, cx: &mut Context<Self>) {
@@ -1495,8 +1532,12 @@ mod tests {
         let editor = cx.new(|cx| super::Editor::new(doc, cx));
 
         editor.update(cx, |e, cx| {
-            e.set_theme(papyrus_theme::ThemeId::PapyrusTexFd, cx);
-            assert_eq!(e.theme_id, papyrus_theme::ThemeId::PapyrusTexFd);
+            e.install_snapshot(
+                crate::test_theme(papyrus_theme::ThemeId::PapyrusTexFd),
+                Default::default(),
+                cx,
+            );
+            assert_eq!(e.theme().id, papyrus_theme::ThemeId::PapyrusTexFd.id());
             assert!(e.theme().is_dark);
 
             assert_eq!(e.zoom_in(cx).percent(), 120);

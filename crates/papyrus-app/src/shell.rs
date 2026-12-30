@@ -60,7 +60,7 @@ impl Render for Papyrus {
         } else {
             "源码"
         };
-        let theme = papyrus_theme::preset(self.active_theme);
+        let theme = self.active_theme.clone();
         let page_bg = rgb(theme.page_bg.to_u32_rgb());
         let bar_bg = rgb(theme.surface_bg.to_u32_rgb());
         let popover_bg = rgb(theme.popover_bg.to_u32_rgb());

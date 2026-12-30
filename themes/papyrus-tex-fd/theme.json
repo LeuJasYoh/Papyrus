@@ -1,0 +1,157 @@
+{
+  "schemaVersion": 1,
+  "id": "papyrus-tex-fd",
+  "name": "Papyrus TeX 深色",
+  "typography": {
+    "h1Centered": true,
+    "tableThreeLine": true,
+    "headingUnderlineH1H2": false,
+    "blockquoteAlwaysBar": false,
+    "codeBlockRadiusPx": 0.0,
+    "pageFrameBorder": true
+  },
+  "fontRoles": {
+    "body": {
+      "faces": [
+        "system.serif",
+        "system.han",
+        "system.pingfang",
+        "system.cjk"
+      ],
+      "sizePx": 16.1,
+      "weight": 400,
+      "lineHeight": 1.618
+    },
+    "heading": {
+      "faces": [
+        "system.serif",
+        "system.han",
+        "system.pingfang",
+        "system.cjk"
+      ],
+      "sizePx": 16.1,
+      "weight": 400,
+      "lineHeight": 1.618
+    },
+    "code": {
+      "faces": [
+        "system.mono",
+        "system.cascadia",
+        "system.han",
+        "system.pingfang",
+        "system.cjk"
+      ],
+      "sizePx": 16.1,
+      "weight": 400,
+      "lineHeight": 1.618
+    },
+    "annotation": {
+      "faces": [
+        "system.serif",
+        "system.han",
+        "system.pingfang",
+        "system.cjk"
+      ],
+      "sizePx": 16.1,
+      "weight": 400,
+      "lineHeight": 1.618
+    },
+    "mathText": {
+      "faces": [
+        "system.serif",
+        "system.han",
+        "system.pingfang",
+        "system.cjk"
+      ],
+      "sizePx": 16.1,
+      "weight": 400,
+      "lineHeight": 1.618
+    },
+    "diagram": {
+      "faces": [
+        "system.serif",
+        "system.han",
+        "system.pingfang",
+        "system.cjk"
+      ],
+      "sizePx": 16.1,
+      "weight": 400,
+      "lineHeight": 1.618
+    },
+    "codeItalic": "system.mono",
+    "codeBold": "system.mono",
+    "italicComments": true,
+    "headingScales": [
+      1.899999976158142,
+      1.5,
+      1.25,
+      1.149999976158142,
+      1.100000023841858,
+      1.100000023841858
+    ],
+    "paragraphGapEm": 1.0,
+    "columnWidthPx": 832.0,
+    "bodyFontStack": "'Times New Roman', Georgia, Cambria, 'Source Han Serif SC', 'Noto Serif CJK SC', 'Songti SC', 'Microsoft YaHei UI', serif",
+    "monoFontStack": "'Cascadia Mono', Consolas, 'Courier New', monospace"
+  },
+  "modes": {
+    "Dark": {
+      "paper": {
+        "background": "#222222",
+        "code": "#222222",
+        "surface": "#222222"
+      },
+      "ink": {
+        "body": "#B4B4B4",
+        "secondary": "#808080",
+        "heading": "#C8C8C8",
+        "link": "#808080",
+        "annotation": "#F85149",
+        "highlight": "#5C5218",
+        "rule": "#B4B4B4",
+        "selection": "#464646",
+        "selectionText": "#FFFFFF",
+        "math": "#B4B4B4",
+        "diagramLine": "#808080",
+        "diagramFill": "#222222",
+        "diagramText": "#B4B4B4",
+        "syntaxComment": "#8B949E",
+        "syntaxKeyword": "#FF7B72",
+        "syntaxString": "#A5D6FF"
+      },
+      "overrides": {
+        "activeItemBg": "#464646",
+        "activeItemFg": "#FFFFFF",
+        "alertImportant": "#A371F7",
+        "alertNote": "#58A6FF",
+        "alertTip": "#3FB950",
+        "alertWarning": "#D29922",
+        "blockquoteBg": "#222222",
+        "blockquoteBorder": "#B3B3B3",
+        "boldColor": "#FFFFFF",
+        "borderColor": "#363636",
+        "caretColor": "#B4B4B4",
+        "codeBlockBorder": "#919191",
+        "highlightFg": "#F2ECBF",
+        "inlineCodeBg": "#494949",
+        "metaColor": "#7DA3B0",
+        "pageFrameBorder": "#B4B4B4",
+        "popoverBg": "#2A2A2A",
+        "syntax": {
+          "attribute": "#7EE787",
+          "constant": "#79C0FF",
+          "function": "#D2A8FF",
+          "number": "#79C0FF",
+          "operator": "#FF7B72",
+          "punctuation": "#8B949E",
+          "tag": "#7EE787",
+          "ty": "#FFA657",
+          "variable": "#FFA657"
+        },
+        "syntaxMuted": "#686868",
+        "tableBorder": "#B4B4B4",
+        "tableHeaderBg": "#222222"
+      }
+    }
+  }
+}

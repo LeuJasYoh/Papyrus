@@ -552,9 +552,9 @@ impl Papyrus {
         self.knowledge.rename.old_rel_path = rel_path.clone();
         self.knowledge.rename.update_links = true;
         self.knowledge.rename.error = None;
-        let theme_id = self.active_theme;
+        let theme_id = self.active_theme.clone();
         self.knowledge.rename.input.update(cx, |e, c| {
-            e.set_theme(theme_id, c);
+            e.install_snapshot(theme_id.clone(), self.font_request.faces.clone(), c);
             e.replace_document(Document::new(&rel_path), w, c);
             e.set_preview(false, c);
             e.single_line = true;
@@ -836,7 +836,7 @@ impl Papyrus {
     // --- Quiet Paper-Styled Sidebar Knowledge Panel ---
 
     pub(super) fn knowledge_sidebar_panel(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = papyrus_theme::preset(self.active_theme);
+        let theme = self.active_theme.clone();
         let border = rgb(theme.border_color.to_u32_rgb());
         let fg = rgb(theme.text_primary.to_u32_rgb());
         let muted = rgb(theme.text_muted.to_u32_rgb());
@@ -1295,7 +1295,7 @@ impl Papyrus {
         if !self.knowledge.completion.open || self.knowledge.completion.items.is_empty() {
             return None;
         }
-        let theme = papyrus_theme::preset(self.active_theme);
+        let theme = self.active_theme.clone();
         let bg = rgb(theme.popover_bg.to_u32_rgb());
         let border = rgb(theme.border_color.to_u32_rgb());
         let fg = rgb(theme.text_primary.to_u32_rgb());
@@ -1373,7 +1373,7 @@ impl Papyrus {
 
     pub(crate) fn link_picker_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let picker = self.knowledge.link_picker.clone()?;
-        let theme = papyrus_theme::preset(self.active_theme);
+        let theme = self.active_theme.clone();
         let bg = rgb(theme.popover_bg.to_u32_rgb());
         let border = rgb(theme.border_color.to_u32_rgb());
         let fg = rgb(theme.text_primary.to_u32_rgb());
@@ -1523,7 +1523,7 @@ impl Papyrus {
         if !self.knowledge.rename.open {
             return None;
         }
-        let theme = papyrus_theme::preset(self.active_theme);
+        let theme = self.active_theme.clone();
         let bg = rgb(theme.popover_bg.to_u32_rgb());
         let surface = rgb(theme.surface_bg.to_u32_rgb());
         let page_bg = rgb(theme.page_bg.to_u32_rgb());

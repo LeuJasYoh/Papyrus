@@ -139,12 +139,19 @@ try {
     $privacyPath = Join-Path $stagingDir 'PRIVACY.txt'
     [System.IO.File]::WriteAllLines($privacyPath, $privacyLines, [System.Text.UTF8Encoding]::new($false))
 
+    & "$PSScriptRoot/stage_assets.ps1" -Destination $stagingDir
+    Add-Content -LiteralPath $noticePath -Encoding utf8 -Value @(
+        "LXGW WenKai, JetBrains Mono (SIL OFL 1.1). See assets/fonts/lxgw-wenkai/OFL.txt and assets/fonts/jetbrains-mono/OFL.txt."
+        "Original Papyrus themes (MIT): themes/<id>/theme.json"
+    )
+
     # Generate SHA256SUMS.txt for staged payload.
-    $stagedFiles = Get-ChildItem -LiteralPath $stagingDir -File | Sort-Object Name
+    $stagedFiles = Get-ChildItem -LiteralPath $stagingDir -Recurse -File | Sort-Object FullName
     $sumLines = [System.Collections.Generic.List[string]]::new()
     foreach ($file in $stagedFiles) {
         $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-        $sumLines.Add("$hash  $($file.Name)")
+        $relative=[IO.Path]::GetRelativePath($stagingDir,$file.FullName).Replace('\','/')
+        $sumLines.Add("$hash  $relative")
     }
     [System.IO.File]::WriteAllLines((Join-Path $stagingDir 'SHA256SUMS.txt'), $sumLines, [System.Text.UTF8Encoding]::new($false))
 

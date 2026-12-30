@@ -4343,6 +4343,7 @@ dependencies = [
  "papyrus-vfs",
  "papyrus-workspace",
  "raw-window-handle",
+ "serde_json",
  "tempfile",
  "windows-sys 0.61.2",
 ]
@@ -4475,6 +4476,10 @@ name = "papyrus-theme"
 version = "0.7.0"
 dependencies = [
  "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "sha2 0.10.9",
+ "tempfile",
 ]
 
 [[package]]

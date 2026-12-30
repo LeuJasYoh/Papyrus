@@ -403,3 +403,88 @@ mod tests {
         assert_eq!(paths.cache_dir(), expected.join("cache"));
     }
 }
+
+#[cfg(test)]
+mod appearance_tests {
+    use super::*;
+    use crate::{DocumentMode, PatternSetting, SettingsMutation, SettingsReducer};
+    #[test]
+    fn legacy_appearance_slots_survive_restart_and_per_theme_paper_reset() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = StoragePaths::from_roots(temp.path().join("用户"), temp.path().join("本地"));
+        let store = SettingsStore::new(paths.clone());
+        fs::create_dir_all(&paths.roaming_dir).unwrap();
+        for key in [
+            "github",
+            "papyrus-tex-fl",
+            "papyrus-tex-nl",
+            "papyrus-tex-fd",
+            "papyrus-tex-nd",
+        ] {
+            fs::write(
+                paths.settings_file(),
+                serde_json::json!({"light_theme_id":key,"dark_theme_id":key}).to_string(),
+            )
+            .unwrap();
+            let mut s = store.load().unwrap().settings;
+            assert_eq!(s.document_mode, DocumentMode::FollowShell);
+            assert!(s.paper_overrides.is_empty());
+            assert_eq!(s.light_theme_id, key);
+            assert_eq!(s.dark_theme_id, key);
+            assert!(
+                SettingsReducer::apply(&mut s, SettingsMutation::SetLightTheme(key.into()))
+                    .is_empty()
+            );
+            store.save(&s).unwrap();
+            assert_eq!(store.load().unwrap().settings, s);
+        }
+        for mode in [
+            DocumentMode::Light,
+            DocumentMode::Dark,
+            DocumentMode::FollowShell,
+        ] {
+            for pattern in [
+                PatternSetting::Plain,
+                PatternSetting::Dots,
+                PatternSetting::Ruled,
+            ] {
+                let mut s = store.load().unwrap().settings;
+                SettingsReducer::apply(&mut s, SettingsMutation::SetLightTheme("Vellum".into()));
+                SettingsReducer::apply(&mut s, SettingsMutation::SetDocumentMode(mode));
+                SettingsReducer::apply(
+                    &mut s,
+                    SettingsMutation::SetPaperOverride("Vellum".into(), pattern),
+                );
+                SettingsReducer::apply(
+                    &mut s,
+                    SettingsMutation::SetPaperOverride("github".into(), PatternSetting::Dots),
+                );
+                assert!(
+                    SettingsReducer::apply(
+                        &mut s,
+                        SettingsMutation::SetPaperOverride("Vellum".into(), pattern)
+                    )
+                    .is_empty()
+                );
+                store.save(&s).unwrap();
+                let mut loaded = store.load().unwrap().settings;
+                assert_eq!(loaded, s);
+                SettingsReducer::apply(
+                    &mut loaded,
+                    SettingsMutation::ResetPaperOverride("Vellum".into()),
+                );
+                assert_eq!(loaded.paper_overrides.len(), 1);
+                assert_eq!(loaded.paper_overrides["github"], PatternSetting::Dots);
+                store.save(&loaded).unwrap();
+                assert_eq!(store.load().unwrap().settings, loaded);
+            }
+        }
+        fs::write(paths.settings_file(), "{").unwrap();
+        let recovered = store.load().unwrap();
+        assert_eq!(recovered.settings, AppSettings::default());
+        assert!(recovered.corrupt_backup.unwrap().is_file());
+        let previous: AppSettings =
+            serde_json::from_slice(&fs::read(paths.settings_backup_file()).unwrap()).unwrap();
+        assert_eq!(previous.light_theme_id, "Vellum");
+    }
+}

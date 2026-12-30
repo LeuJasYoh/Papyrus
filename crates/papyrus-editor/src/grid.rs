@@ -554,7 +554,7 @@ mod tests {
                 underline: None,
                 strikethrough: None,
             };
-            let theme = papyrus_theme::preset(papyrus_theme::ThemeId::default());
+            let theme = crate::test_theme(papyrus_theme::ThemeId::default());
             let row = preview::row(&projection, needle, start, 0, &base, &theme, 16.).unwrap();
             assert_eq!(row.text, needle);
             assert_eq!(row.boundaries[0].1, start);

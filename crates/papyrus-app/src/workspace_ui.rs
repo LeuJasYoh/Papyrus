@@ -391,7 +391,7 @@ impl Papyrus {
             .into_any_element()
     }
     fn sidebar_panel(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let theme = papyrus_theme::preset(self.active_theme);
+        let theme = self.active_theme.clone();
         let sidebar_bg = rgb(theme.surface_bg.to_u32_rgb());
         let border = rgb(theme.border_color.to_u32_rgb());
         let fg = rgb(theme.text_primary.to_u32_rgb());

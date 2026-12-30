@@ -10,3 +10,5 @@
 *.pdf binary
 
 assets/fonts/** -text
+
+themes/*/theme.json text eol=lf

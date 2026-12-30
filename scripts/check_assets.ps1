@@ -62,6 +62,8 @@ else {
 }
 
 & "$PSScriptRoot/stage_assets.ps1" -CheckOnly
+& cargo test --locked --manifest-path "$repoRoot/Cargo.toml" -p papyrus-theme --lib
+if ($LASTEXITCODE) {throw "Invalid theme packages"}
 if ($script:failures.Count -gt 0) {
     Write-Error ("资产门禁检查失败（共 {0} 项）：`n - {1}" -f $script:failures.Count, ($script:failures -join "`n - "))
     exit 1

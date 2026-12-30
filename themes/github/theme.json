@@ -1,0 +1,156 @@
+{
+  "schemaVersion": 1,
+  "id": "github",
+  "name": "GitHub",
+  "typography": {
+    "h1Centered": false,
+    "tableThreeLine": false,
+    "headingUnderlineH1H2": true,
+    "blockquoteAlwaysBar": true,
+    "codeBlockRadiusPx": 3.0,
+    "pageFrameBorder": false
+  },
+  "fontRoles": {
+    "body": {
+      "faces": [
+        "system.sans",
+        "system.yaheiUI",
+        "system.pingfang",
+        "system.arial"
+      ],
+      "sizePx": 16.0,
+      "weight": 400,
+      "lineHeight": 1.6
+    },
+    "heading": {
+      "faces": [
+        "system.sans",
+        "system.yaheiUI",
+        "system.pingfang",
+        "system.arial"
+      ],
+      "sizePx": 16.0,
+      "weight": 400,
+      "lineHeight": 1.6
+    },
+    "code": {
+      "faces": [
+        "system.mono",
+        "system.cascadia",
+        "system.han",
+        "system.pingfang",
+        "system.cjk"
+      ],
+      "sizePx": 16.0,
+      "weight": 400,
+      "lineHeight": 1.6
+    },
+    "annotation": {
+      "faces": [
+        "system.sans",
+        "system.yaheiUI",
+        "system.pingfang",
+        "system.arial"
+      ],
+      "sizePx": 16.0,
+      "weight": 400,
+      "lineHeight": 1.6
+    },
+    "mathText": {
+      "faces": [
+        "system.sans",
+        "system.yaheiUI",
+        "system.pingfang",
+        "system.arial"
+      ],
+      "sizePx": 16.0,
+      "weight": 400,
+      "lineHeight": 1.6
+    },
+    "diagram": {
+      "faces": [
+        "system.sans",
+        "system.yaheiUI",
+        "system.pingfang",
+        "system.arial"
+      ],
+      "sizePx": 16.0,
+      "weight": 400,
+      "lineHeight": 1.6
+    },
+    "codeItalic": "system.mono",
+    "codeBold": "system.mono",
+    "italicComments": true,
+    "headingScales": [
+      2.25,
+      1.75,
+      1.5,
+      1.25,
+      1.0,
+      1.0
+    ],
+    "paragraphGapEm": 0.8125,
+    "columnWidthPx": 860.0,
+    "bodyFontStack": "'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', Helvetica, Arial, sans-serif",
+    "monoFontStack": "'Cascadia Mono', Consolas, 'Courier New', monospace"
+  },
+  "modes": {
+    "Light": {
+      "paper": {
+        "background": "#FFFFFF",
+        "code": "#F8F8F8",
+        "surface": "#FAFAFA"
+      },
+      "ink": {
+        "body": "#333333",
+        "secondary": "#777777",
+        "heading": "#222222",
+        "link": "#4183C4",
+        "annotation": "#CF222E",
+        "highlight": "#FFFF00",
+        "rule": "#E7E7E7",
+        "selection": "#B5D6FC",
+        "selectionText": "#000000",
+        "math": "#333333",
+        "diagramLine": "#4183C4",
+        "diagramFill": "#F8F8F8",
+        "diagramText": "#333333",
+        "syntaxComment": "#6E7781",
+        "syntaxKeyword": "#CF222E",
+        "syntaxString": "#0A3069"
+      },
+      "overrides": {
+        "activeItemBg": "#E6F0FE",
+        "activeItemFg": "#222222",
+        "alertImportant": "#8250DF",
+        "alertNote": "#0969DA",
+        "alertTip": "#1F883D",
+        "alertWarning": "#9A6700",
+        "blockquoteBg": "#FFFFFF",
+        "blockquoteBorder": "#DFE2E5",
+        "boldColor": "#222222",
+        "borderColor": "#EEEEEE",
+        "caretColor": "#333333",
+        "codeBlockBorder": "#E7EAED",
+        "highlightFg": "#000000",
+        "inlineCodeBg": "#F3F4F4",
+        "metaColor": "#B4654D",
+        "popoverBg": "#FFFFFF",
+        "syntax": {
+          "attribute": "#116329",
+          "constant": "#0550AE",
+          "function": "#8250DF",
+          "number": "#0550AE",
+          "operator": "#CF222E",
+          "punctuation": "#57606A",
+          "tag": "#116329",
+          "ty": "#953800",
+          "variable": "#953800"
+        },
+        "syntaxMuted": "#A7A7A7",
+        "tableBorder": "#DFE2E5",
+        "tableHeaderBg": "#F8F8F8"
+      }
+    }
+  }
+}

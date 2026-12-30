@@ -14,7 +14,7 @@ use papyrus_config::{
     UnorderedListStyle,
 };
 use papyrus_core::Document;
-use papyrus_theme::{ThemeId, ViewZoom};
+use papyrus_theme::ViewZoom;
 
 impl Papyrus {
     pub(super) fn preferences_overlay(
@@ -26,7 +26,7 @@ impl Papyrus {
             return None;
         }
         let compact = f32::from(window.viewport_size().width) < 840.;
-        let theme = papyrus_theme::preset(self.active_theme);
+        let theme = self.active_theme.clone();
         let is_dark = theme.is_dark;
 
         // Derive all Preferences surface tokens from the active Papyrus theme
@@ -1562,36 +1562,30 @@ impl Papyrus {
             PrefCategory::Appearance => [
                 make_section(
                     "主题",
-                    "theme github papyrus tex 主题 浅色 深色",
+                    "theme github papyrus tex Vellum 主题 浅色 深色 文档模式 纸张 纸纹 点阵 横线 纯色 目录 重新扫描",
                     None,
                     vec![
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .children(ThemeId::ALL.into_iter().enumerate().map(|(i, id)| {
-                                let active = self.active_theme == id;
-                                div()
-                                    .id(("pref-theme", i))
-                                    .px_3()
-                                    .py(px(5.))
-                                    .rounded(px(2.))
-                                    .border_1()
-                                    .border_color(if active { check_blue } else { border })
-                                    .bg(if active { check_blue } else { btn_bg })
-                                    .text_xs()
-                                    .text_color(if active { check_fg } else { fg })
-                                    .cursor_pointer()
-                                    .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
-                                    .child(SharedString::from(id.display_name_zh()))
-                                    .on_click(cx.listener(move |this, _, w, c| {
-                                        this.select_theme(id, w, c);
-                                        this.prefs_panel
-                                            .search_input
-                                            .update(c, |e, cx| e.set_theme(id, cx));
-                                    }))
+                        div().flex().flex_col().gap_2()
+                            .children(self.theme_groups().into_iter().map(|(label,choices)|{
+                                div().flex().items_center().flex_wrap().gap_2()
+                                .child(div().text_xs().text_color(muted).child(label))
+                                .children(choices.into_iter().map(|(action,name,active)|{
+                                    div().id(SharedString::from(format!("pref-{}",action.key())))
+                                      .px_3().py(px(5.)).rounded(px(3.)).border_1()
+                                      .border_color(if active{check_blue}else{border})
+                                      .bg(if active{check_blue}else{btn_bg})
+                                      .text_color(if active{check_fg}else{fg}).text_xs().cursor_pointer()
+                                      .when(!active,|d|d.hover(move |s|s.bg(hover_bg)))
+                                      .child(SharedString::from(name))
+                                      .on_click(cx.listener(move|app,_,w,c|app.dispatch_theme(action.clone(),w,c)))
+                                }))
                             }))
-                            .into_any_element(),
+                            .when(self.active_theme.id=="Vellum",|d|d.child(
+                                div().p_3().bg(rgb(theme.page_bg.to_u32_rgb())).text_color(rgb(theme.text_primary.to_u32_rgb()))
+                                .font_family(SharedString::from(self.editor.read(cx).theme().body_font_family.clone()))
+                                .child("纸上有光，墨色渐深。  Light on paper.")
+                                .child(div().mt_2().p_2().text_sm().font_family(SharedString::from(self.editor.read(cx).theme().mono_font_family.clone())).bg(rgb(theme.code_block_bg.to_u32_rgb())).child("let ink = 0x303632; // 正文"))
+                            )).into_any_element(),
                         check_row(
                             "pref-separate-dark-theme",
                             "系统深色模式下单独记住深色主题",
@@ -1599,7 +1593,7 @@ impl Papyrus {
                             false,
                             Box::new(|this, _, c| {
                                 let next = !this.settings.use_separate_dark_theme;
-                                this.apply_pref_mutation(
+                                this.update_theme_pref(
                                     SettingsMutation::SetUseSeparateDarkTheme(next),
                                     c,
                                 );
@@ -2026,7 +2020,7 @@ impl Papyrus {
                                             SettingsMutation::ResetToDefaults,
                                             c,
                                         );
-                                        this.select_theme(ThemeId::PapyrusTexFl, w, c);
+                                        this.broadcast_themes(c);
                                         this.apply_zoom(ViewZoom::reset(), w, c);
                                     }),
                                 ))

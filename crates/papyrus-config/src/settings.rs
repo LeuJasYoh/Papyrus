@@ -133,6 +133,22 @@ impl Default for ExportSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum DocumentMode {
+    #[default]
+    FollowShell,
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PatternSetting {
+    Plain,
+    Dots,
+    Ruled,
+}
+
 /// Positive-semantic application settings persisted to `%APPDATA%\Papyrus\settings.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -196,6 +212,8 @@ pub struct AppSettings {
     pub show_status_bar: bool,
     pub words_per_minute: u16,
     pub show_editor_toolbar: bool,
+    pub document_mode: DocumentMode,
+    pub paper_overrides: std::collections::BTreeMap<String, PatternSetting>,
     pub light_theme_id: String,
     pub use_separate_dark_theme: bool,
     pub dark_theme_id: String,
@@ -269,6 +287,8 @@ impl Default for AppSettings {
             show_status_bar: true,
             words_per_minute: 382,
             show_editor_toolbar: false,
+            document_mode: DocumentMode::FollowShell,
+            paper_overrides: Default::default(),
             light_theme_id: "papyrus-tex-fl".to_string(),
             use_separate_dark_theme: true,
             dark_theme_id: "papyrus-tex-fd".to_string(),

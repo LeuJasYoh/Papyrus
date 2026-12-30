@@ -385,9 +385,9 @@ impl Papyrus {
         self.sidebar.tab = SidebarTab::Search;
         self.sidebar.searching = false;
         self.open_workspace_parent(w, cx);
-        let theme_id = self.active_theme;
+        let theme_id = self.active_theme.clone();
         self.workspace.search_input.update(cx, |e, cx| {
-            e.set_theme(theme_id, cx);
+            e.install_snapshot(theme_id.clone(), self.font_request.faces.clone(), cx);
         });
         self.workspace
             .search_input
@@ -495,7 +495,7 @@ impl Papyrus {
 
     /// Render the `SidebarTab::Search` full-text search pane inside the sidebar.
     pub(super) fn workspace_search_panel(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = papyrus_theme::preset(self.active_theme);
+        let theme = self.active_theme.clone();
         let input_bg = rgb(theme.page_bg.to_u32_rgb());
         let border = rgb(theme.border_color.to_u32_rgb());
         let fg = rgb(theme.text_primary.to_u32_rgb());

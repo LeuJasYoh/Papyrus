@@ -21,6 +21,9 @@ pub enum SettingsMutation {
     SetUseCustomFontSize(bool),
     SetCustomFontSize(u8),
     SetDefaultZoomLevel(i8),
+    SetDocumentMode(crate::DocumentMode),
+    SetPaperOverride(String, crate::PatternSetting),
+    ResetPaperOverride(String),
     SetLightTheme(String),
     SetUseSeparateDarkTheme(bool),
     SetDarkTheme(String),
@@ -36,6 +39,13 @@ impl SettingsReducer {
         settings: &mut AppSettings,
         mutation: SettingsMutation,
     ) -> Vec<SettingsSideEffect> {
+        if matches!(&mutation,
+            SettingsMutation::SetLightTheme(v) if *v==settings.light_theme_id)
+            || matches!(&mutation,SettingsMutation::SetDarkTheme(v) if *v==settings.dark_theme_id)
+            || matches!(&mutation,SettingsMutation::SetUseSeparateDarkTheme(v) if *v==settings.use_separate_dark_theme)
+        {
+            return Vec::new();
+        }
         let mut effects = Vec::new();
         match mutation {
             SettingsMutation::SetAutoSave(enabled) => {
@@ -81,6 +91,22 @@ impl SettingsReducer {
                 settings.default_zoom_level = level.clamp(-3, 6);
                 effects.push(SettingsSideEffect::Persist);
                 effects.push(SettingsSideEffect::RelayoutDocuments);
+            }
+            SettingsMutation::SetDocumentMode(mode) => {
+                if settings.document_mode != mode {
+                    settings.document_mode = mode;
+                    effects.push(SettingsSideEffect::Persist);
+                }
+            }
+            SettingsMutation::SetPaperOverride(id, pattern) => {
+                if settings.paper_overrides.insert(id, pattern) != Some(pattern) {
+                    effects.push(SettingsSideEffect::Persist);
+                }
+            }
+            SettingsMutation::ResetPaperOverride(id) => {
+                if settings.paper_overrides.remove(&id).is_some() {
+                    effects.push(SettingsSideEffect::Persist);
+                }
             }
             SettingsMutation::SetLightTheme(id) => {
                 settings.light_theme_id = id;

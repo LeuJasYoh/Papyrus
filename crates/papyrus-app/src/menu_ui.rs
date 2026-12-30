@@ -12,7 +12,6 @@ use papyrus_commands::{
     CommandCatalog, CommandContext, CommandId, MenuGroup, OverlayAnchor, OverlayEntry,
     OverlayGroup, OverlayId, evaluate_command,
 };
-use papyrus_theme::ThemeId;
 
 #[derive(Clone, Copy)]
 enum MenuRow {
@@ -473,37 +472,8 @@ fn menu_items(group: MenuGroup) -> &'static [MenuRow] {
                 implemented: true,
             },
         ],
-        MenuGroup::Themes => {
-            const THEME_ITEMS: &[MenuRow] = &[
-                MenuRow::Item {
-                    id: CommandId::ThemeSelectGithub,
-                    label: ThemeId::Github.display_name_zh(),
-                    implemented: true,
-                },
-                MenuRow::Separator,
-                MenuRow::Item {
-                    id: CommandId::ThemeSelectFl,
-                    label: ThemeId::PapyrusTexFl.display_name_zh(),
-                    implemented: true,
-                },
-                MenuRow::Item {
-                    id: CommandId::ThemeSelectNl,
-                    label: ThemeId::PapyrusTexNl.display_name_zh(),
-                    implemented: true,
-                },
-                MenuRow::Item {
-                    id: CommandId::ThemeSelectFd,
-                    label: ThemeId::PapyrusTexFd.display_name_zh(),
-                    implemented: true,
-                },
-                MenuRow::Item {
-                    id: CommandId::ThemeSelectNd,
-                    label: ThemeId::PapyrusTexNd.display_name_zh(),
-                    implemented: true,
-                },
-            ];
-            THEME_ITEMS
-        }
+        // Runtime theme actions are obtained from the validated catalog.
+        MenuGroup::Themes => &[],
         MenuGroup::Help => &[
             MenuRow::Item {
                 id: CommandId::HelpShortcuts,
@@ -715,7 +685,7 @@ impl Papyrus {
             can_redo: editor.document.can_redo(),
             show_status_bar: self.settings.show_status_bar,
             show_toolbar: self.settings.show_editor_toolbar,
-            active_theme_id: self.active_theme.id().to_string(),
+            active_theme_id: self.active_theme.id.clone(),
             dialect: self.settings.dialect.clone(),
             ..Default::default()
         }
@@ -1005,11 +975,6 @@ impl Papyrus {
             CommandId::ViewZoomIn => window.dispatch_action(Box::new(ZoomIn), cx),
             CommandId::ViewZoomOut => window.dispatch_action(Box::new(ZoomOut), cx),
             CommandId::ViewSwitchDocuments => window.dispatch_action(Box::new(NextTab), cx),
-            CommandId::ThemeSelectGithub => self.select_theme(ThemeId::Github, window, cx),
-            CommandId::ThemeSelectFl => self.select_theme(ThemeId::PapyrusTexFl, window, cx),
-            CommandId::ThemeSelectNl => self.select_theme(ThemeId::PapyrusTexNl, window, cx),
-            CommandId::ThemeSelectFd => self.select_theme(ThemeId::PapyrusTexFd, window, cx),
-            CommandId::ThemeSelectNd => self.select_theme(ThemeId::PapyrusTexNd, window, cx),
             CommandId::HelpShortcuts => {
                 self.shortcuts_open = true;
                 cx.notify();
@@ -1027,7 +992,7 @@ impl Papyrus {
     }
 
     pub(super) fn menu_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = papyrus_theme::preset(self.active_theme);
+        let theme = self.active_theme.clone();
         let bar_bg = rgb(theme.surface_bg.to_u32_rgb());
         let border = rgb(theme.border_color.to_u32_rgb());
         let fg = rgb(theme.text_primary.to_u32_rgb());
@@ -1086,7 +1051,7 @@ impl Papyrus {
         let group = self.open_menu?;
         let group_idx = TOP_MENUS.iter().position(|(g, _)| *g == group).unwrap_or(0);
         let ctx = self.command_context(cx);
-        let theme = papyrus_theme::preset(self.active_theme);
+        let theme = self.active_theme.clone();
         let panel_bg = rgb(theme.popover_bg.to_u32_rgb());
         let border = rgb(theme.border_color.to_u32_rgb());
         let fg = rgb(theme.text_primary.to_u32_rgb());
@@ -1150,6 +1115,36 @@ impl Papyrus {
             .shadow_md()
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
+            })
+            .when(group == MenuGroup::Themes, |menu| {
+                menu.children(
+                    self.theme_actions()
+                        .into_iter()
+                        .map(|(action, label, selected)| {
+                            div()
+                                .id(SharedString::from(format!("menu-{}", action.key())))
+                                .px_3()
+                                .py(px(5.))
+                                .text_sm()
+                                .cursor_pointer()
+                                .text_color(if selected { hover_fg } else { fg })
+                                .when(selected, |d| d.bg(hover_bg))
+                                .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                                .child(SharedString::from(if selected {
+                                    format!("●  {label}")
+                                } else {
+                                    format!("    {label}")
+                                }))
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(move |this, _, w, c| {
+                                        c.stop_propagation();
+                                        this.close_menus(c);
+                                        this.dispatch_theme(action.clone(), w, c);
+                                    }),
+                                )
+                        }),
+                )
             })
             .children(rows.into_iter().enumerate().map(|(i, row)| match row {
                 MenuRow::Separator => div().h(px(1.)).my_1().mx_2().bg(border).into_any_element(),
@@ -1311,7 +1306,7 @@ impl Papyrus {
     ) -> Option<AnyElement> {
         let pos = self.context_menu_pos?;
         let ctx = self.command_context(cx);
-        let theme = papyrus_theme::preset(self.active_theme);
+        let theme = self.active_theme.clone();
         let panel_bg = rgb(theme.popover_bg.to_u32_rgb());
         let border = rgb(theme.border_color.to_u32_rgb());
         let fg = rgb(theme.text_primary.to_u32_rgb());

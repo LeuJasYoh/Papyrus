@@ -51,6 +51,14 @@ pwsh -NoProfile -File scripts/test_quality_gates.ps1
 
 性能采样使用 [measure_m7.ps1](scripts/measure_m7.ps1)，默认采用 `perf` 配置。正式发行使用 [package_release.ps1](scripts/package_release.ps1)，版本号取自根目录 `Cargo.toml` 的 `[workspace.package].version`。
 
+## 文档主题
+
+外观偏好中的「主题」支持选择 Vellum、跟随界面或单独指定浅色和深色。纸张可按主题记忆纯色、点阵、横线，点击「恢复主题默认」清除该项覆盖。纸纹和手绘效果的绘制留待后续实现。快捷打开中输入 `>` 可以搜索主题操作。
+
+程序从可执行文件同级 `themes/<id>/theme.json` 读取内置主题。用户主题可在外观页打开主题目录后添加，目录名与 JSON 的 `id` 须一致，修改后点击「重新扫描」。安全模式只读内置主题。安装目录缺失全部有效内置包时，请用安装包修复，开发版可在仓库根执行 `pwsh -NoProfile -File scripts/stage_assets.ps1 -Destination target/debug`。
+
+用户主题可在 `fontRoles.body.faces` 或 `fontRoles.code.faces` 首项填写 `user.<64 位小写 SHA-256>`，后面必须保留已登记的回退字体。将可信的静态 Regular TrueType 原件与 SIL OFL 1.1 许可放在本地数据目录 `fonts/<哈希>/original.ttf` 和 `license.txt`。选中该主题后点击“授权本地字体”，核对提示中的目录和摘要。授权仅在当前进程生效，取消或校验失败时继续使用回退字体。
+
 ## TODO
 
 - [x] 补齐 KaTeX 的 `\mapsfrom`、`\mathreflectbox` 和 `\reflectbox`，验证编辑器与导出结果。

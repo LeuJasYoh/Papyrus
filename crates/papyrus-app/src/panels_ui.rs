@@ -99,6 +99,7 @@ impl SearchDrawerState {
 
 #[derive(Clone, Debug)]
 pub(super) struct QuickOpenItem {
+    pub action: Option<papyrus_commands::ThemeAction>,
     pub path: PathBuf,
     pub title: String,
     pub subtitle: String,
@@ -326,7 +327,7 @@ impl Papyrus {
         if !self.search_drawer.open {
             return None;
         }
-        let theme = papyrus_theme::preset(self.active_theme);
+        let theme = self.active_theme.clone();
         let bg = rgb(theme.surface_bg.to_u32_rgb());
         let input_bg = rgb(theme.page_bg.to_u32_rgb());
         let border = rgb(theme.border_color.to_u32_rgb());
@@ -521,9 +522,9 @@ impl Papyrus {
         self.sync_active_buffer_to_index(cx);
         self.quick_open.open = true;
         self.quick_open.selected = 0;
-        let theme_id = self.active_theme;
+        let theme_id = self.active_theme.clone();
         self.quick_open.input.update(cx, |e, cx| {
-            e.set_theme(theme_id, cx);
+            e.install_snapshot(theme_id.clone(), self.font_request.faces.clone(), cx);
         });
         self.quick_open
             .input
@@ -554,7 +555,11 @@ impl Papyrus {
             .min(self.quick_open.results.len().saturating_sub(1));
         if let Some(item) = self.quick_open.results.get(idx).cloned() {
             self.quick_open.open = false;
-            self.open_path(item.path, window, cx);
+            if let Some(action) = item.action {
+                self.dispatch_theme(action, window, cx)
+            } else {
+                self.open_path(item.path, window, cx)
+            }
             cx.notify();
         }
     }
@@ -569,6 +574,33 @@ impl Papyrus {
             .prefix(256)
             .unwrap_or_default();
         let trimmed = query.trim();
+
+        if let Some(query) = trimmed.strip_prefix('>') {
+            let filter = query.trim().to_lowercase();
+            self.quick_open.results = self
+                .theme_actions()
+                .into_iter()
+                .filter_map(|(action, name, active)| {
+                    let key = action.key();
+                    let title = format!("{}主题 · {name}", if active { "● " } else { "" });
+                    if !format!("{title} {key}").to_lowercase().contains(&filter) {
+                        return None;
+                    }
+                    Some(QuickOpenItem {
+                        action: Some(action),
+                        path: Default::default(),
+                        title,
+                        subtitle: key,
+                        title_matches: vec![],
+                        path_matches: vec![],
+                        is_recent: false,
+                    })
+                })
+                .collect();
+            self.quick_open.selected = 0;
+            cx.notify();
+            return;
+        }
 
         // Map recent files into workspace-relative keys for FolderIndex boost.
         let mut ws_recents: Vec<String> = Vec::new();
@@ -602,6 +634,7 @@ impl Papyrus {
                     let path_matches = utf16_ranges_to_byte_ranges(&hit.path, &hit.path_matches);
                     seen_paths.insert(abs.clone());
                     results.push(QuickOpenItem {
+                        action: None,
                         path: abs,
                         title: hit.title,
                         subtitle: hit.path,
@@ -632,6 +665,7 @@ impl Papyrus {
             {
                 seen_paths.insert(p.clone());
                 results.push(QuickOpenItem {
+                    action: None,
                     path: p,
                     title,
                     subtitle,
@@ -653,7 +687,7 @@ impl Papyrus {
         if !self.quick_open.open {
             return None;
         }
-        let theme = papyrus_theme::preset(self.active_theme);
+        let theme = self.active_theme.clone();
         let bg = rgb(theme.popover_bg.to_u32_rgb());
         let surface = rgb(theme.surface_bg.to_u32_rgb());
         let border = rgb(theme.border_color.to_u32_rgb());
@@ -676,7 +710,7 @@ impl Papyrus {
                 self.workspace.stats.indexed_files
             )
         } else {
-            "打开文件夹后自动收录全部文档 · ↑↓ 选择 · Enter 打开".into()
+            "输入 > 搜索主题命令 · ↑↓ 选择 · Enter 执行".into()
         };
         Some(
             div()
@@ -744,6 +778,7 @@ impl Papyrus {
                                 })
                                 .children(results.into_iter().enumerate().map(|(i, item)| {
                                     let path = item.path.clone();
+                                    let action = item.action.clone();
                                     let is_selected = i == selected;
                                     let title_fg = if is_selected { hover_fg } else { fg };
                                     let title_el =
@@ -794,7 +829,11 @@ impl Papyrus {
                                             cx.listener(move |this, _, w, cx| {
                                                 cx.stop_propagation();
                                                 this.quick_open.open = false;
-                                                this.open_path(path.clone(), w, cx);
+                                                if let Some(a) = action.clone() {
+                                                    this.dispatch_theme(a, w, cx)
+                                                } else {
+                                                    this.open_path(path.clone(), w, cx)
+                                                }
                                                 cx.notify();
                                             }),
                                         )
@@ -825,9 +864,9 @@ impl Papyrus {
         self.sidebar.visible = false;
         self.prefs_panel.open = true;
         self.prefs_panel.open_dropdown = None;
-        let theme_id = self.active_theme;
+        let theme_id = self.active_theme.clone();
         self.prefs_panel.search_input.update(cx, |e, cx| {
-            e.set_theme(theme_id, cx);
+            e.install_snapshot(theme_id.clone(), self.font_request.faces.clone(), cx);
         });
         self.prefs_panel
             .search_input
@@ -948,7 +987,7 @@ impl Papyrus {
     }
 
     pub(super) fn sync_editor_settings(&self, editor: &Entity<Editor>, cx: &mut Context<Self>) {
-        let theme_id = self.active_theme;
+        let theme_id = self.active_theme.clone();
         let zoom = self.zoom;
         let custom_font = self
             .settings
@@ -966,7 +1005,7 @@ impl Papyrus {
         let auto_expand = self.settings.auto_expand_simple_blocks;
         let heading_style = self.settings.heading_style;
         editor.update(cx, |e, cx| {
-            e.set_theme(theme_id, cx);
+            e.install_snapshot(theme_id.clone(), self.font_request.faces.clone(), cx);
             e.set_zoom(zoom, cx);
             e.custom_font_size = custom_font;
             e.zoom_by_ctrl_wheel = zoom_wheel;
@@ -1079,7 +1118,7 @@ impl Papyrus {
         if !self.shortcuts_open {
             return None;
         }
-        let theme = papyrus_theme::preset(self.active_theme);
+        let theme = self.active_theme.clone();
         let bg = rgb(theme.popover_bg.to_u32_rgb());
         let surface = rgb(theme.surface_bg.to_u32_rgb());
         let border = rgb(theme.border_color.to_u32_rgb());
@@ -1288,6 +1327,9 @@ impl Papyrus {
             crate::logging::set_debug_logging(self.settings.debug_logging);
             crate::bind_all_keybindings(&self.settings.custom_keybindings, cx);
         }
+        if reset {
+            self.broadcast_themes(cx);
+        }
         self.sync_all_editors_and_persist(cx);
         if effects.contains(&papyrus_config::SettingsSideEffect::RefreshFileTree) {
             self.rescan(cx);
@@ -1310,7 +1352,7 @@ impl Papyrus {
         if !self.about_open {
             return None;
         }
-        let theme = papyrus_theme::preset(self.active_theme);
+        let theme = self.active_theme.clone();
         let bg = rgb(theme.popover_bg.to_u32_rgb());
         let border = rgb(theme.border_color.to_u32_rgb());
         let fg = rgb(theme.text_primary.to_u32_rgb());

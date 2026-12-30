@@ -82,6 +82,20 @@ Source: "{#StagingDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StagingDir}\THIRD_PARTY_NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StagingDir}\PRIVACY.txt"; DestDir: "{app}"; Flags: ignoreversion
 
+Source: "{#StagingDir}\assets\fonts\manifest.json"; DestDir: "{app}\assets\fonts"; Flags: ignoreversion
+Source: "{#StagingDir}\assets\fonts\lxgw-wenkai\LXGWWenKai-Regular.ttf"; DestDir: "{app}\assets\fonts\lxgw-wenkai"; Flags: ignoreversion
+Source: "{#StagingDir}\assets\fonts\lxgw-wenkai\OFL.txt"; DestDir: "{app}\assets\fonts\lxgw-wenkai"; Flags: ignoreversion
+Source: "{#StagingDir}\assets\fonts\jetbrains-mono\JetBrainsMono-Regular.ttf"; DestDir: "{app}\assets\fonts\jetbrains-mono"; Flags: ignoreversion
+Source: "{#StagingDir}\assets\fonts\jetbrains-mono\JetBrainsMono-Italic.ttf"; DestDir: "{app}\assets\fonts\jetbrains-mono"; Flags: ignoreversion
+Source: "{#StagingDir}\assets\fonts\jetbrains-mono\JetBrainsMono-Bold.ttf"; DestDir: "{app}\assets\fonts\jetbrains-mono"; Flags: ignoreversion
+Source: "{#StagingDir}\assets\fonts\jetbrains-mono\OFL.txt"; DestDir: "{app}\assets\fonts\jetbrains-mono"; Flags: ignoreversion
+Source: "{#StagingDir}\themes\github\theme.json"; DestDir: "{app}\themes\github"; Flags: ignoreversion
+Source: "{#StagingDir}\themes\papyrus-tex-fd\theme.json"; DestDir: "{app}\themes\papyrus-tex-fd"; Flags: ignoreversion
+Source: "{#StagingDir}\themes\papyrus-tex-fl\theme.json"; DestDir: "{app}\themes\papyrus-tex-fl"; Flags: ignoreversion
+Source: "{#StagingDir}\themes\papyrus-tex-nd\theme.json"; DestDir: "{app}\themes\papyrus-tex-nd"; Flags: ignoreversion
+Source: "{#StagingDir}\themes\papyrus-tex-nl\theme.json"; DestDir: "{app}\themes\papyrus-tex-nl"; Flags: ignoreversion
+Source: "{#StagingDir}\themes\Vellum\theme.json"; DestDir: "{app}\themes\Vellum"; Flags: ignoreversion
+
 [Icons]
 Name: "{autoprograms}\{#AppName}\{#AppName}"; Filename: "{app}\{#AppExeName}"
 Name: "{autoprograms}\{#AppName}\{cm:SafeModeName}"; Filename: "{app}\{#AppExeName}"; Parameters: "--safe-mode"

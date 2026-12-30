@@ -54,7 +54,7 @@ flowchart TD
 - `papyrus-vfs`：编码探测、行尾（LF/CRLF）保留、大文件边界与原子替换保存。
 - `papyrus-config`：强类型 `AppSettings`、版本迁移、`SettingsReducer` 与统一 `DialectOptions`。
 - `papyrus-commands`：强类型 `CommandId`、双语 i18n `MsgKey`、菜单元数据、快捷键归一化与浮层栈管理。
-- `papyrus-theme`：与 UI 框架解耦的语义排版主题、5 套内置预设与离散缩放 `ViewZoom`。
+- `papyrus-theme`：与 UI 框架解耦的语义排版主题、磁盘主题包的严格 v1 校验、模式解析、只读布局与绘制快照与离散缩放 `ViewZoom`。
 - `papyrus-markdown`：基于 `pulldown-cmark` 的全量与增量解析、视图投影（含静态 HTML 表格跨行跨列与 SVG 原文保真）、表格模型、公式宏/编号与方言扩展。
 - `papyrus-typeset`：UAX #14 + 禁则中文断行、表格列宽分配、代码高亮与数学公式回退盒模型。
 - `papyrus-diagram`：纯 Rust 原生 22 类 Mermaid 解析、自适应布局、平台无关 `Scene` / `HitRegion` 与 SVG 生成。
