@@ -1,0 +1,67 @@
+{
+  "schemaVersion": 1,
+  "files": [
+    {
+      "path": "lxgw-wenkai/LXGWWenKai-Regular.ttf",
+      "bytes": 25937144,
+      "sha256": "9fe0868ce1910bfab748506c4d01015f257a1bcbc4ef08658b1744a6548ddc90",
+      "id": "wenkai.regular",
+      "family": "LXGW WenKai",
+      "postscript": "LXGWWenKai-Regular",
+      "weight": 400,
+      "italic": false,
+      "faceIndex": 0,
+      "version": "1.531",
+      "licensePath": "lxgw-wenkai/OFL.txt"
+    },
+    {
+      "path": "lxgw-wenkai/OFL.txt",
+      "bytes": 5265,
+      "sha256": "cb973995026e28c931886a1d127397152187e03e53b2f71864e86cee8c25e54a"
+    },
+    {
+      "path": "jetbrains-mono/JetBrainsMono-Regular.ttf",
+      "bytes": 270224,
+      "sha256": "e6fd0d7e91550b3ed2b735d4312474362c4716edc4fc0577a0f61ed782d5aed1",
+      "id": "jb.regular",
+      "family": "JetBrains Mono",
+      "postscript": "JetBrainsMono-Regular",
+      "weight": 400,
+      "italic": false,
+      "faceIndex": 0,
+      "version": "2.305",
+      "licensePath": "jetbrains-mono/OFL.txt"
+    },
+    {
+      "path": "jetbrains-mono/JetBrainsMono-Italic.ttf",
+      "bytes": 276084,
+      "sha256": "6dc8e1322d4b2013b64e277bf66abc6748207c46a590471d4296876c2c235d0c",
+      "id": "jb.italic",
+      "family": "JetBrains Mono",
+      "postscript": "JetBrainsMono-Italic",
+      "weight": 400,
+      "italic": true,
+      "faceIndex": 0,
+      "version": "2.305",
+      "licensePath": "jetbrains-mono/OFL.txt"
+    },
+    {
+      "path": "jetbrains-mono/JetBrainsMono-Bold.ttf",
+      "bytes": 274096,
+      "sha256": "d22c4f3821d725eb01210d278d95dfcfcaadc34699a06658d47c8a5cc5830ada",
+      "id": "jb.bold",
+      "family": "JetBrains Mono",
+      "postscript": "JetBrainsMono-Bold",
+      "weight": 558,
+      "italic": false,
+      "faceIndex": 0,
+      "version": "2.305",
+      "licensePath": "jetbrains-mono/OFL.txt"
+    },
+    {
+      "path": "jetbrains-mono/OFL.txt",
+      "bytes": 4492,
+      "sha256": "4d9694c4844a13ea377458c3f98c90d2bf83d3c214612dcae2b7808406520708"
+    }
+  ]
+}

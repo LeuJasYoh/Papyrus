@@ -15,6 +15,7 @@
 pub mod diagram;
 mod docx_polish;
 pub mod export;
+pub mod font_assets;
 pub mod math;
 mod pandoc;
 pub mod pdf;

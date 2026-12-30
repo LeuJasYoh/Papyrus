@@ -38,6 +38,7 @@ try {
     $dir = New-Item -ItemType Directory -Path "target/m7-$([guid]::NewGuid())"
     $exe = Join-Path $dir.FullName 'papyrus.exe'
     Copy-Item -LiteralPath "target/$Profile/papyrus.exe" -Destination $exe
+    & "$PSScriptRoot/stage_assets.ps1" -Destination $dir.FullName
     if ($Mode -eq 'Window') {
         # A visible native window is required to receive GPUI frame callbacks.
         $log = Join-Path $dir.FullName 'window.log'

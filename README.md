@@ -31,6 +31,7 @@ Markdown 原文是编辑和保存的依据。解析器记录每个元素在原�
 在仓库根目录启动开发版。
 
 ```powershell
+pwsh -NoProfile -File scripts/stage_assets.ps1 -Destination target/debug
 cargo run --locked -p papyrus-app
 ```
 

@@ -53,3 +53,18 @@ KaTeX 字体随 Cargo 依赖 ratex-katex-fonts 0.1.16 嵌入，由 SIL OFL 1.1 �
 
 - [中文排版综合示范.md](../fixtures/showcase/中文排版综合示范.md) 与 [排版管线示意.svg](../fixtures/showcase/排版管线示意.svg)：Papyrus 原创综合验收样本和矢量插图（MIT），供原生窗口、工作区示例、图表与导出回归测试共用，不进入发行包。
 - `fixtures/mermaid/`：`papyrus-diagram` 布局与路由回归测试用 `.mmd` 样本（仅用于 `cargo test`，不进入发行包）。
+
+## 文档字体
+
+JetBrainsMono-Bold 的 name 2 为 Bold，OS/2.usWeightClass 原值为 558。清单按原表登记。
+
+以下原件按 SIL OFL 1.1 随应用分发，保持原名和完整许可，供正文及代码排版使用。开发暂存路径为程序同级 assets/fonts/，随附 Papyrus 生成的 manifest.json（MIT）。文楷版权归 LXGW（2021–2026）和 The Klee Project Authors（2020），保留名为霞鹜、霞鶩、落霞孤鹜、落霞孤鶩、LXGW。JetBrains Mono 版权归 The JetBrains Mono Project Authors（2020），许可未指定保留名。两族均可原样随软件再分发，衍生字体须遵守各自 OFL 条款。
+
+| 相对路径 | 版本 | 字节 | SHA-256 | 固定来源 |
+| --- | --- | ---: | --- | --- |
+| lxgw-wenkai/LXGWWenKai-Regular.ttf | 1.531 | 25937144 | 9fe0868ce1910bfab748506c4d01015f257a1bcbc4ef08658b1744a6548ddc90 | [上游](https://github.com/lxgw/LxgwWenKai/blob/b3c80faad2a95745a1733ca96efabf3c169b3746/fonts/TTF/LXGWWenKai-Regular.ttf) |
+| lxgw-wenkai/OFL.txt | 1.531 | 5265 | cb973995026e28c931886a1d127397152187e03e53b2f71864e86cee8c25e54a | [上游](https://github.com/lxgw/LxgwWenKai/blob/b3c80faad2a95745a1733ca96efabf3c169b3746/OFL.txt) |
+| jetbrains-mono/JetBrainsMono-Regular.ttf | 2.305 | 270224 | e6fd0d7e91550b3ed2b735d4312474362c4716edc4fc0577a0f61ed782d5aed1 | [上游](https://github.com/JetBrains/JetBrainsMono/blob/19371302b95d218af43299bce79ddbddd0bc364d/fonts/ttf/JetBrainsMono-Regular.ttf) |
+| jetbrains-mono/JetBrainsMono-Italic.ttf | 2.305 | 276084 | 6dc8e1322d4b2013b64e277bf66abc6748207c46a590471d4296876c2c235d0c | [上游](https://github.com/JetBrains/JetBrainsMono/blob/19371302b95d218af43299bce79ddbddd0bc364d/fonts/ttf/JetBrainsMono-Italic.ttf) |
+| jetbrains-mono/JetBrainsMono-Bold.ttf | 2.305 | 274096 | d22c4f3821d725eb01210d278d95dfcfcaadc34699a06658d47c8a5cc5830ada | [上游](https://github.com/JetBrains/JetBrainsMono/blob/19371302b95d218af43299bce79ddbddd0bc364d/fonts/ttf/JetBrainsMono-Bold.ttf) |
+| jetbrains-mono/OFL.txt | 2.305 | 4492 | 4d9694c4844a13ea377458c3f98c90d2bf83d3c214612dcae2b7808406520708 | [上游](https://github.com/JetBrains/JetBrainsMono/blob/19371302b95d218af43299bce79ddbddd0bc364d/OFL.txt) |

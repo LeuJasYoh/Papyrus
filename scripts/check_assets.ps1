@@ -61,6 +61,7 @@ else {
     }
 }
 
+& "$PSScriptRoot/stage_assets.ps1" -CheckOnly
 if ($script:failures.Count -gt 0) {
     Write-Error ("资产门禁检查失败（共 {0} 项）：`n - {1}" -f $script:failures.Count, ($script:failures -join "`n - "))
     exit 1
