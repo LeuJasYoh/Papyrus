@@ -87,6 +87,11 @@ const STANDALONE_CASES: &[ProbeCase] = &[
         expected_plain: "\u{0627}\u{0644}\u{0639}\u{0631}\u{0628}\u{064A}\u{0629} 123 (ABC)",
     },
     ProbeCase {
+        id: "rtl_ligatures_and_combining_marks",
+        markdown: "سلام بَ لا",
+        expected_plain: "سلام بَ لا",
+    },
+    ProbeCase {
         id: "G11_rtl_hebrew_digits",
         markdown: "\u{05E2}\u{05D1}\u{05E8}\u{05D9}\u{05EA} 42",
         expected_plain: "\u{05E2}\u{05D1}\u{05E8}\u{05D9}\u{05EA} 42",

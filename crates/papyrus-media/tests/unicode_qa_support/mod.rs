@@ -10,7 +10,6 @@ use std::collections::BTreeMap;
 use std::io::Read;
 
 use flate2::read::ZlibDecoder;
-use unicode_bidi::BidiClass;
 
 // ============================================================================
 // Exact Unicode scalar comparison helpers (NEVER normalize NFC/NFD)
@@ -774,23 +773,11 @@ fn tokenize_tj_array(inner: &str) -> Vec<String> {
     out
 }
 
-fn visual_rtl_tj_to_logical(decoded: String) -> String {
-    if decoded.chars().count() > 1
-        && decoded
-            .chars()
-            .all(|c| matches!(unicode_bidi::bidi_class(c), BidiClass::R | BidiClass::AL))
-    {
-        decoded.chars().rev().collect()
-    } else {
-        decoded
-    }
-}
-
 fn decode_pdf_text_token(tok: &str, font: &str, cmaps: &BTreeMap<String, CMap>) -> String {
     if tok.starts_with('<') && tok.ends_with('>') {
         let hex = &tok[1..tok.len() - 1];
         if let Some(cmap) = cmaps.get(font) {
-            return visual_rtl_tj_to_logical(cmap.decode_hex_string(hex));
+            return cmap.decode_hex_string(hex);
         }
         return String::from_utf8_lossy(&hex_to_bytes(hex)).into_owned();
     }

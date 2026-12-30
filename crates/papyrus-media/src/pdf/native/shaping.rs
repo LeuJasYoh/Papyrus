@@ -3,7 +3,7 @@
 
 use std::io;
 
-use unicode_bidi::{BidiClass, BidiInfo};
+use unicode_bidi::BidiInfo;
 use unicode_script::Script as UniScript;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -644,42 +644,39 @@ fn shape_and_emit_font_run(
         i = j;
     }
 
-    let is_simple_neutral_rtl = is_rtl
-        && groups.len() > 1
-        && groups.iter().all(|g| {
-            g.end_glyph - g.start_glyph == 1
-                && positions[g.start_glyph].x_offset == 0
-                && positions[g.start_glyph].y_offset == 0
-        })
-        && !run_text
-            .chars()
-            .any(|c| matches!(unicode_bidi::bidi_class(c), BidiClass::R | BidiClass::AL));
-    if is_simple_neutral_rtl {
-        let mut positioned: Vec<(f32, ShapedGroup<'_>)> = Vec::with_capacity(groups.len());
-        let mut vx = start_x;
-        for group in groups {
-            let gx = vx;
-            vx += (positions[group.start_glyph].x_advance as f32) * scale;
-            positioned.push((gx, group));
+    if is_rtl {
+        // Keep visual origins from shaping, but emit clusters in source order.
+        // A ligature's CID must map to its logical Unicode sequence.
+        let mut cursor = start_x;
+        let origins: Vec<_> = positions
+            .iter()
+            .map(|pos| {
+                let x = cursor + pos.x_offset as f32 * scale;
+                cursor += pos.x_advance as f32 * scale;
+                (x, pdf_baseline_y + pos.y_offset as f32 * scale)
+            })
+            .collect();
+        for group in groups.into_iter().rev() {
+            let range = group.start_glyph..group.end_glyph;
+            let texts = split_text_across_glyphs(group.text, range.len());
+            for (k, text) in range.rev().zip(texts) {
+                let (x, y) = origins[k];
+                let gid = infos[k].glyph_id as u16;
+                let (cid, _) = font.emit_shaped_glyph(gid, text, positions[k].x_advance <= 0)?;
+                write_cid_run_bt(
+                    stream,
+                    font_idx,
+                    spec.size,
+                    rgb,
+                    faux_bold,
+                    faux_italic,
+                    x,
+                    y,
+                    &[cid],
+                );
+            }
         }
-        positioned.reverse();
-        for (gx, group) in positioned {
-            let k = group.start_glyph;
-            let gid = infos[k].glyph_id as u16;
-            let (cid, _) = font.emit_shaped_glyph(gid, group.text, positions[k].x_advance <= 0)?;
-            write_cid_run_bt(
-                stream,
-                font_idx,
-                spec.size,
-                rgb,
-                faux_bold,
-                faux_italic,
-                gx,
-                pdf_baseline_y,
-                &[cid],
-            );
-        }
-        return Ok(vx - start_x);
+        return Ok(cursor - start_x);
     }
 
     let mut cursor_x = start_x;
@@ -715,18 +712,7 @@ fn shape_and_emit_font_run(
             let k = group.start_glyph;
             let gid = infos[k].glyph_id as u16;
             let adv_units = positions[k].x_advance;
-            // In RTL runs, a single ligature glyph (e.g. mandatory Arabic Lam-Alef `لا`)
-            // is reversed character-by-character by MuPDF along with surrounding RTL
-            // glyphs, so store its `/ToUnicode` scalars in visual order (reversed).
-            let rev_storage: String;
-            let to_unicode_str = if is_rtl && group.text.chars().count() > 1 {
-                rev_storage = group.text.chars().rev().collect();
-                rev_storage.as_str()
-            } else {
-                group.text
-            };
-            let (cid, nominal_units) =
-                font.emit_shaped_glyph(gid, to_unicode_str, adv_units <= 0)?;
+            let (cid, nominal_units) = font.emit_shaped_glyph(gid, group.text, adv_units <= 0)?;
             if simple_batch.is_empty() {
                 simple_batch_x = cursor_x;
             }
@@ -739,7 +725,7 @@ fn shape_and_emit_font_run(
         }
 
         flush_simple(stream, &mut simple_batch, simple_batch_x);
-        let wrap_cluster_actual = !is_rtl && glyph_count > 1;
+        let wrap_cluster_actual = glyph_count > 1;
         let glyph_texts = split_text_across_glyphs(group.text, glyph_count);
 
         // Precompute exact visual `(gx, gy, gid, shaped_x_advance)` for every glyph in the cluster.
@@ -752,11 +738,7 @@ fn shape_and_emit_font_run(
             cluster_glyphs.push((gx, gy, gid, pos.x_advance));
             cursor_x += (pos.x_advance as f32) * scale;
         }
-        if is_rtl && cluster_glyphs.len() > 1 {
-            // Emit RTL multi-glyph clusters (e.g. Arabic/Hebrew `بَ` = `[mark, base]`)
-            // in logical `[base, mark]` order at their exact visual `(gx, gy)` positions.
-            cluster_glyphs.reverse();
-        } else if !is_rtl && cluster_glyphs.len() > 1 {
+        if cluster_glyphs.len() > 1 {
             // Only reorder LTR multi-glyph clusters when there is an actual backward X jump
             // or a non-positive-advance overlay trailing an advancing glyph at the same X
             // (e.g. Segoe UI Emoji ZWJ sequences like `👨‍👩‍👧‍👦` / `👩‍❤️‍💋‍👨`). Monotonic
@@ -792,14 +774,7 @@ fn shape_and_emit_font_run(
 
         for (local_idx, (gx, gy, gid, x_adv)) in cluster_glyphs.into_iter().enumerate() {
             let raw_u = glyph_texts.get(local_idx).copied().unwrap_or("");
-            let rev_u: String;
-            let unicode_for_glyph = if is_rtl && raw_u.chars().count() > 1 {
-                rev_u = raw_u.chars().rev().collect();
-                rev_u.as_str()
-            } else {
-                raw_u
-            };
-            let (cid, _) = font.emit_shaped_glyph(gid, unicode_for_glyph, x_adv <= 0)?;
+            let (cid, _) = font.emit_shaped_glyph(gid, raw_u, x_adv <= 0)?;
             if local_idx > 0 {
                 stream.push_str(&format!("1 0 {slant} 1 {gx:.2} {gy:.2} Tm "));
             }
