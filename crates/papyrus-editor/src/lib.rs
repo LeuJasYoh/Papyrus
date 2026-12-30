@@ -13,8 +13,10 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+mod fonts;
 pub mod format_ops;
 mod grid;
+pub use fonts::DocumentFonts;
 mod layout;
 mod pictures;
 mod preview;
@@ -273,6 +275,8 @@ pub struct Editor {
     spelling_issues: Vec<SpellingIssueSpan>,
     spelling_version: Option<(u64, u64)>,
     grid: grid::Grids,
+    document_fonts: DocumentFonts,
+    pending_fonts: Option<DocumentFonts>,
     shapes: layout::ShapeCache,
     pending_rectangle: Option<(u64, u64, u64)>,
     pictures: pictures::Pictures,
@@ -339,6 +343,8 @@ impl Editor {
             spelling_issues: Vec::new(),
             spelling_version: None,
             grid: Default::default(),
+            document_fonts: Default::default(),
+            pending_fonts: None,
             shapes: Default::default(),
             pending_rectangle: None,
             pictures: Default::default(),
@@ -745,7 +751,9 @@ impl Editor {
     }
 
     pub fn theme(&self) -> papyrus_theme::DocumentTheme {
-        papyrus_theme::preset(self.theme_id)
+        let mut theme = papyrus_theme::preset(self.theme_id);
+        self.document_fonts.apply(&mut theme);
+        theme
     }
 
     pub fn effective_font_size_px(&self) -> f32 {

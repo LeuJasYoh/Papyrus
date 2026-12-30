@@ -485,6 +485,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> SurfacePaint {
+        self.flush_fonts(cx);
         let h_margin = if self.single_line { 8.0 } else { MARGIN };
         let width = (f32::from(bounds.size.width) - 2. * h_margin).max(24.);
         self.viewport = f32::from(bounds.size.height);

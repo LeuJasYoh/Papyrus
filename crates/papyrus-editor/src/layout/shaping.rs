@@ -218,3 +218,49 @@ fn keycap_emoji_routes_to_emoji_font_without_missing_box(cx: &mut gpui::TestAppC
         assert_eq!(coalesced[1].font.family.as_ref(), "Segoe UI Emoji");
     });
 }
+
+#[gpui::test]
+fn document_fonts_route_clusters_without_changing_offsets(cx: &mut gpui::TestAppContext) {
+    use unicode_segmentation::UnicodeSegmentation;
+    let cx = cx.add_empty_window();
+    cx.update(|w, _| {
+        let mut coverage = vec![0u64; 1024];
+        let cp = '墨' as usize;
+        coverage[cp / 64] |= 1 << (cp % 64);
+        let roles = crate::DocumentFonts {
+            body: true,
+            code: true,
+            bold: true,
+            italic: true,
+            coverage: coverage.into(),
+        };
+        let sample = "->=>!= === <= :: 墨e\u{301}👨‍👩‍👧‍👦𠮷";
+        let mut run = TextRun::default();
+        run.font.family = "JetBrains Mono".into();
+        let mut line = super::plain(sample.into(), &run, 15., 24.);
+        let old = line.text.clone();
+        roles.route(&mut line);
+        assert_eq!(line.text, old);
+        let mut cursor = 0;
+        let stops: Vec<_> = sample
+            .grapheme_indices(true)
+            .map(|(i, _)| i)
+            .chain([sample.len()])
+            .collect();
+        for item in &line.runs {
+            cursor += item.len;
+            assert!(stops.contains(&cursor));
+        }
+        assert_eq!(cursor, sample.len());
+        assert_eq!(line.runs[1].font.family.as_ref(), "LXGW WenKai");
+        assert!(
+            line.runs
+                .iter()
+                .any(|r| r.font.family.as_ref() == "Segoe UI Emoji")
+        );
+        let shape = line.shape(w);
+        for (i, _) in sample.char_indices().take_while(|(_, c)| c.is_ascii()) {
+            assert_eq!(shape.closest_index_for_x(shape.x_for_index(i)), i);
+        }
+    });
+}

@@ -67,6 +67,9 @@ impl Papyrus {
         self.sidebar.stop_outline();
     }
     fn activate_tab(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |e, c| {
+            e.install_fonts(self.font_request.faces.clone(), c)
+        });
         self.editor.read(cx).focus_handle(cx).focus(w, cx);
         if self.editor.read(cx).document.is_large()
             && self.editor.read(cx).read_only

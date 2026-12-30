@@ -88,3 +88,39 @@ fn installation_is_pinned_and_never_searches_the_working_directory() {
     fs::write(manifest, bad.to_string()).unwrap();
     assert!(load(&root, id).is_err());
 }
+
+#[test]
+fn concurrent_consumers_and_frozen_library() {
+    use papyrus_media::font_assets::{Catalog, FontLibrary};
+    use std::sync::{Arc, atomic::Ordering::Relaxed};
+    let catalog = Catalog::default();
+    assert_eq!(catalog.opens.load(Relaxed), 0);
+    let assets = std::thread::scope(|scope| {
+        let jobs: Vec<_> = (0..10)
+            .map(|_| scope.spawn(|| catalog.acquire(repo(), "jb.regular").unwrap()))
+            .collect();
+        jobs.into_iter()
+            .map(|job| job.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(catalog.opens.load(Relaxed), 1);
+    assert!(assets.iter().all(|a| Arc::ptr_eq(a, &assets[0])));
+    let first = FontLibrary::with_base(&Default::default(), &assets).unwrap();
+    assert_eq!(first.ids.len(), 1);
+    let bold = catalog.acquire(repo(), "jb.bold").unwrap();
+    let second = FontLibrary::with_base(&first.database, &[bold]).unwrap();
+    assert_ne!(first.fingerprint, second.fingerprint);
+    assert_eq!(first.database.faces().count(), 1);
+    assert_eq!(second.database.faces().count(), 2);
+    let conflict = FontLibrary::with_base(&first.database, &assets).unwrap();
+    assert_ne!(first.ids, conflict.ids);
+    drop(assets);
+    assert_eq!(
+        first
+            .database
+            .face(first.ids["jb.regular"])
+            .unwrap()
+            .post_script_name,
+        "JetBrainsMono-Regular"
+    );
+}

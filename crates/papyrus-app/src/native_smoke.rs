@@ -24,6 +24,9 @@ fn sample_frames(w: &mut Window, mut samples: Vec<u128>) {
 }
 
 pub(super) fn run() {
+    if let Ok(mode) = std::env::var("PAPYRUS_FONT_CASE") {
+        return font_case(mode);
+    }
     let root = std::env::temp_dir().join(format!(
         "papyrus-native-{}-{}",
         std::process::id(),
@@ -331,4 +334,97 @@ Ready --> [*]: $$\Delta E > 0$$
     });
     assert!(check.exists(), "native smoke did not finish");
     eprintln!("PASS {}", check.display());
+}
+
+fn font_case(mode: String) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::time::Instant;
+    let start = Instant::now();
+    let sample="# 正文 霞墨鬱微藏 é 👨‍👩‍👧‍👦\n\n中文 A -> B 0O1lI != <= === :: ↦ ℃ 𠮷\n\n```rust\n// 注释中文\nlet n = 2;\n```\n".repeat(20);
+    gpui_platform::application().run(move|cx|{
+        papyrus_editor::bind_keys(cx);
+        cx.open_window(WindowOptions::default(),move |w,cx|{
+            let app=cx.new(|cx|Papyrus::new(w,cx,None,true));
+            app.update(cx,|app,cx|{
+                app.editor.update(cx,|e,c|e.replace_document(Document::new(&sample),w,c));
+                let service=cx.default_global::<font_loader::Service>();
+                let catalog=service.catalog.clone();
+                w.on_next_frame(move|w,_|eprintln!("frame_us={} scale={} size={:?}",start.elapsed().as_micros(),w.scale_factor(),w.viewport_size()));
+                if matches!(mode.as_str(),"default"|"missing"|"delayed"|"registration-error"){app.request_fonts(true,cx);}
+                cx.spawn_in(w,async move|view,cx|{
+                    if matches!(mode.as_str(),"switch"|"delayed"|"export"){
+                        cx.background_executor().timer(Duration::from_millis(350)).await;
+                    }
+                    cx.update(|w,cx|view.update(cx,|app,cx|{
+                        eprintln!("request_sample_us={} dpi={} width={:?}",start.elapsed().as_micros(),w.scale_factor(),w.viewport_size().width);
+                        if mode=="switch"{app.request_fonts(true,cx);}
+                        if mode=="delayed" {
+                            app.editor.update(cx,|e,c|e.replace_and_mark_text_in_range(None,"zhong",Some(5..5),w,c));
+                            app.request_fonts(false,cx);
+                            app.request_fonts(true,cx);
+                        }
+                    })).unwrap().unwrap();
+                    if mode=="export"{
+                        cx.background_executor().spawn(async move{
+                            let root=std::env::current_exe().unwrap();
+                            let assets:Vec<_>=papyrus_media::font_assets::inventory().iter().filter_map(|e|e.id.as_ref()).map(|id|catalog.acquire(root.parent().unwrap(),id).unwrap()).collect();
+                            let db=papyrus_media::font_assets::FontLibrary::new(&assets).unwrap();
+                            assert_eq!(db.ids.len(),4);
+                            eprintln!("export_ready_us={}",start.elapsed().as_micros());
+                        }).await;
+                    }
+                    for _ in 0..300{
+                        cx.background_executor().timer(Duration::from_millis(20)).await;
+                        if cx.update(|_,cx|view.update(cx,|app,_|!app.font_request.pending)).unwrap().unwrap(){break}
+                    }
+                    cx.update(|w,_|{
+                        w.on_next_frame(move|_,_|eprintln!("stable_frame_us={}",start.elapsed().as_micros()));
+                        w.refresh();
+                    }).unwrap();
+                    cx.background_executor().timer(Duration::from_millis(80)).await;
+                    cx.update(|w,cx|view.update(cx,|app,cx|{
+                        assert!(!app.font_request.pending);
+                        let service=cx.global::<font_loader::Service>();
+                        let faces=app.font_request.faces.clone();
+                        eprintln!("ready_us={} opens={} bytes={} batches={} body={} code={} italic={} bold={} status={}",start.elapsed().as_micros(),service.catalog.opens.load(Relaxed),service.catalog.bytes.load(Relaxed),service.attempts,faces.body,faces.code,faces.italic,faces.bold,app.status);
+                        assert_eq!(service.catalog.opens.load(Relaxed),if mode=="legacy"{0}else{4});
+                        assert_eq!(service.attempts,usize::from(!matches!(mode.as_str(),"legacy"|"export")));
+                        if matches!(mode.as_str(),"default"|"switch"|"missing"|"delayed"){
+                            assert_eq!(faces.body,mode!="missing");
+                            assert!(faces.code && faces.italic && faces.bold);
+                        }
+                        if mode=="registration-error"{
+                            assert!(!faces.body && !faces.code);
+                            assert!(app.status.contains("simulated add_fonts failure"));
+                        }
+                        app.editor.update(cx,|e,c|{
+                            assert_eq!(e.document.prefix(8192).unwrap(),sample);
+                            if mode=="delayed"{
+                                assert_ne!(e.theme().body_font_family,"LXGW WenKai");
+                            }else{
+                                e.replace_and_mark_text_in_range(None,"zhong",Some(5..5),w,c);
+                            }
+                            assert!(e.marked_text_range(w,c).is_some());
+                            e.replace_text_in_range(None,"中文",w,c);
+                            e.undo(w,c);
+                            assert_eq!(e.document.prefix(8192).unwrap(),sample);
+                            e.toggle_preview(w,c);
+                        });
+                        if faces.body {
+                            for _ in 0..10{
+                                app.new_tab(w,cx);
+                                assert_eq!(app.editor.read(cx).theme().body_font_family,"LXGW WenKai");
+                            }
+                        }
+                        assert_eq!(cx.global::<font_loader::Service>().catalog.opens.load(Relaxed),if mode=="legacy"{0}else{4});
+                        eprintln!("input_complete_us={}",start.elapsed().as_micros());
+                    })).unwrap().unwrap();
+                    cx.background_executor().timer(Duration::from_millis(300)).await;
+                    cx.update(|_,cx|cx.quit()).unwrap();
+                }).detach();
+            });
+            app
+        }).unwrap();
+        cx.activate(true);
+    });
 }

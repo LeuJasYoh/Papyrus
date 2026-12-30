@@ -142,3 +142,114 @@ fn validate(entry: &Entry, data: &[u8]) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// A live consumer pins validated bytes. Failed reads leave the slot retryable.
+#[derive(Default)]
+pub struct Catalog {
+    slots: std::sync::Mutex<std::collections::HashMap<(String, u32), Arc<Slot>>>,
+    pub opens: std::sync::atomic::AtomicUsize,
+    pub bytes: std::sync::atomic::AtomicU64,
+}
+
+type Slot = std::sync::Mutex<std::sync::Weak<FontAsset>>;
+
+impl Catalog {
+    pub fn acquire(&self, root: &Path, id: &str) -> Result<Arc<FontAsset>, String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let entry = inventory()
+            .iter()
+            .find(|e| e.id.as_deref() == Some(id))
+            .ok_or("unknown font")?;
+        let key = (entry.sha256.clone(), entry.face_index.unwrap());
+        let slot = self.slots.lock().unwrap().entry(key).or_default().clone();
+        let mut cached = slot.lock().unwrap();
+        if let Some(asset) = cached.upgrade() {
+            return Ok(asset);
+        }
+        self.opens.fetch_add(1, Relaxed);
+        let asset = Arc::new(load(root, id)?);
+        self.bytes.fetch_add(asset.data.len() as u64, Relaxed);
+        *cached = Arc::downgrade(&asset);
+        Ok(asset)
+    }
+}
+
+use resvg::usvg::fontdb;
+use std::collections::BTreeMap;
+
+pub struct FontLibrary {
+    pub database: Arc<fontdb::Database>,
+    pub ids: BTreeMap<String, fontdb::ID>,
+    pub fingerprint: [u8; 32],
+}
+
+impl FontLibrary {
+    pub fn new(assets: &[Arc<FontAsset>]) -> Result<Self, String> {
+        Self::with_base(&crate::shared_fontdb(), assets)
+    }
+
+    pub fn with_base(base: &fontdb::Database, assets: &[Arc<FontAsset>]) -> Result<Self, String> {
+        let mut db = base.clone();
+        let mut ids = BTreeMap::new();
+        let mut hash = Sha256::new();
+        let mut sorted = assets.to_vec();
+        sorted.sort_by_key(|a| &a.entry.id);
+        for asset in sorted {
+            let entry = asset.entry;
+            let id = entry.id.as_ref().unwrap();
+            if ids.contains_key(id) {
+                continue;
+            }
+            let faces = db.load_font_source(fontdb::Source::Binary(asset.data.clone()));
+            let [face] = faces.as_slice() else {
+                return Err(id.clone());
+            };
+            let info = db.face(*face).ok_or_else(|| id.clone())?;
+            if Some(info.index) != entry.face_index
+                || Some(&info.post_script_name) != entry.postscript.as_ref()
+            {
+                return Err(id.clone());
+            }
+            ids.insert(id.clone(), *face);
+            hash.update(entry.sha256.as_bytes());
+            hash.update(info.index.to_be_bytes());
+        }
+        Ok(Self {
+            database: Arc::new(db),
+            ids,
+            fingerprint: hash.finalize().into(),
+        })
+    }
+}
+impl FontAsset {
+    pub fn coverage(&self) -> Vec<u64> {
+        let face = ttf_parser::Face::parse(&self.data, 0).unwrap();
+        let mut words = Vec::new();
+        for sub in face
+            .tables()
+            .cmap
+            .unwrap()
+            .subtables
+            .into_iter()
+            .filter(|s| s.is_unicode())
+        {
+            sub.codepoints(|cp| {
+                if cp <= 0x10ffff && sub.glyph_index(cp).is_some() {
+                    let i = cp as usize / 64;
+                    if words.len() <= i {
+                        words.resize(i + 1, 0u64)
+                    }
+                    words[i] |= 1 << (cp % 64);
+                }
+            });
+        }
+        words
+    }
+    pub fn probe(&self) -> Vec<(char, u32)> {
+        let face = ttf_parser::Face::parse(&self.data, 0).unwrap();
+        "Ag0l霞墨鬱微藏"
+            .chars()
+            .filter_map(|c| Some((c, face.glyph_index(c)?.0 as u32)))
+            .collect()
+    }
+}

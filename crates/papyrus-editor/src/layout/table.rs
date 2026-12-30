@@ -54,7 +54,7 @@ impl Editor {
                         .0
                         .read(cell.clone())
                         .unwrap_or_default();
-                    let line = preview::row(
+                    let mut line = preview::row(
                         &grid.cells,
                         &text,
                         cell.start,
@@ -64,6 +64,7 @@ impl Editor {
                         font_size,
                     )
                     .unwrap_or_else(|| plain(text, &run, font_size, row_h));
+                    self.document_fonts.route(&mut line);
                     let shape = line.shape(w);
                     natural[c] = natural[c].max(f32::from(shape.width) + cell_pad_x * 2. + 2.);
                     for atom in line.atoms() {
@@ -205,6 +206,7 @@ impl Editor {
                 .copied()
                 .unwrap_or(papyrus_markdown::table::ColumnAlign::Left);
             let cell_width = (widths[c] - cell_pad_x * 2.).max(24.);
+            self.document_fonts.route(&mut line);
             let (mut line, inline, active_cell_math, _cell_diags) =
                 if !row_events.is_empty() && !caret_in_cell {
                     let cell_events: Vec<_> = row_events

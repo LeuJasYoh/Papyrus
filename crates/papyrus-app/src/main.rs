@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod file_ops;
+mod font_loader;
 mod placement;
 mod recovery;
 mod save;
@@ -148,6 +149,7 @@ struct Papyrus {
     settings: AppSettings,
     record_history: std::rc::Rc<std::cell::Cell<bool>>,
     session_state: std::rc::Rc<std::cell::RefCell<SessionState>>,
+    font_request: font_loader::Request,
     active_theme: ThemeId,
     zoom: ViewZoom,
     zoom_hint_rev: u64,
@@ -207,6 +209,7 @@ impl Papyrus {
         } else {
             settings.light_theme_id.as_str()
         };
+        let wants_fonts = theme_key == "Vellum";
         let active_theme = ThemeId::from_id(theme_key).unwrap_or_default();
         let zoom = ViewZoom::new(settings.default_zoom_level);
         let custom_font = settings
@@ -280,6 +283,7 @@ impl Papyrus {
             record_history: std::rc::Rc::new(std::cell::Cell::new(settings.record_recent_files)),
             settings,
             session_state: std::rc::Rc::new(std::cell::RefCell::new(session_state)),
+            font_request: Default::default(),
             active_theme,
             zoom,
             zoom_hint_rev: 0,
@@ -311,6 +315,9 @@ impl Papyrus {
             this.open_path(path, window, cx);
         } else if !safe_mode {
             this.apply_startup_action(window, cx);
+        }
+        if !safe_mode && wants_fonts {
+            this.request_fonts(true, cx);
         }
         this
     }
@@ -995,6 +1002,7 @@ impl Papyrus {
     }
 
     fn select_theme(&mut self, theme: ThemeId, window: &Window, cx: &mut Context<Self>) {
+        self.request_fonts(false, cx);
         self.active_theme = theme;
         self.editor.update(cx, |e, c| e.set_theme(theme, c));
         for tab in &self.tabs {

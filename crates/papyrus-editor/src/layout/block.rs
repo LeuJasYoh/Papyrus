@@ -239,6 +239,13 @@ impl Editor {
         );
         self.apply_code_fence_highlighting(&mut line, at, &theme);
 
+        self.document_fonts.route(&mut line);
+        if self.document_fonts.code
+            && (!self.is_preview() || matches!(line.decor, RowDecor::CodeFence { .. }))
+        {
+            line.font_size = px(font_size * 15. / 17.);
+            line.line_height = f32::from(line.font_size) * 1.6;
+        }
         let layout = Line {
             breaks: self.is_preview() && !is_editing_line && !caret_on_row,
             source: at..end,
