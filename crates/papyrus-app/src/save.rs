@@ -113,7 +113,7 @@ impl Papyrus {
             let result = match path {
                 Some(path) if raw_copy => file.save_original_copy(path),
                 Some(path) if mode == SaveMode::Utf8 => file.save_as_utf8(&snapshot, path),
-                Some(path) => file.save_as_overwrite(&snapshot, path),
+                Some(path) => file.save_as_default(&snapshot, path),
                 None => file.save_snapshot(&snapshot),
             };
             (file, result)

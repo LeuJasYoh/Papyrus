@@ -353,10 +353,31 @@ impl FileSession {
         snapshot: &Snapshot,
         path: impl AsRef<Path>,
     ) -> io::Result<()> {
-        let path = absolute_destination(path.as_ref())?;
-        let same = self.path.as_ref() == Some(&path);
-        if same || fs::symlink_metadata(&path).is_err() {
-            return self.save_to(snapshot, &path, same, self.encoding);
+        self.save_confirmed(snapshot, path.as_ref(), self.encoding)
+    }
+
+    /// Normal desktop Save As creates UTF-8 files. Selecting the source
+    /// itself is an in-place save and retains its original byte encoding.
+    pub fn save_as_default(
+        &mut self,
+        snapshot: &Snapshot,
+        path: impl AsRef<Path>,
+    ) -> io::Result<()> {
+        self.save_confirmed(snapshot, path.as_ref(), Encoding::Utf8)
+    }
+
+    fn save_confirmed(
+        &mut self,
+        snapshot: &Snapshot,
+        path: &Path,
+        encoding: Encoding,
+    ) -> io::Result<()> {
+        let path = absolute_destination(path)?;
+        if self.path.as_ref() == Some(&path) {
+            return self.save_to(snapshot, &path, true, self.encoding);
+        }
+        if fs::symlink_metadata(&path).is_err() {
+            return self.save_new_destination(snapshot, &path, false, encoding);
         }
         // Destination is a different existing file confirmed for overwrite.
         let existing = open_regular(&path)?;
@@ -370,7 +391,7 @@ impl FileSession {
         let source = DiskSource::new(existing, stamp.clone(), 0);
         let expected_hash = source.fingerprint(&AtomicBool::new(false))?;
         let prev_baseline = self.baseline.replace(Baseline::known(stamp, expected_hash));
-        let res = self.save_to(snapshot, &path, true, self.encoding);
+        let res = self.save_new_destination(snapshot, &path, true, encoding);
         if res.is_err() {
             self.baseline = prev_baseline;
         }
@@ -389,10 +410,22 @@ impl FileSession {
                 "UTF-8 save-as requires a different destination",
             ));
         }
-        self.save_to(snapshot, &path, false, Encoding::Utf8)?;
-        self.encoding = Encoding::Utf8;
-        self.detected_legacy = None;
-        self.confidence = DetectionConfidence::Definitive;
+        self.save_new_destination(snapshot, &path, false, Encoding::Utf8)
+    }
+
+    fn save_new_destination(
+        &mut self,
+        snapshot: &Snapshot,
+        path: &Path,
+        replace: bool,
+        encoding: Encoding,
+    ) -> io::Result<()> {
+        self.save_to(snapshot, path, replace, encoding)?;
+        if encoding == Encoding::Utf8 {
+            self.encoding = encoding;
+            self.detected_legacy = None;
+            self.confidence = DetectionConfidence::Definitive;
+        }
         Ok(())
     }
 

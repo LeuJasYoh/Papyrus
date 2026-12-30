@@ -46,3 +46,31 @@ fn ascii_headers_do_not_hide_gbk_evidence() {
         assert!(!loaded.file.is_read_only());
     }
 }
+
+#[test]
+fn desktop_save_as_defaults_to_utf8_and_keeps_the_source_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.md");
+    let original = GBK.encode("中文测试").0;
+    std::fs::write(&source, &original).unwrap();
+    for exists in [false, true] {
+        let mut loaded = load(&source).unwrap();
+        loaded
+            .file
+            .save_as_default(&loaded.document.snapshot(), &source)
+            .unwrap();
+        assert_eq!(loaded.file.encoding(), Encoding::Gbk);
+        let dest = dir.path().join(format!("copy-{exists}.md"));
+        if exists {
+            std::fs::write(&dest, "old").unwrap();
+        }
+        let text = "中文测试📝\r\ne\u{301}\n";
+        let snapshot = papyrus_core::Document::new(text).snapshot();
+        loaded.file.save_as_default(&snapshot, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), text.as_bytes());
+        assert_eq!(std::fs::read(&source).unwrap(), original.as_ref());
+        assert_eq!(loaded.file.encoding(), Encoding::Utf8);
+        assert_eq!(loaded.file.detected_legacy(), None);
+        assert_eq!(load(&dest).unwrap().file.encoding(), Encoding::Utf8);
+    }
+}
