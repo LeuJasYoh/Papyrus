@@ -1734,6 +1734,35 @@ impl Papyrus {
                 };
                 [
                     make_section(
+                        if is_en {"Window"} else {"窗口"},
+                        "window size position reset 窗口 位置 大小 重置",
+                        None,
+                        vec![
+                            check_row(
+                                "pref-remember-window",
+                                if is_en {"Remember window position and size"} else {"记住窗口位置和大小"},
+                                self.settings.remember_window,
+                                self.safe_mode,
+                                Box::new(|this, _, c| {
+                                    this.settings.remember_window = !this.settings.remember_window;
+                                    if !this.settings.remember_window {
+                                        crate::placement::clear();
+                                    }
+                                    this.persist_settings();
+                                    c.notify();
+                                }),
+                            ),
+                            crate::button("pref-reset-window", if is_en {"Reset window position and size"} else {"重置窗口位置和大小"})
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if !this.safe_mode {
+                                        crate::placement::clear();
+                                    }
+                                    crate::placement::reset(window, cx);
+                                    cx.notify();
+                                })).into_any_element(),
+                        ],
+                    ),
+                    make_section(
                         "语言",
                         "language zh en 中文 english 语言",
                         Some("更改后即时生效"),

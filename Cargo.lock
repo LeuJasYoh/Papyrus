@@ -4342,7 +4342,9 @@ dependencies = [
  "papyrus-theme",
  "papyrus-vfs",
  "papyrus-workspace",
+ "raw-window-handle",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

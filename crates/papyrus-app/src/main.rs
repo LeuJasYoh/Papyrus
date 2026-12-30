@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod file_ops;
+mod placement;
 mod recovery;
 mod save;
 mod shell;
@@ -1533,16 +1534,16 @@ fn main() {
     let path = cli.file_path;
     let safe_mode = cli.safe_mode;
     gpui_platform::application().run(move |cx: &mut App| {
-        let initial_custom_keys = if safe_mode {
+        let startup_settings = if safe_mode {
             Default::default()
         } else {
             StoragePaths::resolve()
                 .ok()
                 .and_then(|paths| SettingsStore::new(paths).load().ok())
-                .map(|o| o.settings.custom_keybindings)
+                .map(|o| o.settings)
                 .unwrap_or_default()
         };
-        bind_all_keybindings(&initial_custom_keys, cx);
+        bind_all_keybindings(&startup_settings.custom_keybindings, cx);
         cx.on_window_closed(|cx, id| {
             log::info!("Closed {id:?}, {} windows remaining", cx.windows().len());
             if cx.windows().is_empty() {
@@ -1550,11 +1551,11 @@ fn main() {
             }
         })
         .detach();
-        let bounds = Bounds::centered(None, size(px(1024.), px(720.)), cx);
+        let bounds = placement::startup(startup_settings.remember_window, cx);
         let window_handle = cx
             .open_window(
                 WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_bounds: Some(bounds),
                     ..Default::default()
                 },
                 move |window, cx| cx.new(|cx| Papyrus::new(window, cx, path, safe_mode)),

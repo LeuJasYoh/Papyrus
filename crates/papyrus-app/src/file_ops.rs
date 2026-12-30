@@ -183,6 +183,9 @@ impl Papyrus {
                 self.cancel_index();
                 self.cancel_export();
                 self.recovery.clear();
+                if !self.safe_mode && cx.windows().len() == 1 {
+                    placement::record(window);
+                }
                 window.remove_window();
             }
             Navigation::Close => {
