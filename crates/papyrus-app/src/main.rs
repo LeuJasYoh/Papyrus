@@ -13,6 +13,7 @@ mod logging;
 mod menu_ui;
 mod panels_ui;
 mod prefs_view;
+mod theme_menu;
 mod workspace_ui;
 use panels_ui::{PreferencesPanelState, QuickOpenState, SearchDrawerState};
 use std::{
@@ -158,6 +159,7 @@ struct Papyrus {
     zoom_hint_rev: u64,
     zoom_hint_visible: bool,
     open_menu: Option<MenuGroup>,
+    theme_menu: theme_menu::Navigation,
     recent_submenu_open: bool,
     context_menu_pos: Option<gpui::Point<gpui::Pixels>>,
     overlays: OverlayManager,
@@ -295,6 +297,7 @@ impl Papyrus {
             zoom_hint_rev: 0,
             zoom_hint_visible: false,
             open_menu: None,
+            theme_menu: Default::default(),
             recent_submenu_open: false,
             context_menu_pos: None,
             overlays: OverlayManager::new(),

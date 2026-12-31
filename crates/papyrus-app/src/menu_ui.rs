@@ -696,6 +696,7 @@ impl Papyrus {
         pos: gpui::Point<gpui::Pixels>,
         cx: &mut Context<Self>,
     ) {
+        self.theme_menu = Default::default();
         self.open_menu = None;
         self.context_menu_pos = Some(pos);
         self.overlays.open(OverlayEntry {
@@ -726,6 +727,7 @@ impl Papyrus {
     }
 
     pub(super) fn close_menus(&mut self, cx: &mut Context<Self>) {
+        self.theme_menu = Default::default();
         self.open_menu = None;
         self.recent_submenu_open = false;
         self.context_menu_pos = None;
@@ -1026,14 +1028,17 @@ impl Papyrus {
                     .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
                     .on_mouse_down(
                         gpui::MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
+                        cx.listener(move |this, _, w, cx| {
                             cx.stop_propagation();
                             this.toggle_menu(group, cx);
+                            this.watch_theme_menu(w, cx);
                         }),
                     )
-                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                    .on_mouse_move(cx.listener(move |this, _, w, cx| {
                         if this.open_menu.is_some() && this.open_menu != Some(group) {
+                            this.theme_menu = Default::default();
                             this.open_menu = Some(group);
+                            this.watch_theme_menu(w, cx);
                             this.recent_submenu_open = false;
                             cx.notify();
                         }
@@ -1085,6 +1090,9 @@ impl Papyrus {
         let vp_h = f32::from(vp.height);
         let menu_w = 268.0_f32;
         let left_val = (8. + group_idx as f32 * 48.).min((vp_w - menu_w - 8.).max(4.));
+        if group == MenuGroup::Themes {
+            return Some(self.theme_popup(left_val, vp_w, vp_h, cx));
+        }
         let left_offset = px(left_val);
         let max_menu_h = (vp_h - 38.).max(120.);
         let recent_files: Vec<std::path::PathBuf> =
@@ -1115,36 +1123,6 @@ impl Papyrus {
             .shadow_md()
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
-            })
-            .when(group == MenuGroup::Themes, |menu| {
-                menu.children(
-                    self.theme_actions()
-                        .into_iter()
-                        .map(|(action, label, selected)| {
-                            div()
-                                .id(SharedString::from(format!("menu-{}", action.key())))
-                                .px_3()
-                                .py(px(5.))
-                                .text_sm()
-                                .cursor_pointer()
-                                .text_color(if selected { hover_fg } else { fg })
-                                .when(selected, |d| d.bg(hover_bg))
-                                .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-                                .child(SharedString::from(if selected {
-                                    format!("●  {label}")
-                                } else {
-                                    format!("    {label}")
-                                }))
-                                .on_mouse_down(
-                                    gpui::MouseButton::Left,
-                                    cx.listener(move |this, _, w, c| {
-                                        c.stop_propagation();
-                                        this.close_menus(c);
-                                        this.dispatch_theme(action.clone(), w, c);
-                                    }),
-                                )
-                        }),
-                )
             })
             .children(rows.into_iter().enumerate().map(|(i, row)| match row {
                 MenuRow::Separator => div().h(px(1.)).my_1().mx_2().bg(border).into_any_element(),

@@ -1424,6 +1424,7 @@ impl CommandCatalog {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThemeAction {
     SelectTheme(String),
+    SelectVariant(String, papyrus_config::DocumentMode),
     DocumentMode(papyrus_config::DocumentMode),
     Paper(papyrus_config::PatternSetting),
     ResetPaper,
@@ -1435,6 +1436,7 @@ pub enum ThemeAction {
 impl ThemeAction {
     pub fn key(&self) -> String {
         match self {
+            Self::SelectVariant(id, mode) => format!("variant.{id}.{mode:?}"),
             Self::SelectTheme(id) => format!("theme.{id}"),
             Self::DocumentMode(mode) => format!("mode.{mode:?}"),
             Self::Paper(paper) => format!("paper.{paper:?}"),

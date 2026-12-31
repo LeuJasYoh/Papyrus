@@ -197,9 +197,20 @@ impl Papyrus {
     }
 
     pub(super) fn update_theme_pref(&mut self, mutation: SettingsMutation, cx: &mut Context<Self>) {
+        self.update_theme_prefs([mutation], cx);
+    }
+
+    fn update_theme_prefs(
+        &mut self,
+        changes: impl IntoIterator<Item = SettingsMutation>,
+        cx: &mut Context<Self>,
+    ) {
         cx.global::<Themes>().prefs.apply(&mut self.settings);
-        let effects = SettingsReducer::apply(&mut self.settings, mutation);
-        if effects.is_empty() {
+        let mut changed = false;
+        for change in changes {
+            changed |= !SettingsReducer::apply(&mut self.settings, change).is_empty();
+        }
+        if !changed {
             return;
         }
         self.broadcast_themes(cx);
@@ -258,6 +269,16 @@ impl Papyrus {
     }
 
     pub(super) fn select_theme(&mut self, id: &str, w: &Window, cx: &mut Context<Self>) {
+        self.select_variant(id, None, w, cx);
+    }
+
+    fn select_variant(
+        &mut self,
+        id: &str,
+        mode: Option<DocumentMode>,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let index = &cx.global::<Themes>().index;
         let Some(pack) = index.get(id) else {
             self.status = format!(
@@ -275,7 +296,10 @@ impl Papyrus {
         } else {
             SettingsMutation::SetLightTheme(id)
         };
-        self.update_theme_pref(mutation, cx);
+        self.update_theme_prefs(
+            std::iter::once(mutation).chain(mode.map(SettingsMutation::SetDocumentMode)),
+            cx,
+        );
         if retry && !self.font_request.pending && !self.active_theme.roles.embedded().is_empty() {
             self.request_fonts(true, cx);
         }
@@ -370,6 +394,17 @@ type Choice = (ThemeAction, String, bool);
 impl Papyrus {
     pub(super) fn theme_groups(&self) -> Vec<(&'static str, Vec<Choice>)> {
         let msg = |key| Messages::raw(self.lang(), key);
+        let [themes, modes, paper, tools] = self.theme_choices();
+        vec![
+            (msg(MsgKey::MenuThemes), themes),
+            (msg(MsgKey::ThemeMode), modes),
+            (msg(MsgKey::ThemePaper), paper),
+            ("", tools),
+        ]
+    }
+
+    pub(super) fn theme_choices(&self) -> [Vec<Choice>; 4] {
+        let msg = |key| Messages::raw(self.lang(), key);
         let pattern = self
             .settings
             .paper_overrides
@@ -459,12 +494,7 @@ impl Papyrus {
                 false,
             ))
         }
-        vec![
-            (msg(MsgKey::MenuThemes), themes),
-            (msg(MsgKey::ThemeMode), modes),
-            (msg(MsgKey::ThemePaper), paper),
-            ("", actions),
-        ]
+        [themes, modes, paper, actions]
     }
     pub(super) fn theme_actions(&self) -> Vec<Choice> {
         self.theme_groups()
@@ -489,6 +519,7 @@ impl Papyrus {
     ) {
         match action {
             ThemeAction::ImportThemeFont => self.authorize_font(w, cx),
+            ThemeAction::SelectVariant(id, mode) => self.select_variant(&id, Some(mode), w, cx),
             ThemeAction::SelectTheme(id) => self.select_theme(&id, w, cx),
             ThemeAction::DocumentMode(mode) => {
                 self.update_theme_pref(SettingsMutation::SetDocumentMode(mode), cx)
