@@ -1,11 +1,20 @@
 //! Dual-track static Mermaid SVG renderer:
-//! - Standard 22 diagram types use our native [`papyrus_diagram`] engine first.
-//! - Diagrams embedding `$$` math (and diagram types unsupported by `papyrus-diagram`,
-//!   such as `zenuml`) route cleanly to `merman`.
+//! - Standard 22 diagram types use our native [`papyrus_diagram`] engine first,
+//!   consuming the unified [`RenderStyle`] palette and font role.
+//! - Diagrams embedding `$$` math, explicit Mermaid theme presets (including
+//!   explicit `default`), and unsupported diagram types (such as `zenuml`) route
+//!   cleanly to `merman` with explicit precedence and diagnostics.
 
-use crate::diagram::{DEFAULT_WIDTH, Theme};
+use crate::diagram::{DEFAULT_WIDTH, DiagramTheme};
+use crate::render_style::{DiagramDiagnostic, DiagramPipeline, DiagramRenderOutput, RenderStyle};
 
+#[cfg(test)]
 pub(super) fn svg(source: &str, dark: bool) -> Option<String> {
+    let style = RenderStyle::fallback(dark);
+    render_with_style(source, &style).map(|out| out.svg)
+}
+
+pub(super) fn render_with_style(source: &str, style: &RenderStyle) -> Option<DiagramRenderOutput> {
     if source.lines().count() > 1024
         || source.matches("->").count() > 512
         || (source.contains("$$")
@@ -14,21 +23,9 @@ pub(super) fn svg(source: &str, dark: bool) -> Option<String> {
         return None;
     }
     let parsed = parse_static_source(source)?;
-    let effective_theme = match parsed.theme {
-        Some(theme) => theme,
-        None if dark => "dark",
-        None => "default",
-    };
+    let explicit_theme = parsed.theme.map(str::to_owned);
+    let mut diagnostics = collect_author_style_diagnostics(parsed.body, style);
 
-    // Track 1: Diagrams without embedded LaTeX math and using standard light/dark
-    // themes use our native `papyrus-diagram` engine first. Explicit Mermaid theme
-    // presets (`forest`, `neutral`, `base`) route to `merman` so each preset keeps
-    // its distinct official palette.
-    let native_theme = if effective_theme == "dark" {
-        Theme::Dark
-    } else {
-        Theme::Light
-    };
     // The native parser reads the title and maintains source offsets. Never
     // forward the user's frontmatter to the fallback renderer.
     let trimmed_source = source.trim_start_matches('\u{feff}').trim_start();
@@ -37,37 +34,184 @@ pub(super) fn svg(source: &str, dark: bool) -> Option<String> {
     } else {
         parsed.body
     };
-    if !parsed.body.contains("$$")
-        && matches!(effective_theme, "default" | "dark")
-        && let Some(svg) = crate::diagram::render_svg_auto(native_source, native_theme)
+    let is_zenuml = is_zenuml_body(parsed.body);
+
+    // Strict priority:
+    //   1. Author explicit node `style` / `classDef`
+    //   2. Explicit diagram theme header (distinguishing `None`, explicit `default`, `dark`, `forest`, etc.)
+    //   3. Current document `RenderStyle` (when `parsed.theme.is_none()`)
+    //   4. Engine fallback
+    if parsed.theme.is_none()
+        && !parsed.body.contains("$$")
+        && !is_zenuml
+        && let Some(svg) = crate::diagram::render_svg_auto_with_style(native_source, style)
     {
-        return Some(svg);
+        return Some(DiagramRenderOutput {
+            svg,
+            pipeline: DiagramPipeline::Native,
+            explicit_theme,
+            diagnostics,
+        });
     }
 
-    // Track 2: Math-in-Mermaid (`$$...$$`), explicit Mermaid palette presets
-    // (`forest`/`neutral`/`base`), and unsupported diagram types (e.g. `zenuml`)
-    // try `merman` first; if `merman` cannot render math on a diagram family
-    // (such as `stateDiagram-v2`, `classDiagram`, `mindmap`, or chemical arrows),
-    // fall back to `papyrus-diagram` with native RaTeX SVG embedding.
+    // Explicit `theme: dark` preserves a dark Papyrus native palette (with frontmatter
+    // `title:` support) instead of adopting a light document theme or losing titles in Merman.
+    if parsed.theme == Some("dark") && !parsed.body.contains("$$") && !is_zenuml {
+        let explicit_dark = RenderStyle::fallback(true);
+        diagnostics.push(DiagramDiagnostic {
+            code: "explicit_theme_preserved",
+            message: if !style.dark {
+                "图表显式声明主题 'dark'，与当前浅色纸面冲突；已保留深色主题配色".to_owned()
+            } else {
+                "图表显式声明主题 'dark'，已按作者指定保留深色主题配色".to_owned()
+            },
+        });
+        if let Some(svg) = crate::diagram::render_svg_auto_with_style(native_source, &explicit_dark)
+        {
+            return Some(DiagramRenderOutput {
+                svg,
+                pipeline: DiagramPipeline::Native,
+                explicit_theme,
+                diagnostics,
+            });
+        }
+    }
+
+    let palette = DiagramTheme::from_palette(style.palette);
+    let merman_theme = parsed
+        .theme
+        .unwrap_or(if style.dark { "dark" } else { "default" });
+    let follow_document = parsed.theme.is_none() && !is_zenuml;
+
+    if is_zenuml {
+        diagnostics.push(DiagramDiagnostic {
+            code: "merman_fixed_palette",
+            message: "ZenUML 渲染器使用固定单色色板；深色纸面上已自动提供独立浅色底衬".to_owned(),
+        });
+    } else if let Some(preset) = parsed.theme {
+        let preset_is_dark = preset == "dark";
+        let conflict = preset_is_dark != style.dark;
+        diagnostics.push(DiagramDiagnostic {
+            code: "explicit_theme_preserved",
+            message: if conflict {
+                format!(
+                    "图表显式声明主题 '{preset}'，与当前{}色纸面冲突；已保留原主题并提供独立底衬",
+                    if style.dark { "深" } else { "浅" }
+                )
+            } else {
+                format!("图表显式声明主题 '{preset}'，已按作者指定保留原主题配色")
+            },
+        });
+    }
+
+    // Track 2: Math-in-Mermaid (`$$...$$`), explicit Mermaid presets (including
+    // explicit `default`), and unsupported types (e.g. `zenuml`) go through `merman`.
     if let Some(svg) = render_with_merman(
         parsed.body,
-        effective_theme,
-        parsed.theme.is_some() || dark,
+        merman_theme,
+        parsed.theme.is_some() || style.dark,
         parsed.title,
+        follow_document,
+        is_zenuml,
+        style,
+        palette,
     ) {
-        return Some(svg);
+        return Some(DiagramRenderOutput {
+            svg,
+            pipeline: DiagramPipeline::Merman,
+            explicit_theme,
+            diagnostics,
+        });
     }
-    if parsed.body.contains("$$") {
-        return crate::diagram::render_svg_with_math(native_source, DEFAULT_WIDTH, native_theme);
+
+    if parsed.body.contains("$$")
+        && let Some(svg) =
+            crate::diagram::render_svg_with_math_and_style(native_source, DEFAULT_WIDTH, style)
+    {
+        return Some(DiagramRenderOutput {
+            svg,
+            pipeline: DiagramPipeline::NativeMathFallback,
+            explicit_theme,
+            diagnostics,
+        });
     }
     None
 }
 
+fn is_zenuml_body(body: &str) -> bool {
+    body.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("%%"))
+        .and_then(|line| line.split_whitespace().next())
+        .is_some_and(|word| word.eq_ignore_ascii_case("zenuml"))
+}
+
+fn collect_author_style_diagnostics(body: &str, style: &RenderStyle) -> Vec<DiagramDiagnostic> {
+    let mut diagnostics = Vec::new();
+    let default_fill = style.palette.diagram_fill;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        let props = if let Some(rest) = trimmed.strip_prefix("style ") {
+            rest.split_once(char::is_whitespace).map(|(_, p)| p)
+        } else if let Some(rest) = trimmed.strip_prefix("classDef ") {
+            rest.split_once(char::is_whitespace).map(|(_, p)| p)
+        } else {
+            None
+        };
+        let Some(props) = props else { continue };
+        let mut fill = None;
+        let mut color = None;
+        for part in props.split(',') {
+            let Some((k, v)) = part.split_once(':') else {
+                continue;
+            };
+            let key = k.trim();
+            let val = v.trim();
+            match key {
+                "fill" => fill = papyrus_diagram::Color::parse_css(val),
+                "color" => color = papyrus_diagram::Color::parse_css(val),
+                _ => {}
+            }
+        }
+        if let Some(fg) = color {
+            let bg = fill.unwrap_or(default_fill);
+            let ratio = fg.contrast_ratio(bg);
+            if bg.a >= 0.15 && fg.a >= 0.15 && ratio < 4.5 {
+                diagnostics.push(DiagramDiagnostic {
+                    code: "author_color_low_contrast",
+                    message: format!(
+                        "作者显式图表文字色 {} 在背景 {} 上的对比度为 {ratio:.2}:1（低于 4.5:1），已保留作者指定颜色",
+                        fg.svg(),
+                        bg.svg()
+                    ),
+                });
+            }
+        } else if let Some(bg) = fill
+            && bg.a >= 0.15
+            && style.palette.diagram_text.contrast_ratio(bg) < 4.5
+        {
+            diagnostics.push(DiagramDiagnostic {
+                code: "author_color_low_contrast",
+                message: format!(
+                    "作者显式节点填充色 {} 与当前主题默认文字色对比度低于 4.5:1，将按节点底色选择可读前景",
+                    bg.svg()
+                ),
+            });
+        }
+    }
+    diagnostics
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_with_merman(
     body: &str,
     theme: &str,
     include_header: bool,
     title: Option<&str>,
+    follow_document: bool,
+    is_zenuml: bool,
+    style: &RenderStyle,
+    palette: DiagramTheme,
 ) -> Option<String> {
     let source = if include_header || title.is_some() {
         let mut header = String::from("---\n");
@@ -88,74 +232,101 @@ fn render_with_merman(
     } else {
         body.to_owned()
     };
-    // Auto can route math to HTML labels, which resvg cannot draw.
-    let renderer = if source.contains("$$") || matches!(theme, "default" | "dark") {
-        let mut config = merman::MermaidConfig::default();
-        config.set_value("htmlLabels", false.into());
-        config.set_value("flowchart.curve", "linear".into());
-        config.set_value("look", "classic".into());
-        config.set_value("theme", theme.into());
-        config.set_value("flowchart.htmlLabels", false.into());
-        if matches!(theme, "default" | "dark") {
-            let palette = papyrus_diagram::DiagramTheme::new(if theme == "dark" {
-                Theme::Dark
-            } else {
-                Theme::Light
-            });
-            for (name, color) in [
-                ("background", palette.canvas_bg),
-                ("primaryColor", palette.card_fill),
-                ("mainBkg", palette.card_fill),
-                ("nodeBkg", palette.card_fill),
-                ("primaryBorderColor", palette.card_stroke),
-                ("nodeBorder", palette.card_stroke),
-                ("primaryTextColor", palette.text),
-                ("textColor", palette.text),
-                ("nodeTextColor", palette.text),
-                ("lineColor", palette.edge),
-                ("defaultLinkColor", palette.edge),
-                ("edgeLabelBackground", palette.edge_label_bg),
-                ("clusterBkg", palette.container_fill),
-                ("clusterBorder", palette.container_stroke),
-                ("actorBkg", palette.card_fill),
-                ("actorBorder", palette.card_stroke),
-                ("actorTextColor", palette.text),
-                ("signalColor", palette.edge),
-                ("signalTextColor", palette.text),
-                ("noteBkgColor", palette.note_fill),
-                ("noteTextColor", palette.note_text),
-                ("noteBorderColor", palette.note_stroke),
-            ] {
-                config.set_value(&format!("themeVariables.{name}"), color.svg().into());
+
+    // Always force pure SVG labels (`htmlLabels = false`) for `default`/`dark`/math
+    // so `resvg` can rasterize them; only inject document `themeVariables` when the
+    // author did NOT declare an explicit chart theme.
+    let renderer =
+        if follow_document || source.contains("$$") || matches!(theme, "default" | "dark") {
+            let mut config = merman::MermaidConfig::default();
+            config.set_value("htmlLabels", false.into());
+            config.set_value("flowchart.curve", "linear".into());
+            config.set_value("look", "classic".into());
+            config.set_value("theme", theme.into());
+            config.set_value("flowchart.htmlLabels", false.into());
+            if follow_document {
+                if style.dark {
+                    config.set_value("themeVariables.darkMode", true.into());
+                }
+                config.set_value(
+                    "themeVariables.fontFamily",
+                    style.font.css_font_family().into(),
+                );
+                config.set_value(
+                    "themeVariables.fontSize",
+                    format!("{}px", style.font.size_px.round().clamp(10.0, 48.0) as u32).into(),
+                );
+                for (name, color) in [
+                    ("background", palette.canvas_bg),
+                    ("primaryColor", palette.card_fill),
+                    ("mainBkg", palette.card_fill),
+                    ("nodeBkg", palette.card_fill),
+                    ("primaryBorderColor", palette.card_stroke),
+                    ("nodeBorder", palette.card_stroke),
+                    ("primaryTextColor", palette.text),
+                    ("textColor", palette.text),
+                    ("nodeTextColor", palette.text),
+                    ("lineColor", palette.edge),
+                    ("defaultLinkColor", palette.edge),
+                    ("edgeLabelBackground", palette.edge_label_bg),
+                    ("clusterBkg", palette.container_fill),
+                    ("clusterBorder", palette.container_stroke),
+                    ("actorBkg", palette.card_fill),
+                    ("actorBorder", palette.card_stroke),
+                    ("actorTextColor", palette.text),
+                    ("signalColor", palette.edge),
+                    ("signalTextColor", palette.text),
+                    ("noteBkgColor", palette.note_fill),
+                    ("noteTextColor", palette.note_text),
+                    ("noteBorderColor", palette.note_stroke),
+                    ("pie1", palette.chart_series_color(0)),
+                    ("pie2", palette.chart_series_color(1)),
+                    ("pie3", palette.chart_series_color(2)),
+                    ("pie4", palette.chart_series_color(3)),
+                    ("pie5", palette.chart_series_color(4)),
+                    ("pie6", palette.chart_series_color(5)),
+                ] {
+                    config.set_value(&format!("themeVariables.{name}"), color.svg().into());
+                }
             }
-        }
-        merman::Renderer::builder()
-            .with_site_config(config)
-            .with_output_profile(merman::svg::SvgOutputProfile::NativeCompact)
-            .build()
-            .ok()?
-    } else {
-        merman::Renderer::new()
-    };
+            merman::Renderer::builder()
+                .with_site_config(config)
+                .with_output_profile(merman::svg::SvgOutputProfile::NativeCompact)
+                .build()
+                .ok()?
+        } else {
+            merman::Renderer::new()
+        };
     let rendered = renderer.render_svg(&source).ok()?;
     let svg = rendered.svg();
-    if matches!(theme, "default" | "dark") {
-        let palette = papyrus_diagram::DiagramTheme::new(if theme == "dark" {
-            Theme::Dark
-        } else {
-            Theme::Light
-        });
-        return Some(apply_papyrus_merman_frame(svg, palette));
+
+    if follow_document {
+        return Some(apply_papyrus_merman_frame(svg, palette, false));
+    }
+    // For ZenUML (fixed monochrome palette) or explicit light presets on dark paper,
+    // wrap in an independent light paper card so dark strokes/labels remain legible
+    // WITHOUT rewriting the author's explicit diagram colors.
+    let preset_is_light = theme != "dark";
+    if (is_zenuml || preset_is_light) && style.dark {
+        let light_frame = DiagramTheme::new(papyrus_diagram::Theme::Light);
+        return Some(apply_papyrus_merman_frame(svg, light_frame, true));
     }
     Some(svg.to_owned())
 }
 
-/// Harmonize default/dark `merman` SVG output with Papyrus's native diagram canvas:
-/// - Expand the viewBox with comfortable paper margins and draw the rounded canvas frame.
-/// - Round sharp flowchart node rectangles (`basic label-container`) so math flowcharts
-///   match native rounded cards instead of hard square boxes on transparent backgrounds.
-fn apply_papyrus_merman_frame(svg: &str, palette: papyrus_diagram::DiagramTheme) -> String {
-    let rounded = harmonize_merman_svg(svg, palette);
+/// Harmonize `merman` SVG output with an outer rounded canvas frame.
+/// When `frame_only` is true (explicit chart theme or fixed-palette ZenUML),
+/// inner SVG colors are NEVER modified.
+fn apply_papyrus_merman_frame(
+    svg: &str,
+    palette: papyrus_diagram::DiagramTheme,
+    frame_only: bool,
+) -> String {
+    let rounded = if frame_only {
+        svg.to_owned()
+    } else {
+        round_merman_node_rects(svg, &palette.card_fill.svg())
+    };
     let Some(open_end) = rounded.find('>') else {
         return rounded;
     };
@@ -278,42 +449,6 @@ fn replace_or_insert_attr(tag: &str, name: &str, value: &str) -> String {
         return out;
     }
     tag.to_owned()
-}
-
-fn harmonize_merman_svg(svg: &str, palette: papyrus_diagram::DiagramTheme) -> String {
-    // Harmonize ZenUML's default stark monochrome palette into Papyrus paper & ink
-    // without touching custom theme presets (this helper runs only for default/dark).
-    let svg_owned;
-    let src = if svg.contains("stroke=\"#000000\"")
-        || svg.contains("stroke=\"#666666\"")
-        || svg.contains("fill=\"#E0E0E0\"")
-    {
-        svg_owned = svg
-            .replace(
-                "stroke=\"#000000\"",
-                &format!("stroke=\"{}\"", palette.edge.svg()),
-            )
-            .replace(
-                "fill=\"#000000\"",
-                &format!("fill=\"{}\"", palette.edge.svg()),
-            )
-            .replace(
-                "stroke=\"#666666\"",
-                &format!("stroke=\"{}\"", palette.card_stroke.svg()),
-            )
-            .replace(
-                "fill=\"#E0E0E0\"",
-                &format!("fill=\"{}\"", palette.card_header_fill.svg()),
-            )
-            .replace(
-                "fill=\"#FFFFFF\"",
-                &format!("fill=\"{}\"", palette.surface_fill.svg()),
-            );
-        svg_owned.as_str()
-    } else {
-        svg
-    };
-    round_merman_node_rects(src, &palette.card_fill.svg())
 }
 
 fn round_merman_node_rects(svg: &str, card_fill_hex: &str) -> String {
@@ -494,6 +629,7 @@ fn parse_static_source(source: &str) -> Option<ParsedSource<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diagram::Theme;
 
     #[test]
     fn merman_math_flowchart_uses_papyrus_frame_and_rounded_nodes() {

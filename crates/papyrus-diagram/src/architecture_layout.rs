@@ -69,7 +69,7 @@ pub fn layout_architecture(
         return Err(LayoutError("Architecture diagram has no elements".into()));
     }
 
-    let theme = DiagramTheme::new(options.theme);
+    let theme = options.resolved_theme();
     let width = options.width;
     let side = if width < 220.0 { 10.0 } else { SIDE };
     let has_edges = !diagram.edges.is_empty();

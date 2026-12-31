@@ -217,6 +217,7 @@ pub(super) fn layout_container_graph(
                 &LayoutOptions {
                     width: child_layout_w,
                     theme: options.theme,
+                    palette: options.palette,
                     ..LayoutOptions::default()
                 },
                 fonts,
@@ -301,6 +302,7 @@ pub(super) fn layout_container_graph(
         &LayoutOptions {
             width: options.width,
             theme: options.theme,
+            palette: options.palette,
             previous: options.previous.clone(),
             ..LayoutOptions::default()
         },
@@ -325,7 +327,7 @@ fn compose_container_scene(
     pad: f64,
     started: Instant,
 ) -> GraphScene {
-    let theme = DiagramTheme::new(options.theme);
+    let theme = options.resolved_theme();
     let node_by_id: HashMap<&str, usize> = graph
         .nodes
         .iter()

@@ -86,6 +86,17 @@ struct LoadedFace {
     postscript: String,
 }
 
+/// 图表字体角色配置：统一测量与绘制的字体家族、回退链、字重与包内字体源。
+#[derive(Clone, Debug, Default)]
+pub struct DiagramFontRole {
+    pub primary_family: String,
+    pub fallbacks: Vec<String>,
+    pub weight: u16,
+    pub font_generation: u64,
+    /// 随主题按需加载的字体字节 `(bytes, face_index)`，确保离屏测量与绘制命中同一字面。
+    pub extra_fonts: Vec<(Arc<Vec<u8>>, u32)>,
+}
+
 /// 系统字体发现 + OpenType 整形。对象可复用，整形缓存只在内存中，不写笔记目录。
 pub struct SystemFonts {
     db: Database,
@@ -97,6 +108,8 @@ pub struct SystemFonts {
     ui: String,
     cjk: String,
     monospace: String,
+    role_fallbacks: Vec<String>,
+    role_weight: Option<u16>,
     reference: bool,
 }
 
@@ -121,6 +134,46 @@ impl SystemFonts {
             return Err("No readable font file was provided".into());
         }
         Self::from_database(db)
+    }
+
+    /// 结合系统字体与主题图表字体角色（及随包字体字节）构建测量器。
+    pub fn from_role(role: &DiagramFontRole) -> Result<Self, String> {
+        let mut db = Database::new();
+        db.load_system_fonts();
+        #[cfg(target_os = "android")]
+        if db.faces().next().is_none() {
+            db.load_fonts_dir("/system/fonts");
+        }
+        for (bytes, _index) in &role.extra_fonts {
+            db.load_font_source(Source::Binary(bytes.clone()));
+        }
+        let mut fonts = Self::from_database(db)?;
+        fonts.apply_role(role);
+        Ok(fonts)
+    }
+
+    /// 应用图表字体角色配置（切换优先族、回退链与默认字重并清空选择缓存）。
+    pub fn apply_role(&mut self, role: &DiagramFontRole) {
+        let has_family = |db: &Database, name: &str| {
+            !name.is_empty()
+                && db
+                    .faces()
+                    .any(|f| f.families.iter().any(|(n, _)| n == name))
+        };
+        if has_family(&self.db, &role.primary_family) {
+            self.ui = role.primary_family.clone();
+            self.cjk = role.primary_family.clone();
+        }
+        self.role_fallbacks = role
+            .fallbacks
+            .iter()
+            .filter(|name| has_family(&self.db, name))
+            .cloned()
+            .collect();
+        self.role_weight = (role.weight >= 100).then_some(role.weight);
+        self.selections.clear();
+        self.cache.clear();
+        self.used.clear();
     }
 
     fn from_database(db: Database) -> Result<Self, String> {
@@ -199,6 +252,8 @@ impl SystemFonts {
             ui,
             cjk,
             monospace,
+            role_fallbacks: Vec::new(),
+            role_weight: None,
             reference,
         })
     }
@@ -275,6 +330,13 @@ impl SystemFonts {
             weight: Weight(weight),
             ..Query::default()
         }));
+        for fallback in &self.role_fallbacks {
+            candidates.extend(self.db.query(&Query {
+                families: &[Family::Name(fallback)],
+                weight: Weight(weight),
+                ..Query::default()
+            }));
+        }
         let primary_id = candidates.first().copied().expect("系统字体族已验证");
         let mut selected = candidates.iter().copied().find(|id| self.supports(*id, ch));
         if selected.is_none() {
@@ -378,7 +440,13 @@ impl SystemFonts {
 
 impl FontMetrics for SystemFonts {
     fn measure(&mut self, text: &str, size: f64, weight: u16) -> Measurement {
-        self.measure_style(text, size, weight, false)
+        let effective_weight = self.role_weight.unwrap_or(weight);
+        let effective_weight = if weight >= 600 {
+            weight
+        } else {
+            effective_weight
+        };
+        self.measure_style(text, size, effective_weight, false)
     }
     fn measure_code(&mut self, text: &str, size: f64) -> Measurement {
         self.measure_style(text, size, 400, true)

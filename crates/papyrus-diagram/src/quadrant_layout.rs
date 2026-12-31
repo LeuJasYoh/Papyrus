@@ -6,7 +6,7 @@ use crate::chart_layout::{
 };
 use crate::quadrant::QuadrantDiagram;
 use crate::text::{Style, plain_wrap, translate};
-use crate::theme::{CARD_RADIUS, DiagramTheme};
+use crate::theme::CARD_RADIUS;
 use crate::{
     Color, EdgeLine, FontMetrics, HitRegion, LayoutError, LayoutOptions, Marker, Metrics, Point,
     Primitive, Rect, Scene, Shape,
@@ -38,7 +38,7 @@ pub fn layout_quadrant(
         return Err(LayoutError("Quadrant diagram has no points".into()));
     }
 
-    let theme = DiagramTheme::new(options.theme);
+    let theme = options.resolved_theme();
     let width = options.width;
     let inner_w = (width - 2.0 * SIDE).max(72.0);
     let mut primitives = Vec::new();

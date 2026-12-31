@@ -494,6 +494,9 @@ fn theme_case(case: String, index: papyrus_theme::Catalog, safe: bool) {
     if case == "mermaid" {
         return mermaid_case(index, safe);
     }
+    if case == "m4b" {
+        return m4b_case(index, safe);
+    }
     let prefs = if safe {
         Default::default()
     } else {
@@ -1030,6 +1033,217 @@ fn mermaid_case(index: papyrus_theme::Catalog, safe: bool) {
                         }
                     }
                     eprintln!("THEME_PASS mermaid");
+                    cx.update(|_, c| c.quit()).unwrap();
+                })
+                .detach();
+            });
+            view
+        })
+        .unwrap();
+        cx.activate(true);
+    });
+}
+
+fn m4b_case(index: papyrus_theme::Catalog, safe: bool) {
+    assert!(
+        std::env::var_os("PAPYRUS_CONFIG_DIR").is_some()
+            && std::env::var_os("PAPYRUS_DATA_DIR").is_some()
+    );
+    let shot_dir = std::env::var_os("PAPYRUS_SHOT_DIR").map(std::path::PathBuf::from);
+    let doc_core = concat!(
+        "# M4b 图表双管线统一配色验收\n\n",
+        "```mermaid\n",
+        "flowchart LR\n",
+        "    A[开始] ---o B{判断}\n",
+        "    B --x C[处理]\n",
+        "    C <--> D[校验]\n",
+        "    D -.-> E[回退]\n",
+        "    E ==> F[完成]\n",
+        "    classDef accent fill:#e8f1fb,stroke:#2b6cb0,color:#1a365d\n",
+        "    class F accent\n",
+        "```\n\n",
+        "```mermaid\n",
+        "sequenceDiagram\n",
+        "    participant U as 作者\n",
+        "    participant D as 磁盘\n",
+        "    U->>D: 保存文稿\n",
+        "    D-->>U: 原子完成\n",
+        "```\n\n",
+        "```mermaid\n",
+        "pie showData\n",
+        "    \"草稿\" : 3\n",
+        "    \"定稿\" : 7\n",
+        "```\n",
+    );
+    let doc_merman = concat!(
+        "# M4b Merman 优先级、公式与多语言验收\n\n",
+        "```mermaid\n",
+        "---\n",
+        "config:\n",
+        "  theme: forest\n",
+        "---\n",
+        "flowchart LR\n",
+        "    F1[显式 Forest] --> F2[保留原主题]\n",
+        "```\n\n",
+        "```mermaid\n",
+        "flowchart LR\n",
+        "    M1[\"$$x^2 + \\textcolor{red}{y} + \\textcolor{black}{z}$$\"] --> M2[\"$$\\frac{a+b}{c}$$\"]\n",
+        "```\n\n",
+        "```mermaid\n",
+        "flowchart TB\n",
+        "    A[中文实验] --> B[ภาษาไทยดี]\n",
+        "    A --> C[測定結果]\n",
+        "    B --> D[LongEnglishIdentifierForWrapping]\n",
+        "    C --> D\n",
+        "```\n",
+    );
+    let prefs = AppSettings::default();
+    gpui_platform::application().run(move |cx| {
+        papyrus_editor::bind_keys(cx);
+        theme_catalog::install(index, &prefs, cx);
+        let opts = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                gpui::point(px(30.), px(30.)),
+                gpui::size(px(1200.), px(860.)),
+            ))),
+            ..WindowOptions::default()
+        };
+        let peer_opts = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                gpui::point(px(80.), px(60.)),
+                gpui::size(px(1080.), px(820.)),
+            ))),
+            ..WindowOptions::default()
+        };
+        let peer = cx
+            .open_window(peer_opts, move |w, cx| {
+                let view = cx.new(|c| Papyrus::new(w, c, None, safe));
+                view.update(cx, |app, c| {
+                    app.editor.update(c, |e, c| {
+                        e.replace_document(Document::new(doc_core), w, c);
+                        e.set_preview(true, c);
+                        e.probe_adjust("clear", c);
+                    });
+                    app.preview_snapshot_variant("Vellum", true, c);
+                    app.request_fonts(true, c);
+                });
+                view
+            })
+            .unwrap();
+        cx.open_window(opts, move |w, cx| {
+            let view = cx.new(|c| Papyrus::new(w, c, None, safe));
+            view.update(cx, |app, c| {
+                app.editor.update(c, |e, c| {
+                    e.replace_document(Document::new(doc_core), w, c);
+                    e.set_preview(true, c);
+                    e.probe_adjust("clear", c);
+                });
+                app.preview_snapshot_variant("Vellum", false, c);
+                app.request_fonts(true, c);
+                c.spawn_in(w, async move |weak, cx| {
+                    for _ in 0..300 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(30))
+                            .await;
+                        let ready = cx
+                            .update(|_, c| {
+                                let l = weak
+                                    .update(c, |app, _| !app.font_request.pending)
+                                    .unwrap_or(true);
+                                let r = peer
+                                    .read(c)
+                                    .map(|app| !app.font_request.pending)
+                                    .unwrap_or(true);
+                                l && r
+                            })
+                            .unwrap_or(true);
+                        if ready {
+                            break;
+                        }
+                    }
+                    type M4bStage = (
+                        &'static str,
+                        &'static str,
+                        bool,
+                        &'static str,
+                        bool,
+                        i8,
+                        bool,
+                        bool,
+                    );
+                    let stages: [M4bStage; 6] = [
+                        ("m4b-vellum-light", "Vellum", false, "Vellum", true, 0, false, false),
+                        ("m4b-vellum-dark", "Vellum", true, "github", false, 0, false, false),
+                        ("m4b-github-light", "github", false, "Vellum", true, 0, false, false),
+                        ("m4b-tex-dark", "papyrus-tex-nd", true, "Vellum", false, 0, false, false),
+                        ("m4b-merman-vellum-dark", "Vellum", true, "Vellum", false, 0, true, false),
+                        ("m4b-peer-vellum-light", "Vellum", true, "Vellum", false, 0, true, true),
+                    ];
+                    for (tag, l_id, l_dark, r_id, r_dark, zoom_level, use_merman, capture_peer) in
+                        stages
+                    {
+                        let text = if use_merman { doc_merman } else { doc_core };
+                        cx.update(|w, c| {
+                            weak.update(c, |app, c| {
+                                app.preview_snapshot_variant(l_id, l_dark, c);
+                                app.editor.update(c, |e, c| {
+                                    if use_merman {
+                                        e.replace_document(Document::new(text), w, c);
+                                    }
+                                    e.set_preview(true, c);
+                                    e.set_zoom(papyrus_theme::ViewZoom::new(zoom_level), c);
+                                    e.probe_adjust("clear", c);
+                                });
+                            })
+                            .unwrap();
+                            peer.update(c, |app, pw, c| {
+                                app.preview_snapshot_variant(r_id, r_dark, c);
+                                app.editor.update(c, |e, c| {
+                                    if use_merman {
+                                        e.replace_document(Document::new(text), pw, c);
+                                    }
+                                    e.set_preview(true, c);
+                                    e.probe_adjust("clear", c);
+                                });
+                            })
+                            .unwrap();
+                        })
+                        .unwrap();
+                        cx.background_executor()
+                            .timer(Duration::from_millis(1200))
+                            .await;
+                        cx.update(|_w, c| {
+                            let l = weak.update(c, |app, _| (app.active_theme.id.clone(), app.active_theme.is_dark, app.status.clone())).unwrap();
+                            let r = peer.read(c).map(|app| (app.active_theme.id.clone(), app.active_theme.is_dark)).unwrap();
+                            assert_eq!(l.0, l_id);
+                            assert_eq!(l.1, l_dark);
+                            assert_eq!(r.0, r_id);
+                            assert_eq!(r.1, r_dark);
+                            eprintln!(
+                                "M4B_SHOT {tag} left={}/{} right={}/{} capture_peer={capture_peer} status={}",
+                                l.0, if l.1 { "dark" } else { "light" },
+                                r.0, if r.1 { "dark" } else { "light" },
+                                l.2
+                            );
+                            if let Some(dir) = &shot_dir {
+                                let marker = if capture_peer { "peer" } else { "main" };
+                                let _ = fs::write(dir.join(format!("{tag}.ready")), marker);
+                            }
+                        })
+                        .unwrap();
+                        if let Some(dir) = &shot_dir {
+                            let done = dir.join(format!("{tag}.done"));
+                            for _ in 0..100 {
+                                if done.exists() {
+                                    break;
+                                }
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(50))
+                                    .await;
+                            }
+                        }
+                    }
+                    eprintln!("THEME_PASS m4b");
                     cx.update(|_, c| c.quit()).unwrap();
                 })
                 .detach();

@@ -100,7 +100,7 @@ pub fn layout_requirement(
         ));
     }
 
-    let theme = DiagramTheme::new(options.theme);
+    let theme = options.resolved_theme();
     let width = options.width;
     let side = if width < 220.0 { 22.0 } else { SIDE };
     let has_rels = !diagram.relations.is_empty();

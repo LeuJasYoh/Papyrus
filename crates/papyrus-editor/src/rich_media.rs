@@ -12,7 +12,7 @@ pub(super) use detect::block_media;
 pub(super) use detect::{
     BlockMedia, block_media_with_body, block_media_with_options, raw_svg_block,
 };
-pub(super) use diagram::{diagram_bitmap, mermaid};
+pub(super) use diagram::{diagram_bitmap, mermaid, render_style as diagram_render_style};
 #[allow(unused_imports)]
 pub(super) use math::{
     MathContext, MathFontKey, diagnose_formula_span, diagnostic_card, formula, formula_at,

@@ -109,12 +109,23 @@ fn theme_headers_only_accept_a_single_known_preset() {
     assert!(dark == init);
     let preview = papyrus_media::rich::diagram_preview;
     assert_eq!(preview(chart, true).unwrap(), dark);
-    assert_eq!(
-        preview(
-            &format!("---\nconfig:\n  theme: neutral\n---\n{chart}"),
-            true
-        ),
-        draw("---\nconfig:\n  theme: neutral\n---")
+    let neutral_light = draw("---\nconfig:\n  theme: neutral\n---").unwrap();
+    let neutral_on_light_preview = preview(
+        &format!("---\nconfig:\n  theme: neutral\n---\n{chart}"),
+        false,
+    )
+    .unwrap();
+    let neutral_on_dark_preview = preview(
+        &format!("---\nconfig:\n  theme: neutral\n---\n{chart}"),
+        true,
+    )
+    .unwrap();
+    assert_eq!(neutral_on_light_preview, neutral_light);
+    // On dark paper, explicit light preset `neutral` keeps its light palette inside
+    // an independent padded light backing frame (never flipped dark).
+    assert!(
+        neutral_on_dark_preview.width() > neutral_light.width()
+            && neutral_on_dark_preview.height() > neutral_light.height()
     );
     assert!(dark != draw("").unwrap());
     snapshot("dark", &dark);

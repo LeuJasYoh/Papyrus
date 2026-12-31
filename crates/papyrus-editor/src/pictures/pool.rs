@@ -172,10 +172,15 @@ fn decode(key: &ImageKey) -> std::io::Result<DecodedPreview> {
                     .map(|img| DecodedPreview::Bitmap(img, None))
             }
         }
-        ImageKey::Diagram(src, dark, density_q) => {
+        ImageKey::Diagram {
+            source,
+            style,
+            density_q,
+            ..
+        } => {
             let density = f32::from((*density_q).clamp(2, 12)) * 0.5;
-            preview_bitmap_sized(papyrus_media::rich::diagram_preview_at_density(
-                src, *dark, density,
+            preview_bitmap_sized(papyrus_media::rich::diagram_preview_with_style(
+                source, style, density,
             ))
         }
         ImageKey::Svg(src, density_q) => {

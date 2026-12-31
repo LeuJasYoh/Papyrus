@@ -402,7 +402,7 @@ pub fn layout_er(
     if diagram.entities.is_empty() {
         return Err(LayoutError("ER diagram has no entities".into()));
     }
-    let theme = DiagramTheme::new(options.theme);
+    let theme = options.resolved_theme();
     let mut layout = Layout {
         diagram,
         fonts,

@@ -717,7 +717,7 @@ pub fn layout_class(
     if diagram.classes.is_empty() {
         return Err(LayoutError("Class diagram has no classes".into()));
     }
-    let theme = DiagramTheme::new(options.theme);
+    let theme = options.resolved_theme();
     let narrow = options.width < 220.0;
     let label_limit = if narrow {
         (options.width - 52.0).clamp(76.0, 116.0)

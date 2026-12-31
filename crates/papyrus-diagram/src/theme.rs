@@ -88,6 +88,116 @@ pub struct BadgeStyle {
     pub text: Color,
 }
 
+/// 文档主题传入图表引擎的语义色板（零 GPUI 依赖，由 `papyrus-media::RenderStyle` 统一构造）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DiagramPalette {
+    pub dark: bool,
+    pub paper: Color,
+    pub surface: Color,
+    pub canvas_border: Color,
+    pub diagram_fill: Color,
+    pub diagram_line: Color,
+    pub diagram_text: Color,
+    pub text_secondary: Color,
+    pub text_muted: Color,
+    pub accent: Color,
+    pub annotation: Color,
+    pub stroke_version: u32,
+}
+
+impl DiagramPalette {
+    /// 生成确定性 256-bit 色板指纹，供布局与着色缓存键隔离不同主题。
+    pub fn fingerprint(self) -> [u8; 32] {
+        let mut h = [
+            0xcbf2_9ce4_8422_2325u64,
+            0x9e37_79b9_7f4a_7c15u64,
+            0xbf58_476d_1ce4_e5b9u64,
+            0x94d0_49bb_1331_11ebu64,
+        ];
+        let mut mix = |byte: u8| {
+            for (i, slot) in h.iter_mut().enumerate() {
+                *slot ^= u64::from(byte).wrapping_add(i as u64 * 31);
+                *slot = slot.wrapping_mul(0x0000_0100_0000_01b3).rotate_left(7);
+            }
+        };
+        mix(u8::from(self.dark));
+        for b in self.stroke_version.to_le_bytes() {
+            mix(b);
+        }
+        for c in [
+            self.paper,
+            self.surface,
+            self.canvas_border,
+            self.diagram_fill,
+            self.diagram_line,
+            self.diagram_text,
+            self.text_secondary,
+            self.text_muted,
+            self.accent,
+            self.annotation,
+        ] {
+            for channel in [c.r, c.g, c.b, c.a] {
+                let normalized = if channel == 0.0 { 0.0 } else { channel };
+                for b in normalized.to_bits().to_le_bytes() {
+                    mix(b);
+                }
+            }
+        }
+        let mut out = [0u8; 32];
+        for (i, word) in h.iter().enumerate() {
+            out[i * 8..(i + 1) * 8].copy_from_slice(&word.to_le_bytes());
+        }
+        out
+    }
+
+    pub fn fallback(dark: bool) -> Self {
+        let base = DiagramTheme::new(if dark { Theme::Dark } else { Theme::Light });
+        Self {
+            dark,
+            paper: base.canvas_bg,
+            surface: base.surface_fill,
+            canvas_border: base.canvas_border,
+            diagram_fill: base.card_fill,
+            diagram_line: base.edge,
+            diagram_text: base.text,
+            text_secondary: base.text_secondary,
+            text_muted: base.text_muted,
+            accent: base.accent_ink(Accent::Blue),
+            annotation: base.note_stroke,
+            stroke_version: 1,
+        }
+    }
+}
+
+fn mix_color(a: Color, b: Color, t: f64) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    Color {
+        r: a.r * (1.0 - t) + b.r * t,
+        g: a.g * (1.0 - t) + b.g * t,
+        b: a.b * (1.0 - t) + b.b * t,
+        a: a.a * (1.0 - t) + b.a * t,
+    }
+}
+
+fn ensure_contrast(
+    fg: Color,
+    bg: Color,
+    min_ratio: f64,
+    fallback_dark: Color,
+    fallback_light: Color,
+) -> Color {
+    if fg.contrast_ratio(bg) >= min_ratio {
+        return fg;
+    }
+    let dl = fallback_dark.contrast_ratio(bg);
+    let ll = fallback_light.contrast_ratio(bg);
+    if dl >= ll {
+        fallback_dark
+    } else {
+        fallback_light
+    }
+}
+
 /// 跨 22 大图型的单一权威设计令牌。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DiagramTheme {
@@ -173,6 +283,150 @@ impl DiagramTheme {
             note_stroke: ink(0xd1822b, 0xe99e4e),
             note_text: ink(0x6e4112, 0xfce0ba),
             pseudo_ink: ink(0x2d2925, 0xe6e2da),
+        }
+    }
+
+    /// 由文档语义色板构造 `DiagramTheme`：完整映射纸色、节点填充、线条、文字与徽章角色，
+    /// 并保证默认图表标签在画布与节点底色上对比度 ≥ 4.5:1。
+    pub fn from_palette(palette: DiagramPalette) -> Self {
+        let dark = palette.dark;
+        let theme = if dark { Theme::Dark } else { Theme::Light };
+        let light_ink = Color {
+            r: 0.945,
+            g: 0.945,
+            b: 0.925,
+            a: 1.0,
+        };
+        let dark_ink = Color {
+            r: 0.12,
+            g: 0.13,
+            b: 0.13,
+            a: 1.0,
+        };
+        let canvas_bg = palette.paper;
+        // 保证节点填充与纸面存在可辨层次，避免透明/同色导致节点轮廓融入背景。
+        let card_fill = if palette.diagram_fill.contrast_ratio(canvas_bg) < 1.04
+            && (palette.diagram_fill.relative_luminance() - canvas_bg.relative_luminance()).abs()
+                < 0.015
+        {
+            if dark {
+                mix_color(canvas_bg, light_ink, 0.08)
+            } else {
+                mix_color(canvas_bg, dark_ink, 0.04)
+            }
+        } else {
+            palette.diagram_fill
+        };
+        let surface_fill = if palette.surface.contrast_ratio(canvas_bg) < 1.02 {
+            card_fill
+        } else {
+            palette.surface
+        };
+        let canvas_border = if palette.canvas_border.contrast_ratio(canvas_bg) < 1.08 {
+            mix_color(
+                canvas_bg,
+                palette.diagram_line,
+                if dark { 0.24 } else { 0.20 },
+            )
+        } else {
+            palette.canvas_border
+        };
+        // 默认文字在画布与节点填充上同时满足 ≥ 4.5:1 对比度。
+        let mut text = ensure_contrast(palette.diagram_text, card_fill, 4.5, dark_ink, light_ink);
+        if text.contrast_ratio(canvas_bg) < 4.5 {
+            text = ensure_contrast(text, canvas_bg, 4.5, dark_ink, light_ink);
+        }
+        let text_secondary = ensure_contrast(
+            mix_color(text, canvas_bg, 0.26),
+            card_fill,
+            4.5,
+            text,
+            light_ink,
+        );
+        let text_muted = ensure_contrast(
+            palette.text_muted,
+            canvas_bg,
+            4.5,
+            text_secondary,
+            light_ink,
+        );
+        // 边线与箭头取 diagramLine；卡片描边轻度与背景协调，保证结构清晰不刺眼。
+        let edge = ensure_contrast(
+            palette.diagram_line,
+            canvas_bg,
+            2.6,
+            mix_color(palette.diagram_line, dark_ink, 0.35),
+            mix_color(palette.diagram_line, light_ink, 0.35),
+        );
+        let card_stroke = mix_color(edge, card_fill, if dark { 0.38 } else { 0.42 });
+        let divider = mix_color(canvas_border, card_fill, 0.35);
+        let container_fill = mix_color(canvas_bg, surface_fill, 0.72);
+        let container_stroke = mix_color(canvas_border, edge, 0.35);
+        let container_header_fill =
+            mix_color(container_fill, card_stroke, if dark { 0.16 } else { 0.12 });
+        let card_header_fill = mix_color(card_fill, edge, if dark { 0.10 } else { 0.08 });
+        let edge_label_bg = mix_color(canvas_bg, card_fill, 0.65);
+        let edge_label_border = mix_color(card_stroke, canvas_bg, 0.35);
+        let edge_label_text = ensure_contrast(text, edge_label_bg, 4.5, dark_ink, light_ink);
+        let lifeline = mix_color(canvas_bg, edge, 0.45);
+        let note_fill = mix_color(
+            surface_fill,
+            palette.annotation,
+            if dark { 0.18 } else { 0.10 },
+        );
+        let note_stroke = ensure_contrast(
+            palette.annotation,
+            canvas_bg,
+            2.6,
+            mix_color(palette.annotation, dark_ink, 0.25),
+            mix_color(palette.annotation, light_ink, 0.25),
+        );
+        let note_text = ensure_contrast(
+            mix_color(text, palette.annotation, 0.15),
+            note_fill,
+            4.5,
+            dark_ink,
+            light_ink,
+        );
+        let actor_fill = mix_color(card_fill, palette.accent, if dark { 0.18 } else { 0.10 });
+        let actor_icon = ensure_contrast(
+            palette.accent,
+            actor_fill,
+            3.0,
+            mix_color(palette.accent, dark_ink, 0.25),
+            mix_color(palette.accent, light_ink, 0.25),
+        );
+        Self {
+            theme,
+            dark,
+            canvas_bg,
+            canvas_border,
+            surface_fill,
+            card_fill,
+            card_stroke,
+            card_shadow: Color::TRANSPARENT,
+            card_header_fill,
+            divider,
+            container_fill,
+            container_stroke,
+            container_header_fill,
+            container_title: ensure_contrast(text, container_header_fill, 4.5, dark_ink, light_ink),
+            text,
+            text_secondary,
+            text_muted,
+            edge,
+            edge_reply: actor_icon,
+            edge_label_bg,
+            edge_label_border,
+            edge_label_text,
+            lifeline,
+            activation_fill: palette.accent.with_alpha(if dark { 0.24 } else { 0.16 }),
+            actor_fill,
+            actor_icon,
+            note_fill,
+            note_stroke,
+            note_text,
+            pseudo_ink: text,
         }
     }
 

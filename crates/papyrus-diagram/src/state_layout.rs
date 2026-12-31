@@ -1368,7 +1368,7 @@ pub fn layout_state(
     if diagram.root.nodes.is_empty() {
         return Err(LayoutError("State diagram has no states".into()));
     }
-    let theme = DiagramTheme::new(options.theme);
+    let theme = options.resolved_theme();
     let mut layout = Layout {
         diagram,
         fonts,

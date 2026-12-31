@@ -63,7 +63,7 @@ pub fn layout_xy_chart(
         ));
     }
 
-    let theme = DiagramTheme::new(options.theme);
+    let theme = options.resolved_theme();
     let width = options.width;
     let inner_w = (width - 2.0 * SIDE).max(72.0);
     let mut primitives = Vec::new();

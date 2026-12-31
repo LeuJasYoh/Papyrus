@@ -447,34 +447,36 @@ impl Editor {
                     rich_media::block_bitmap(span.clone(), origin, width, image, dims, zoom_f)
                 })
             }
-            rich_media::BlockMedia::Mermaid(source) => self
-                .pictures
-                .diagram(&source, theme.is_dark, density_q)
-                .map(|(image, dims)| {
-                    rich_media::diagram_bitmap(
-                        &source,
-                        span.clone(),
-                        body_start,
-                        origin,
-                        width,
-                        image,
-                        dims,
-                        zoom_f,
-                        theme.is_dark,
-                    )
-                })
-                .or_else(|| {
-                    rich_media::mermaid(
-                        &source,
-                        span.clone(),
-                        body_start,
-                        origin,
-                        width,
-                        zoom_f,
-                        theme.is_dark,
-                        window,
-                    )
-                }),
+            rich_media::BlockMedia::Mermaid(source) => {
+                let diag_style = rich_media::diagram_render_style(&self.snapshot);
+                self.pictures
+                    .diagram(&source, &diag_style, density_q)
+                    .map(|(image, dims)| {
+                        rich_media::diagram_bitmap(
+                            &source,
+                            span.clone(),
+                            body_start,
+                            origin,
+                            width,
+                            image,
+                            dims,
+                            zoom_f,
+                            &diag_style,
+                        )
+                    })
+                    .or_else(|| {
+                        rich_media::mermaid(
+                            &source,
+                            span.clone(),
+                            body_start,
+                            origin,
+                            width,
+                            zoom_f,
+                            &diag_style,
+                            window,
+                        )
+                    })
+            }
         };
         if let Some(media) = media {
             let height = f32::from(media.bounds.size.height) + 22. * zoom_f;

@@ -288,6 +288,38 @@ pub fn math_svg_rgba(source: &str, display: bool, default_ink: [f32; 4]) -> Opti
     )
 }
 
+/// Preview follows the document's unified [`RenderStyle`] unless the author selected a diagram theme.
+pub fn diagram_preview_with_style(
+    source: &str,
+    style: &crate::render_style::RenderStyle,
+    density: f32,
+) -> Option<(RgbaImage, (f32, f32))> {
+    let source = source.trim().trim_start_matches('\u{feff}').trim_start();
+    if source.is_empty() || source.len() > 65536 {
+        return None;
+    }
+    let rendered = mermaid::render_with_style(source, style)?;
+    let fontdb = crate::vector::fontdb_with_blobs(style.font_hash, &style.font.extra_fonts);
+    crate::vector::generated_pixels_with_size_and_fontdb(
+        &rendered.svg,
+        density,
+        fontdb,
+        &style.font.primary_family,
+    )
+}
+
+/// Render a Mermaid diagram to SVG with pipeline metadata and diagnostics under [`RenderStyle`].
+pub fn diagram_svg_with_style(
+    source: &str,
+    style: &crate::render_style::RenderStyle,
+) -> Option<crate::render_style::DiagramRenderOutput> {
+    let source = source.trim().trim_start_matches('\u{feff}').trim_start();
+    if source.is_empty() || source.len() > 65536 {
+        return None;
+    }
+    mermaid::render_with_style(source, style)
+}
+
 /// Preview follows the paper colour unless the author selected a theme.
 pub fn diagram_preview(source: &str, dark: bool) -> Option<RgbaImage> {
     diagram_preview_at_density(source, dark, 2.0).map(|(img, _)| img)
@@ -300,12 +332,8 @@ pub fn diagram_preview_at_density(
     dark: bool,
     density: f32,
 ) -> Option<(RgbaImage, (f32, f32))> {
-    let source = source.trim().trim_start_matches('\u{feff}').trim_start();
-    if source.is_empty() || source.len() > 65536 {
-        return None;
-    }
-    let svg = mermaid::svg(source, dark)?;
-    crate::vector::generated_pixels_with_size(&svg, density)
+    let style = crate::render_style::RenderStyle::fallback(dark);
+    diagram_preview_with_style(source, &style, density)
 }
 
 /// RGBA at 48 pixels per em for math or twice natural size for diagrams.

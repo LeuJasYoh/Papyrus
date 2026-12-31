@@ -19,6 +19,7 @@ pub mod font_assets;
 pub mod math;
 mod pandoc;
 pub mod pdf;
+pub mod render_style;
 pub mod rich;
 pub mod vector;
 

@@ -37,7 +37,7 @@ pub fn layout_packet(
         return Err(LayoutError("Packet diagram has no fields".into()));
     }
 
-    let theme = DiagramTheme::new(options.theme);
+    let theme = options.resolved_theme();
     let width = options.width;
     let side = if width < 220.0 { 10.0 } else { SIDE };
     let inner_w = (width - 2.0 * side).max(72.0);

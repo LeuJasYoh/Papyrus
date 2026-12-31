@@ -1,27 +1,147 @@
-use super::{Draw, Media, block_bitmap, point_at, shape_weighted};
+use super::{Draw, Media, block_bitmap, point_at};
 use crate::*;
 use papyrus_media::diagram::{self, Marker, Primitive};
+use papyrus_media::render_style::{
+    DiagramFontBlob, DiagramFontSpec, RenderStyle, color_from_rgb_u8,
+};
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const MAX_DIAGRAM_CACHE_ENTRIES: usize = 256;
-type DiagramLayoutMap = HashMap<(String, bool), Arc<diagram::LaidOutDiagram>>;
+type DiagramLayoutMap = HashMap<(String, [u8; 32]), Arc<diagram::LaidOutDiagram>>;
 
-fn cached_diagram_layout(source: &str, dark: bool) -> Option<Arc<diagram::LaidOutDiagram>> {
+/// Load a bundled diagram font blob on demand (cached per face ID), keeping
+/// non-Vellum themes at zero font-file I/O per M1's contract.
+fn bundled_diagram_font_blob(id: &str) -> Option<DiagramFontBlob> {
+    static BLOBS: OnceLock<Mutex<HashMap<String, Option<DiagramFontBlob>>>> = OnceLock::new();
+    let cache = BLOBS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.get(id)
+    {
+        return hit.clone();
+    }
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let loaded = papyrus_media::font_assets::load(&exe_dir, id)
+        .ok()
+        .map(|asset| {
+            let mut sha = [0u8; 32];
+            if let Some(bytes) = decode_hex_32(&asset.entry.sha256) {
+                sha = bytes;
+            }
+            DiagramFontBlob {
+                bytes: asset.data,
+                face_index: asset.entry.face_index.unwrap_or(0),
+                sha256: sha,
+            }
+        });
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(id.to_owned(), loaded.clone());
+    }
+    loaded
+}
+
+fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+type StyleCacheKey = ([u8; 32], [u8; 32], u64);
+type StyleCacheMap = HashMap<StyleCacheKey, Arc<RenderStyle>>;
+
+/// Build (and cache) the unified [`RenderStyle`] from the active document snapshot.
+pub(crate) fn render_style(snapshot: &papyrus_theme::ResolvedTheme) -> Arc<RenderStyle> {
+    static STYLES: OnceLock<Mutex<StyleCacheMap>> = OnceLock::new();
+    let cache = STYLES.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (
+        snapshot.paint_key,
+        snapshot.layout_key,
+        snapshot.font_generation,
+    );
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.get(&key)
+    {
+        return hit.clone();
+    }
+    let rgb = |c: papyrus_theme::Color| color_from_rgb_u8(c.r, c.g, c.b, c.a);
+    let palette = diagram::DiagramPalette {
+        dark: snapshot.is_dark,
+        paper: rgb(snapshot.paper.background),
+        surface: rgb(snapshot.paper.surface),
+        canvas_border: rgb(snapshot.document.border_color),
+        diagram_fill: rgb(snapshot.ink.diagram_fill),
+        diagram_line: rgb(snapshot.ink.diagram_line),
+        diagram_text: rgb(snapshot.ink.diagram_text),
+        text_secondary: rgb(snapshot.ink.secondary),
+        text_muted: rgb(snapshot.ink.secondary),
+        accent: rgb(snapshot.ink.heading),
+        annotation: rgb(snapshot.ink.annotation),
+        stroke_version: snapshot.strokes.version,
+    };
+    let role = &snapshot.roles.diagram;
+    let mut families = Vec::new();
+    let mut extra_fonts = Vec::new();
+    for id in &role.faces {
+        if let Some(family) = papyrus_theme::family(id)
+            && !families.iter().any(|existing: &String| existing == family)
+        {
+            families.push(family.to_owned());
+        }
+        // Only read bundled TTF bytes when the active theme explicitly requests them.
+        if matches!(id.as_str(), "wenkai.regular" | "jb.regular")
+            && let Some(blob) = bundled_diagram_font_blob(id)
+        {
+            extra_fonts.push(blob);
+        }
+    }
+    let primary_family = families.first().cloned().unwrap_or_default();
+    let fallbacks = if families.len() > 1 {
+        families[1..].to_vec()
+    } else {
+        Vec::new()
+    };
+    let font = DiagramFontSpec {
+        primary_family,
+        fallbacks,
+        size_px: role.size_px,
+        weight: role.weight,
+        line_height: role.line_height,
+        font_generation: snapshot.font_generation,
+        extra_fonts,
+    };
+    let style = Arc::new(RenderStyle::new(
+        snapshot.is_dark,
+        snapshot.document.id.clone(),
+        palette,
+        font,
+    ));
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 32 {
+            guard.clear();
+        }
+        guard.insert(key, style.clone());
+    }
+    style
+}
+
+fn cached_diagram_layout(
+    source: &str,
+    style: &RenderStyle,
+) -> Option<Arc<diagram::LaidOutDiagram>> {
     static CACHE: OnceLock<Mutex<DiagramLayoutMap>> = OnceLock::new();
     let mutex = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = (source.to_string(), dark);
+    let key = (source.to_string(), style.cache_key());
     if let Ok(guard) = mutex.lock()
         && let Some(hit) = guard.get(&key)
     {
         return Some(hit.clone());
     }
-    let theme = if dark {
-        diagram::Theme::Dark
-    } else {
-        diagram::Theme::Light
-    };
-    let computed = Arc::new(diagram::layout_with_theme(source, theme)?);
+    let computed = Arc::new(diagram::layout_with_style(source, style)?);
     if let Ok(mut guard) = mutex.lock() {
         if guard.len() >= MAX_DIAGRAM_CACHE_ENTRIES {
             guard.clear();
@@ -40,9 +160,9 @@ fn diagram_hit_regions(
     body_start: u64,
     canvas_origin: Point<Pixels>,
     canvas_size: Size<Pixels>,
-    dark: bool,
+    style: &RenderStyle,
 ) -> Vec<(Bounds<Pixels>, u64)> {
-    let Some(diagram) = cached_diagram_layout(source, dark) else {
+    let Some(diagram) = cached_diagram_layout(source, style) else {
         return Vec::new();
     };
     if !(diagram.width > 0.0
@@ -100,7 +220,7 @@ pub(crate) fn diagram_bitmap(
     img: Arc<RenderImage>,
     dims: Size<Pixels>,
     zoom: f32,
-    dark: bool,
+    style: &RenderStyle,
 ) -> Media {
     // `dims` holds the diagram's natural logical CSS size regardless of raster density.
     let mut media = block_bitmap(span, origin, width, img, dims, zoom);
@@ -110,7 +230,7 @@ pub(crate) fn diagram_bitmap(
         body_start,
         media.bounds.origin,
         media.bounds.size,
-        dark,
+        style,
     );
     media
 }
@@ -124,35 +244,190 @@ fn diagram_rgba(color: diagram::Color) -> Rgba {
     }
 }
 
-fn push_arrowhead(
+fn marker_pullback(marker: Marker) -> f32 {
+    match marker {
+        Marker::None => 0.0,
+        Marker::Arrow => 5.5,
+        Marker::Circle => 4.25,
+        Marker::Cross => 5.0,
+    }
+}
+
+/// Draw a graph edge endpoint marker matching `papyrus-diagram`'s SVG semantics:
+/// `Arrow` (4-vertex filled chevron), `Circle` (filled disk), or `Cross` (two diagonal strokes).
+fn push_marker(
     shapes: &mut Vec<Draw>,
+    marker: Marker,
     from: (f32, f32),
     to: (f32, f32),
     color: Rgba,
+    factor: f32,
     p: &impl Fn(f32, f32) -> Point<Pixels>,
 ) {
     let dx = to.0 - from.0;
     let dy = to.1 - from.1;
     let length = (dx * dx + dy * dy).sqrt();
-    if length > 1e-3 {
-        let ux = dx / length;
-        let uy = dy / length;
-        let bx = to.0 - 9.0 * ux;
-        let by = to.1 - 9.0 * uy;
-        let nx = to.0 - 7.2 * ux;
-        let ny = to.1 - 7.2 * uy;
-        let px_off = -uy * 4.0;
-        let py_off = ux * 4.0;
-        let mut path = PathBuilder::fill();
-        path.move_to(p(to.0, to.1));
-        path.line_to(p(bx + px_off, by + py_off));
-        path.line_to(p(nx, ny));
-        path.line_to(p(bx - px_off, by - py_off));
-        path.close();
+    if length <= 1e-3 {
+        return;
+    }
+    let ux = dx / length;
+    let uy = dy / length;
+    match marker {
+        Marker::None => {}
+        Marker::Arrow => {
+            let bx = to.0 - 9.0 * ux;
+            let by = to.1 - 9.0 * uy;
+            let nx = to.0 - 7.2 * ux;
+            let ny = to.1 - 7.2 * uy;
+            let px_off = -uy * 4.0;
+            let py_off = ux * 4.0;
+            let mut path = PathBuilder::fill();
+            path.move_to(p(to.0, to.1));
+            path.line_to(p(bx + px_off, by + py_off));
+            path.line_to(p(nx, ny));
+            path.line_to(p(bx - px_off, by - py_off));
+            path.close();
+            if let Ok(built) = path.build() {
+                shapes.push(Draw::Path(built, color));
+            }
+        }
+        Marker::Circle => {
+            let cx = to.0 - ux * 4.25;
+            let cy = to.1 - uy * 4.25;
+            let r = 3.5;
+            let segments = 16usize;
+            let mut path = PathBuilder::fill();
+            for i in 0..segments {
+                let angle = (i as f32 / segments as f32) * std::f32::consts::TAU;
+                let pt = p(cx + r * angle.cos(), cy + r * angle.sin());
+                if i == 0 {
+                    path.move_to(pt);
+                } else {
+                    path.line_to(pt);
+                }
+            }
+            path.close();
+            if let Ok(built) = path.build() {
+                shapes.push(Draw::Path(built, color));
+            }
+        }
+        Marker::Cross => {
+            let cx = to.0 - ux * 5.0;
+            let cy = to.1 - uy * 5.0;
+            let sw = (1.5 * factor).max(0.75);
+            for sign in [-1.0_f32, 1.0_f32] {
+                let mut path = PathBuilder::stroke(px(sw));
+                path.move_to(p(
+                    cx - ux * 3.0 - uy * 3.0 * sign,
+                    cy - uy * 3.0 + ux * 3.0 * sign,
+                ));
+                path.line_to(p(
+                    cx + ux * 3.0 + uy * 3.0 * sign,
+                    cy + uy * 3.0 - ux * 3.0 * sign,
+                ));
+                if let Ok(built) = path.build() {
+                    shapes.push(Draw::Path(built, color));
+                }
+            }
+        }
+    }
+}
+
+fn push_polyline(
+    shapes: &mut Vec<Draw>,
+    pts: &[(f32, f32)],
+    sw: f32,
+    dotted: bool,
+    color: Rgba,
+    p: &impl Fn(f32, f32) -> Point<Pixels>,
+) {
+    if pts.len() < 2 {
+        return;
+    }
+    if !dotted {
+        let mut path = PathBuilder::stroke(px(sw));
+        path.move_to(p(pts[0].0, pts[0].1));
+        for pt in &pts[1..] {
+            path.line_to(p(pt.0, pt.1));
+        }
         if let Ok(built) = path.build() {
             shapes.push(Draw::Path(built, color));
         }
+        return;
     }
+    let dash = 4.0_f32;
+    let gap = 4.0_f32;
+    let mut drawn = 0.0_f32;
+    for pair in pts.windows(2) {
+        let dx = pair[1].0 - pair[0].0;
+        let dy = pair[1].1 - pair[0].1;
+        let seg_len = (dx * dx + dy * dy).sqrt();
+        if seg_len < 1e-3 {
+            continue;
+        }
+        let ux = dx / seg_len;
+        let uy = dy / seg_len;
+        let mut pos = 0.0_f32;
+        while pos < seg_len {
+            let phase = drawn % (dash + gap);
+            let in_dash = phase < dash;
+            let remain = if in_dash {
+                dash - phase
+            } else {
+                dash + gap - phase
+            };
+            let step = remain.min(seg_len - pos);
+            if in_dash && step > 0.05 {
+                let mut path = PathBuilder::stroke(px(sw));
+                path.move_to(p(pair[0].0 + ux * pos, pair[0].1 + uy * pos));
+                path.line_to(p(
+                    pair[0].0 + ux * (pos + step),
+                    pair[0].1 + uy * (pos + step),
+                ));
+                if let Ok(built) = path.build() {
+                    shapes.push(Draw::Path(built, color));
+                }
+            }
+            pos += step;
+            drawn += step;
+        }
+    }
+}
+
+fn shape_diagram_text(
+    w: &Window,
+    text: &str,
+    size: f32,
+    weight: u16,
+    primary_family: &str,
+    fallbacks: &[String],
+    color: Rgba,
+) -> ShapedLine {
+    let mut font = w.text_style().font();
+    if !primary_family.is_empty() {
+        font.family = primary_family.to_owned().into();
+    }
+    if !fallbacks.is_empty() {
+        font.fallbacks = Some(FontFallbacks::from_fonts(fallbacks.to_vec()));
+    }
+    if weight >= 600 {
+        font.weight = FontWeight::SEMIBOLD;
+    } else if weight >= 500 {
+        font.weight = FontWeight::MEDIUM;
+    }
+    w.text_system().shape_line(
+        text.to_owned().into(),
+        px(size),
+        &[TextRun {
+            len: text.len(),
+            font,
+            color: color.into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }],
+        None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -163,10 +438,10 @@ pub(crate) fn mermaid(
     origin: Point<Pixels>,
     width: f32,
     zoom: f32,
-    dark: bool,
+    style: &RenderStyle,
     w: &Window,
 ) -> Option<Media> {
-    let diagram = cached_diagram_layout(source, dark)?;
+    let diagram = cached_diagram_layout(source, style)?;
     if !(diagram.width > 0.
         && diagram.height > 0.
         && diagram.width.is_finite()
@@ -274,6 +549,7 @@ pub(crate) fn mermaid(
             }
             Primitive::GraphPath {
                 points,
+                line,
                 start,
                 end,
                 color,
@@ -285,8 +561,8 @@ pub(crate) fn mermaid(
                     let rgba = diagram_rgba(*color);
                     let mut draw_pts: Vec<(f32, f32)> =
                         points.iter().map(|pt| (pt.x as f32, pt.y as f32)).collect();
-                    let start_pull = if *start == Marker::Arrow { 5.5 } else { 0.0 };
-                    let end_pull = if *end == Marker::Arrow { 5.5 } else { 0.0 };
+                    let start_pull = marker_pullback(*start);
+                    let end_pull = marker_pullback(*end);
                     if draw_pts.len() == 2 && (start_pull > 0.0 || end_pull > 0.0) {
                         let dx = draw_pts[1].0 - draw_pts[0].0;
                         let dy = draw_pts[1].1 - draw_pts[0].1;
@@ -328,33 +604,31 @@ pub(crate) fn mermaid(
                             }
                         }
                     }
-                    let mut path = PathBuilder::stroke(px(sw));
-                    path.move_to(p(draw_pts[0].0, draw_pts[0].1));
-                    for pt in &draw_pts[1..] {
-                        path.line_to(p(pt.0, pt.1));
-                    }
-                    if let Ok(built) = path.build() {
-                        shapes.push(Draw::Path(built, rgba));
-                    }
+                    let dotted = *line == papyrus_media::diagram::EdgeLine::Dotted;
+                    push_polyline(&mut shapes, &draw_pts, sw, dotted, rgba, &p);
                     if *end != Marker::None {
                         let prev = points[points.len() - 2];
                         let last = points[points.len() - 1];
-                        push_arrowhead(
+                        push_marker(
                             &mut shapes,
+                            *end,
                             (prev.x as f32, prev.y as f32),
                             (last.x as f32, last.y as f32),
                             rgba,
+                            factor,
                             &p,
                         );
                     }
                     if *start != Marker::None {
                         let next = points[1];
                         let first = points[0];
-                        push_arrowhead(
+                        push_marker(
                             &mut shapes,
+                            *start,
                             (next.x as f32, next.y as f32),
                             (first.x as f32, first.y as f32),
                             rgba,
+                            factor,
                             &p,
                         );
                     }
@@ -363,12 +637,13 @@ pub(crate) fn mermaid(
             Primitive::Text(span) => {
                 if span.color.a > 0.001 && !span.text.is_empty() {
                     let font_size = ((span.font_size as f32) * factor).max(5.);
-                    let line = shape_weighted(
+                    let line = shape_diagram_text(
                         w,
                         &span.text,
                         font_size,
-                        false,
-                        span.font_weight >= 600,
+                        span.font_weight,
+                        &style.font.primary_family,
+                        &style.font.fallbacks,
                         diagram_rgba(span.color),
                     );
                     let top_y = span.baseline.y as f32 - span.font_size as f32 * 0.85;
@@ -381,7 +656,7 @@ pub(crate) fn mermaid(
             }
         }
     }
-    let hits = diagram_hit_regions(source, &span, body_start, bounds.origin, bounds.size, dark);
+    let hits = diagram_hit_regions(source, &span, body_start, bounds.origin, bounds.size, style);
     Some(Media {
         bounds,
         source: span,
@@ -506,5 +781,103 @@ mod tests {
                 assert_eq!(e.hit(center), Some(target_hit.1));
             });
         });
+    }
+
+    #[test]
+    fn fallback_markers_and_dotted_lines_distinguish_arrow_circle_cross() {
+        use super::{Draw, push_marker, push_polyline};
+        use crate::{Rgba, point, px};
+        use diagram::Marker;
+        let p = |x: f32, y: f32| point(px(x), px(y));
+        let color = Rgba {
+            r: 0.2,
+            g: 0.4,
+            b: 0.6,
+            a: 1.0,
+        };
+
+        let mut none_shapes = Vec::new();
+        push_marker(
+            &mut none_shapes,
+            Marker::None,
+            (0., 0.),
+            (40., 0.),
+            color,
+            1.0,
+            &p,
+        );
+        assert!(none_shapes.is_empty());
+
+        let mut arrow_shapes = Vec::new();
+        push_marker(
+            &mut arrow_shapes,
+            Marker::Arrow,
+            (0., 0.),
+            (40., 0.),
+            color,
+            1.0,
+            &p,
+        );
+        assert_eq!(arrow_shapes.len(), 1, "arrow emits single filled polygon");
+
+        let mut circle_shapes = Vec::new();
+        push_marker(
+            &mut circle_shapes,
+            Marker::Circle,
+            (0., 0.),
+            (40., 0.),
+            color,
+            1.0,
+            &p,
+        );
+        assert_eq!(circle_shapes.len(), 1, "circle emits single filled disk");
+
+        let mut cross_shapes = Vec::new();
+        push_marker(
+            &mut cross_shapes,
+            Marker::Cross,
+            (0., 0.),
+            (40., 0.),
+            color,
+            1.0,
+            &p,
+        );
+        assert_eq!(cross_shapes.len(), 2, "cross emits two diagonal strokes");
+
+        let mut solid = Vec::new();
+        push_polyline(&mut solid, &[(0., 0.), (40., 0.)], 1.5, false, color, &p);
+        let mut dotted = Vec::new();
+        push_polyline(&mut dotted, &[(0., 0.), (40., 0.)], 1.5, true, color, &p);
+        assert_eq!(solid.len(), 1);
+        assert!(
+            dotted.len() >= 4,
+            "dotted line must emit dash segments, got {}",
+            dotted.len()
+        );
+        assert!(dotted.iter().all(|s| matches!(s, Draw::Path(_, _))));
+
+        let parsed = diagram::layout_with_style(
+            "flowchart LR\n  A ---o B\n  B --x C\n  C <--> D\n  D -.-> E\n  E ==> F\n",
+            &papyrus_media::render_style::RenderStyle::fallback(false),
+        )
+        .expect("extended connectors layout");
+        let markers: Vec<(Marker, Marker)> = parsed
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Primitive::GraphPath { start, end, .. } => Some((*start, *end)),
+                _ => None,
+            })
+            .collect();
+        assert!(markers.contains(&(Marker::None, Marker::Circle)));
+        assert!(markers.contains(&(Marker::None, Marker::Cross)));
+        assert!(markers.contains(&(Marker::Arrow, Marker::Arrow)));
+        assert!(parsed.items.iter().any(|item| matches!(
+            item,
+            Primitive::GraphPath {
+                line: diagram::EdgeLine::Dotted,
+                ..
+            }
+        )));
     }
 }

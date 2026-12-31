@@ -113,7 +113,7 @@ pub fn layout_graph(
 ) -> Result<GraphScene, LayoutError> {
     let mut result = layout_graph_with_context(graph, options, fonts, false)?;
     if graph.title.is_some() {
-        let theme = DiagramTheme::new(options.theme);
+        let theme = options.resolved_theme();
         crate::chart_layout::apply_scene_title(
             &mut result.scene,
             Some(&mut result.previous),
@@ -290,7 +290,7 @@ fn layout_graph_with_order(
         return Err(LayoutError("Graph has no nodes".into()));
     }
 
-    let theme = DiagramTheme::new(options.theme);
+    let theme = options.resolved_theme();
     let outer = outer_margin(options.width);
     let visible_width = visible_width_override.unwrap_or(options.width - outer * 2.0);
     let (mut ranks, rank_count, accepted) = assign_ranks(graph);
@@ -481,7 +481,7 @@ fn layout_graph_layered(
     {
         return Ok(None);
     }
-    let theme = DiagramTheme::new(options.theme);
+    let theme = options.resolved_theme();
     let outer = outer_margin(options.width);
     let visible_width = visible_width_override.unwrap_or(options.width - outer * 2.0);
     let (ranks, rank_count, _) = assign_ranks(graph);

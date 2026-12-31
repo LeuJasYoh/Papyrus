@@ -15,9 +15,20 @@ pub struct LayoutOptions {
     /// 正文栏宽度，含图容器的左右各 24px 内边距。
     pub width: f64,
     pub theme: Theme,
+    /// 可选自定义文档语义色板；为空时沿用 `theme` 预设默认纸墨色板。
+    pub palette: Option<crate::theme::DiagramPalette>,
     pub collapsed: HashSet<String>,
     pub previous: Option<crate::PreviousGraph>,
     pub viewport: Option<crate::GraphViewport>,
+}
+
+impl LayoutOptions {
+    pub fn resolved_theme(&self) -> DiagramTheme {
+        match self.palette {
+            Some(palette) => DiagramTheme::from_palette(palette),
+            None => DiagramTheme::new(self.theme),
+        }
+    }
 }
 
 impl Default for LayoutOptions {
@@ -25,6 +36,7 @@ impl Default for LayoutOptions {
         Self {
             width: 700.0,
             theme: Theme::Light,
+            palette: None,
             collapsed: HashSet::new(),
             previous: None,
             viewport: None,
@@ -253,7 +265,7 @@ pub fn layout(
     if tree.nodes.is_empty() || tree.root >= tree.nodes.len() {
         return Err(LayoutError("Tree has no valid root".into()));
     }
-    let theme = DiagramTheme::new(options.theme);
+    let theme = options.resolved_theme();
     let inner = options.width - SIDE * 2.0;
     let root = &tree.nodes[tree.root];
     let root_hue = tree

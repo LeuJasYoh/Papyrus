@@ -1142,7 +1142,7 @@ pub fn layout_sequence(
     if diagram.participants.is_empty() {
         return Err(LayoutError("Sequence has no participants".into()));
     }
-    let theme = DiagramTheme::new(options.theme);
+    let theme = options.resolved_theme();
     let width = options.width;
     let count = diagram.participants.len();
     let mut pills = plan_pills(diagram, &theme, None, fonts);

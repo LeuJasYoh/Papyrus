@@ -513,10 +513,33 @@ pub(crate) fn generated_pixels_with_size(
     svg: &str,
     density: f32,
 ) -> Option<(RgbaImage, (f32, f32))> {
+    generated_pixels_with_size_and_fontdb(svg, density, crate::shared_fontdb(), "Microsoft YaHei")
+}
+
+pub(crate) fn generated_pixels_with_size_and_fontdb(
+    svg: &str,
+    density: f32,
+    fontdb: std::sync::Arc<usvg::fontdb::Database>,
+    default_family: &str,
+) -> Option<(RgbaImage, (f32, f32))> {
     if svg.len() > MAX_SVG_BYTES {
         return None;
     }
-    let tree = usvg::Tree::from_str(svg, &safe_options()).ok()?;
+    let options = usvg::Options {
+        resources_dir: None,
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: Box::new(|_, _, _| None),
+            resolve_string: Box::new(|_, _| None),
+        },
+        fontdb,
+        font_family: if default_family.is_empty() {
+            "Microsoft YaHei".to_owned()
+        } else {
+            default_family.to_owned()
+        },
+        ..usvg::Options::default()
+    };
+    let tree = usvg::Tree::from_str(svg, &options).ok()?;
     let logical = (tree.size().width().max(1.0), tree.size().height().max(1.0));
     let scale = fit_scale(tree.size(), 4096, 3072).min(density.clamp(0.1, 6.0));
     audit_tree(&tree, scale).ok()?;
@@ -525,6 +548,42 @@ pub(crate) fn generated_pixels_with_size(
         p.0.swap(0, 2);
     }
     Some((image, logical))
+}
+
+/// Build or reuse a keyed `fontdb::Database` containing system fonts plus the
+/// active theme's bundled font blobs so `resvg` renders matching glyphs.
+pub(crate) fn fontdb_with_blobs(
+    font_hash: [u8; 32],
+    blobs: &[crate::render_style::DiagramFontBlob],
+) -> std::sync::Arc<usvg::fontdb::Database> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    if blobs.is_empty() {
+        return crate::shared_fontdb();
+    }
+    static CACHE: OnceLock<Mutex<HashMap<[u8; 32], Arc<usvg::fontdb::Database>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.get(&font_hash)
+    {
+        return hit.clone();
+    }
+    let mut db = usvg::fontdb::Database::new();
+    db.load_system_fonts();
+    for blob in blobs {
+        db.load_font_source(usvg::fontdb::Source::Binary(blob.bytes.clone()));
+    }
+    db.set_sans_serif_family("Microsoft YaHei");
+    db.set_serif_family("SimSun");
+    db.set_monospace_family("Consolas");
+    let arc = Arc::new(db);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 8 {
+            guard.clear();
+        }
+        guard.insert(font_hash, arc.clone());
+    }
+    arc
 }
 
 pub(crate) fn generated_pixels(svg: &str, density: f32) -> Option<RgbaImage> {

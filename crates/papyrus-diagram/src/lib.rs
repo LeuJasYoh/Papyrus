@@ -85,7 +85,8 @@ pub use color::Color;
 pub use er::{ErAttribute, ErCardinality, ErDiagram, ErEntity, ErKey, ErRelation};
 pub use er_layout::layout_er;
 pub use font::{
-    DeterministicMetrics, FontInfo, FontMetrics, MeasuredRun, Measurement, SystemFonts,
+    DeterministicMetrics, DiagramFontRole, FontInfo, FontMetrics, MeasuredRun, Measurement,
+    SystemFonts,
 };
 pub use gantt::{GanttDiagram, GanttSection, GanttStatus, GanttTask};
 pub use gantt_layout::layout_gantt;
@@ -135,7 +136,7 @@ pub use state::{
 };
 pub use state_layout::layout_state;
 pub use state_parser::is_state_diagram;
-pub use theme::{Accent, BadgeStyle, CardStyle, DiagramTheme};
+pub use theme::{Accent, BadgeStyle, CardStyle, DiagramPalette, DiagramTheme};
 pub use timeline::{TimelineDiagram, TimelineEvent, TimelinePeriod, TimelineSection};
 pub use timeline_layout::layout_timeline;
 pub use treemap::{TreemapDiagram, TreemapNode, TreemapNodeKind};

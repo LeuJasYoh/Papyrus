@@ -1,14 +1,18 @@
 //! Native 22-type Mermaid diagram facade backed by [`papyrus_diagram`].
 //!
-//! Replaces the earlier 8-type subset renderer while preserving a simple
-//! renderer-agnostic entry point ([`layout`]) and adding SVG generation
-//! ([`render_svg`]) with process-wide cached system font metrics.
+//! Provides unified [`RenderStyle`] theming, diagram font-role measurement,
+//! 3-layer parse/layout/paint caching, and SVG generation ([`render_svg_with_style`]).
 
-use std::sync::{Mutex, OnceLock};
+use crate::render_style::RenderStyle;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub use papyrus_diagram::{
-    Color, DeterministicMetrics, Diagram, DiagramError, FontMetrics, HitRegion, LayoutError,
-    LayoutOptions, Marker, Primitive, Rect, Scene, SystemFonts, Theme,
+    Color, DeterministicMetrics, Diagram, DiagramError, DiagramFontRole, DiagramPalette,
+    DiagramTheme, EdgeLine, FontMetrics, HitRegion, LayoutError, LayoutOptions, Marker, Primitive,
+    Rect, Scene, SystemFonts, Theme,
 };
 
 /// Maximum accepted Mermaid source size in bytes (64 KiB).
@@ -20,6 +24,145 @@ pub const DEFAULT_WIDTH: f64 = 700.0;
 pub const MIN_FLOWCHART_WIDTH: f64 = 280.0;
 /// Maximum adaptive canvas width (in CSS pixels) for wide multi-branch flowcharts.
 pub const MAX_AUTO_WIDTH: f64 = 1800.0;
+/// Engine layout version mixed into the layout cache key.
+pub const DIAGRAM_ENGINE_VERSION: u32 = 2;
+/// Math metrics version mixed into the layout cache key when diagrams embed formulas.
+pub const MATH_METRICS_VERSION: u32 = 1;
+const MAX_PARSE_CACHE_ENTRIES: usize = 256;
+const MAX_LAYOUT_CACHE_ENTRIES: usize = 256;
+const MAX_FONT_BUCKETS: usize = 8;
+
+/// Layer-1 parse cache key: source digest + dialect flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DiagramParseKey {
+    pub source_sha256: [u8; 32],
+    pub dialect_flags: u32,
+}
+
+/// Layer-2 layout cache key: includes `palette_hash` because `Scene` embeds
+/// resolved colors directly, ensuring different themes never cross-contaminate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DiagramLayoutKey {
+    pub parse: DiagramParseKey,
+    pub width_bits: u32,
+    pub font_hash: [u8; 32],
+    pub engine_version: u32,
+    pub math_metrics_version: u32,
+    pub palette_hash: [u8; 32],
+}
+
+/// Cache telemetry for tests and diagnostics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiagramCacheStats {
+    pub parse_hits: u64,
+    pub parse_misses: u64,
+    pub layout_hits: u64,
+    pub layout_misses: u64,
+    pub parse_entries: usize,
+    pub layout_entries: usize,
+}
+
+static PARSE_HITS: AtomicU64 = AtomicU64::new(0);
+static PARSE_MISSES: AtomicU64 = AtomicU64::new(0);
+static LAYOUT_HITS: AtomicU64 = AtomicU64::new(0);
+static LAYOUT_MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// Return current layer-1/layer-2 diagram cache statistics.
+pub fn cache_stats() -> DiagramCacheStats {
+    let parse_entries = parse_cache().lock().map(|g| g.len()).unwrap_or(0);
+    let layout_entries = layout_cache().lock().map(|g| g.len()).unwrap_or(0);
+    DiagramCacheStats {
+        parse_hits: PARSE_HITS.load(Ordering::Relaxed),
+        parse_misses: PARSE_MISSES.load(Ordering::Relaxed),
+        layout_hits: LAYOUT_HITS.load(Ordering::Relaxed),
+        layout_misses: LAYOUT_MISSES.load(Ordering::Relaxed),
+        parse_entries,
+        layout_entries,
+    }
+}
+
+fn parse_cache() -> &'static Mutex<HashMap<DiagramParseKey, Arc<Diagram>>> {
+    static CACHE: OnceLock<Mutex<HashMap<DiagramParseKey, Arc<Diagram>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn layout_cache() -> &'static Mutex<HashMap<DiagramLayoutKey, Arc<Scene>>> {
+    static CACHE: OnceLock<Mutex<HashMap<DiagramLayoutKey, Arc<Scene>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn normalize_f64(v: f64) -> f64 {
+    if !v.is_finite() || v == 0.0 { 0.0 } else { v }
+}
+
+fn source_parse_key(trimmed: &str, dialect_flags: u32) -> DiagramParseKey {
+    let source_sha256: [u8; 32] = Sha256::digest(trimmed.as_bytes()).into();
+    DiagramParseKey {
+        source_sha256,
+        dialect_flags,
+    }
+}
+
+fn cached_parse(trimmed: &str, dialect_flags: u32) -> Option<(DiagramParseKey, Arc<Diagram>)> {
+    let key = source_parse_key(trimmed, dialect_flags);
+    if let Ok(guard) = parse_cache().lock()
+        && let Some(hit) = guard.get(&key)
+    {
+        PARSE_HITS.fetch_add(1, Ordering::Relaxed);
+        return Some((key, hit.clone()));
+    }
+    PARSE_MISSES.fetch_add(1, Ordering::Relaxed);
+    let parsed = Arc::new(papyrus_diagram::parse_diagram(trimmed).ok()?);
+    if let Ok(mut guard) = parse_cache().lock() {
+        if guard.len() >= MAX_PARSE_CACHE_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(key, parsed.clone());
+    }
+    Some((key, parsed))
+}
+
+fn cached_layout_for_style(
+    parse_key: DiagramParseKey,
+    parsed: &Diagram,
+    width: f64,
+    style: &RenderStyle,
+    math_metrics_version: u32,
+) -> Option<Arc<Scene>> {
+    let key = DiagramLayoutKey {
+        parse: parse_key,
+        width_bits: (normalize_f64(width) as f32).to_bits(),
+        font_hash: style.font_hash,
+        engine_version: DIAGRAM_ENGINE_VERSION,
+        math_metrics_version,
+        palette_hash: style.palette_hash,
+    };
+    if let Ok(guard) = layout_cache().lock()
+        && let Some(hit) = guard.get(&key)
+    {
+        LAYOUT_HITS.fetch_add(1, Ordering::Relaxed);
+        return Some(hit.clone());
+    }
+    LAYOUT_MISSES.fetch_add(1, Ordering::Relaxed);
+    let options = LayoutOptions {
+        width,
+        theme: if style.dark {
+            Theme::Dark
+        } else {
+            Theme::Light
+        },
+        palette: Some(style.palette),
+        ..Default::default()
+    };
+    let scene = Arc::new(layout_with_font_spec(parsed, &options, &style.font)?);
+    if let Ok(mut guard) = layout_cache().lock() {
+        if guard.len() >= MAX_LAYOUT_CACHE_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(key, scene.clone());
+    }
+    Some(scene)
+}
 
 /// Laid-out Mermaid diagram with canvas dimensions and vector primitives.
 #[derive(Debug, Clone, PartialEq)]
@@ -35,58 +178,152 @@ fn shared_fonts() -> &'static Mutex<Option<SystemFonts>> {
     FONTS.get_or_init(|| Mutex::new(SystemFonts::new().ok()))
 }
 
-/// Parse and lay out `source` with the given canvas width and color theme.
-pub fn layout_scene(source: &str, width: f64, theme: Theme) -> Option<Scene> {
+fn role_fonts_cache() -> &'static Mutex<HashMap<[u8; 32], SystemFonts>> {
+    static CACHE: OnceLock<Mutex<HashMap<[u8; 32], SystemFonts>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn with_font_spec<R>(
+    spec: &crate::render_style::DiagramFontSpec,
+    f: impl FnOnce(&mut dyn FontMetrics) -> R,
+) -> R {
+    let uses_custom_role = !spec.primary_family.is_empty()
+        || !spec.fallbacks.is_empty()
+        || !spec.extra_fonts.is_empty()
+        || spec.weight >= 100;
+    if uses_custom_role {
+        let key = spec.hash();
+        if let Ok(mut guard) = role_fonts_cache().lock() {
+            if !guard.contains_key(&key)
+                && let Ok(fonts) = SystemFonts::from_role(&spec.to_diagram_role())
+            {
+                if guard.len() >= MAX_FONT_BUCKETS {
+                    guard.clear();
+                }
+                guard.insert(key, fonts);
+            }
+            if let Some(fonts) = guard.get_mut(&key) {
+                return f(fonts);
+            }
+        }
+    }
+    if let Ok(mut guard) = shared_fonts().lock()
+        && let Some(fonts) = guard.as_mut()
+    {
+        return f(fonts);
+    }
+    let mut fallback = DeterministicMetrics;
+    f(&mut fallback)
+}
+
+fn layout_with_font_spec(
+    parsed: &Diagram,
+    options: &LayoutOptions,
+    spec: &crate::render_style::DiagramFontSpec,
+) -> Option<Scene> {
+    let uses_custom_role = !spec.primary_family.is_empty()
+        || !spec.fallbacks.is_empty()
+        || !spec.extra_fonts.is_empty()
+        || spec.weight >= 100;
+    if uses_custom_role {
+        let key = spec.hash();
+        if let Ok(mut guard) = role_fonts_cache().lock() {
+            if !guard.contains_key(&key)
+                && let Ok(fonts) = SystemFonts::from_role(&spec.to_diagram_role())
+            {
+                if guard.len() >= MAX_FONT_BUCKETS {
+                    guard.clear();
+                }
+                guard.insert(key, fonts);
+            }
+            if let Some(fonts) = guard.get_mut(&key) {
+                return papyrus_diagram::layout_diagram(parsed, options, fonts).ok();
+            }
+        }
+    }
+    if let Ok(mut guard) = shared_fonts().lock()
+        && let Some(fonts) = guard.as_mut()
+    {
+        return papyrus_diagram::layout_diagram(parsed, options, fonts).ok();
+    }
+    let mut fallback = DeterministicMetrics;
+    papyrus_diagram::layout_diagram(parsed, options, &mut fallback).ok()
+}
+
+/// Parse and lay out `source` with the given canvas width and unified [`RenderStyle`].
+pub fn layout_scene_with_style(source: &str, width: f64, style: &RenderStyle) -> Option<Scene> {
     let trimmed = source.trim().trim_start_matches('\u{feff}').trim_start();
     if trimmed.is_empty() || trimmed.len() > MAX_SOURCE_BYTES {
         return None;
     }
-    let parsed = papyrus_diagram::parse_diagram(trimmed).ok()?;
-    let options = LayoutOptions {
-        width,
-        theme,
-        ..Default::default()
+    let (parse_key, parsed) = cached_parse(trimmed, 0)?;
+    let math_ver = if trimmed.contains("$$") {
+        MATH_METRICS_VERSION
+    } else {
+        0
     };
-    if let Ok(mut guard) = shared_fonts().lock()
-        && let Some(fonts) = guard.as_mut()
-    {
-        return papyrus_diagram::layout_diagram(&parsed, &options, fonts).ok();
+    cached_layout_for_style(parse_key, &parsed, width, style, math_ver)
+        .map(|scene| (*scene).clone())
+}
+
+/// Parse and lay out `source` with the given canvas width and color theme.
+pub fn layout_scene(source: &str, width: f64, theme: Theme) -> Option<Scene> {
+    let style = RenderStyle::fallback(theme == Theme::Dark);
+    layout_scene_with_style(source, width, &style)
+}
+
+/// Parse and lay out `source` at an adaptive canvas width using a unified [`RenderStyle`].
+pub fn layout_scene_auto_with_style(source: &str, style: &RenderStyle) -> Option<Scene> {
+    let trimmed = source.trim().trim_start_matches('\u{feff}').trim_start();
+    if trimmed.is_empty() || trimmed.len() > MAX_SOURCE_BYTES {
+        return None;
     }
-    let mut fallback = DeterministicMetrics;
-    papyrus_diagram::layout_diagram(&parsed, &options, &mut fallback).ok()
+    let (parse_key, parsed) = cached_parse(trimmed, 0)?;
+    let min_width = match parsed.as_ref() {
+        Diagram::Graph(graph) if graph.containers.is_empty() => MIN_FLOWCHART_WIDTH,
+        _ => DEFAULT_WIDTH,
+    };
+    let width = with_font_spec(&style.font, |fonts| {
+        match parsed.as_ref() {
+            Diagram::Graph(_) => {
+                // `natural_width` takes `&mut impl FontMetrics`, so match directly.
+                let mut probe = NaturalWidthProbe(fonts);
+                papyrus_diagram::natural_width(&parsed, min_width, MAX_AUTO_WIDTH, &mut probe)
+            }
+            _ => min_width,
+        }
+    });
+    let math_ver = if trimmed.contains("$$") {
+        MATH_METRICS_VERSION
+    } else {
+        0
+    };
+    cached_layout_for_style(parse_key, &parsed, width, style, math_ver)
+        .map(|scene| (*scene).clone())
+}
+
+struct NaturalWidthProbe<'a>(&'a mut dyn FontMetrics);
+
+impl FontMetrics for NaturalWidthProbe<'_> {
+    fn measure(&mut self, text: &str, size: f64, weight: u16) -> papyrus_diagram::Measurement {
+        self.0.measure(text, size, weight)
+    }
+    fn measure_code(&mut self, text: &str, size: f64) -> papyrus_diagram::Measurement {
+        self.0.measure_code(text, size)
+    }
+    fn used_fonts(&self) -> Vec<papyrus_diagram::FontInfo> {
+        self.0.used_fonts()
+    }
+    fn reference_fonts_available(&self) -> bool {
+        self.0.reference_fonts_available()
+    }
 }
 
 /// Parse and lay out `source` at an adaptive canvas width so compact flowcharts avoid
 /// excessive dead margins and wide DAG flowcharts spread naturally instead of collapsing.
 pub fn layout_scene_auto(source: &str, theme: Theme) -> Option<Scene> {
-    let trimmed = source.trim().trim_start_matches('\u{feff}').trim_start();
-    if trimmed.is_empty() || trimmed.len() > MAX_SOURCE_BYTES {
-        return None;
-    }
-    let parsed = papyrus_diagram::parse_diagram(trimmed).ok()?;
-    let min_width = match &parsed {
-        Diagram::Graph(graph) if graph.containers.is_empty() => MIN_FLOWCHART_WIDTH,
-        _ => DEFAULT_WIDTH,
-    };
-    if let Ok(mut guard) = shared_fonts().lock()
-        && let Some(fonts) = guard.as_mut()
-    {
-        let width = papyrus_diagram::natural_width(&parsed, min_width, MAX_AUTO_WIDTH, fonts);
-        let options = LayoutOptions {
-            width,
-            theme,
-            ..Default::default()
-        };
-        return papyrus_diagram::layout_diagram(&parsed, &options, fonts).ok();
-    }
-    let mut fallback = DeterministicMetrics;
-    let width = papyrus_diagram::natural_width(&parsed, min_width, MAX_AUTO_WIDTH, &mut fallback);
-    let options = LayoutOptions {
-        width,
-        theme,
-        ..Default::default()
-    };
-    papyrus_diagram::layout_diagram(&parsed, &options, &mut fallback).ok()
+    let style = RenderStyle::fallback(theme == Theme::Dark);
+    layout_scene_auto_with_style(source, &style)
 }
 
 /// Lay out `source` at an adaptive width in light theme.
@@ -94,9 +331,9 @@ pub fn layout(source: &str) -> Option<LaidOutDiagram> {
     layout_with_theme(source, Theme::Light)
 }
 
-/// Lay out `source` at an adaptive width using the requested color [`Theme`].
-pub fn layout_with_theme(source: &str, theme: Theme) -> Option<LaidOutDiagram> {
-    let scene = layout_scene_auto(source, theme)?;
+/// Lay out `source` at an adaptive width using the unified [`RenderStyle`].
+pub fn layout_with_style(source: &str, style: &RenderStyle) -> Option<LaidOutDiagram> {
+    let scene = layout_scene_auto_with_style(source, style)?;
     if scene.primitives.is_empty() {
         return None;
     }
@@ -106,6 +343,12 @@ pub fn layout_with_theme(source: &str, theme: Theme) -> Option<LaidOutDiagram> {
         items: scene.primitives.clone(),
         scene,
     })
+}
+
+/// Lay out `source` at an adaptive width using the requested color [`Theme`].
+pub fn layout_with_theme(source: &str, theme: Theme) -> Option<LaidOutDiagram> {
+    let style = RenderStyle::fallback(theme == Theme::Dark);
+    layout_with_style(source, &style)
 }
 
 /// Measure a single non-KaTeX character (e.g. CJK) in `em` units using the shared
@@ -126,9 +369,30 @@ pub fn measure_fallback_glyph_em(ch: char) -> Option<crate::math::GlyphMetrics> 
     })
 }
 
+/// Parse, lay out at adaptive natural width with [`RenderStyle`], and render to static SVG.
+pub fn render_svg_auto_with_style(source: &str, style: &RenderStyle) -> Option<String> {
+    let scene = layout_scene_auto_with_style(source, style)?;
+    if !scene.width.is_finite()
+        || !scene.height.is_finite()
+        || scene.width <= 0.0
+        || scene.height <= 0.0
+        || scene.width > 4096.0
+        || scene.height > 4096.0
+    {
+        return None;
+    }
+    Some(scene.to_svg())
+}
+
 /// Parse, lay out at adaptive natural width, and render `source` to static SVG.
 pub fn render_svg_auto(source: &str, theme: Theme) -> Option<String> {
-    let scene = layout_scene_auto(source, theme)?;
+    let style = RenderStyle::fallback(theme == Theme::Dark);
+    render_svg_auto_with_style(source, &style)
+}
+
+/// Parse, lay out with [`RenderStyle`], and render `source` directly to static SVG.
+pub fn render_svg_with_style(source: &str, width: f64, style: &RenderStyle) -> Option<String> {
+    let scene = layout_scene_with_style(source, width, style)?;
     if !scene.width.is_finite()
         || !scene.height.is_finite()
         || scene.width <= 0.0
@@ -143,17 +407,8 @@ pub fn render_svg_auto(source: &str, theme: Theme) -> Option<String> {
 
 /// Parse, lay out, and render `source` directly to static SVG using `papyrus-diagram`.
 pub fn render_svg(source: &str, width: f64, theme: Theme) -> Option<String> {
-    let scene = layout_scene(source, width, theme)?;
-    if !scene.width.is_finite()
-        || !scene.height.is_finite()
-        || scene.width <= 0.0
-        || scene.height <= 0.0
-        || scene.width > 4096.0
-        || scene.height > 4096.0
-    {
-        return None;
-    }
-    Some(scene.to_svg())
+    let style = RenderStyle::fallback(theme == Theme::Dark);
+    render_svg_with_style(source, width, &style)
 }
 
 struct EmbeddedMath {
@@ -165,11 +420,15 @@ struct EmbeddedMath {
 }
 
 /// Extract `$$...$$` spans from a Mermaid diagram, lay out the diagram via
-/// `papyrus-diagram` using width-matched ASCII tokens, and splice pure vector
-/// RaTeX SVG paths directly into the emitted SVG (zero `<foreignObject>`).
-pub fn render_svg_with_math(source: &str, width: f64, theme: Theme) -> Option<String> {
+/// `papyrus-diagram` using width-matched ASCII tokens and [`RenderStyle`], and
+/// splice pure vector RaTeX SVG paths directly into the emitted SVG.
+pub fn render_svg_with_math_and_style(
+    source: &str,
+    width: f64,
+    style: &RenderStyle,
+) -> Option<String> {
     if !source.contains("$$") {
-        return render_svg(source, width, theme);
+        return render_svg_with_style(source, width, style);
     }
     let mut substituted = String::with_capacity(source.len());
     let mut embeds: Vec<EmbeddedMath> = Vec::new();
@@ -211,9 +470,9 @@ pub fn render_svg_with_math(source: &str, width: f64, theme: Theme) -> Option<St
     substituted.push_str(rest);
 
     if embeds.is_empty() {
-        return render_svg(source, width, theme);
+        return render_svg_with_style(source, width, style);
     }
-    let scene = layout_scene(&substituted, width, theme)?;
+    let scene = layout_scene_with_style(&substituted, width, style)?;
     if !scene.width.is_finite()
         || !scene.height.is_finite()
         || scene.width <= 0.0
@@ -252,6 +511,13 @@ pub fn render_svg_with_math(source: &str, width: f64, theme: Theme) -> Option<St
         out.push('\n');
     }
     Some(out)
+}
+
+/// Extract `$$...$$` spans from a Mermaid diagram, lay out using `papyrus-diagram`,
+/// and splice pure vector RaTeX SVG paths directly into the emitted SVG.
+pub fn render_svg_with_math(source: &str, width: f64, theme: Theme) -> Option<String> {
+    let style = RenderStyle::fallback(theme == Theme::Dark);
+    render_svg_with_math_and_style(source, width, &style)
 }
 
 fn measure_ratex_em(expr: &str) -> Option<(f64, f64, f64)> {

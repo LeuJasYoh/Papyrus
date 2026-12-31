@@ -29,12 +29,68 @@ pub(super) enum ImageSizing {
     Zoom(f32),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug)]
 pub(super) enum ImageKey {
     Local(PathBuf),
     Remote(String),
-    Diagram(String, bool, u8),
+    Diagram {
+        source: String,
+        style: Arc<papyrus_media::render_style::RenderStyle>,
+        style_key: [u8; 32],
+        density_q: u8,
+    },
     Svg(String, u8),
+}
+
+impl PartialEq for ImageKey {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Local(a), Self::Local(b)) => a == b,
+            (Self::Remote(a), Self::Remote(b)) => a == b,
+            (
+                Self::Diagram {
+                    source: s1,
+                    style_key: k1,
+                    density_q: d1,
+                    ..
+                },
+                Self::Diagram {
+                    source: s2,
+                    style_key: k2,
+                    density_q: d2,
+                    ..
+                },
+            ) => s1 == s2 && k1 == k2 && d1 == d2,
+            (Self::Svg(a, d1), Self::Svg(b, d2)) => a == b && d1 == d2,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ImageKey {}
+
+impl std::hash::Hash for ImageKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::Local(p) => p.hash(state),
+            Self::Remote(u) => u.hash(state),
+            Self::Diagram {
+                source,
+                style_key,
+                density_q,
+                ..
+            } => {
+                source.hash(state);
+                style_key.hash(state);
+                density_q.hash(state);
+            }
+            Self::Svg(s, d) => {
+                s.hash(state);
+                d.hash(state);
+            }
+        }
+    }
 }
 
 impl ImageKey {
@@ -265,25 +321,35 @@ impl Pictures {
     pub(super) fn diagram(
         &mut self,
         source: &str,
-        dark: bool,
+        style: &Arc<papyrus_media::render_style::RenderStyle>,
         density_q: u8,
     ) -> Option<(Arc<RenderImage>, Size<Pixels>)> {
         if source.len() > 65536 {
             return None;
         }
-        let key = ImageKey::Diagram(source.to_owned(), dark, density_q);
+        let style_key = style.cache_key();
+        let key = ImageKey::Diagram {
+            source: source.to_owned(),
+            style: style.clone(),
+            style_key,
+            density_q,
+        };
         if let Some(hit) = self.visible_bitmap(key) {
             return Some(hit);
         }
         // Zero-flicker fallback while the new zoom density bucket decodes in the background:
-        // reuse the highest-density already-loaded bucket for the same `(source, dark)`.
+        // ONLY reuse a loaded bucket matching BOTH `source` AND the exact `style_key`
+        // (never reuse a bitmap from a different theme, font role, or stroke version).
         let fallback_key = self
             .items
             .iter()
             .filter_map(|(k, e)| match k {
-                ImageKey::Diagram(s, d, q) if *d == dark && s == source && e.asset.is_some() => {
-                    Some((*q, k.clone()))
-                }
+                ImageKey::Diagram {
+                    source: s,
+                    style_key: sk,
+                    density_q: q,
+                    ..
+                } if *sk == style_key && s == source && e.asset.is_some() => Some((*q, k.clone())),
                 _ => None,
             })
             .max_by_key(|(q, _)| *q)
@@ -412,6 +478,26 @@ impl Pictures {
                             return;
                         };
                         cache.loading.swap_remove(pos);
+                        // Discard stale diagram completions if the editor switched theme/font
+                        // while the background raster job was in flight.
+                        let is_stale_diagram = match key.as_ref() {
+                            ImageKey::Diagram { style_key, .. } => {
+                                let active_key =
+                                    crate::rich_media::diagram_render_style(&e.snapshot)
+                                        .cache_key();
+                                *style_key != active_key
+                            }
+                            _ => false,
+                        };
+                        if is_stale_diagram {
+                            if let Some(asset) = result
+                                && let Some(img) = asset.data().bitmap.clone()
+                            {
+                                let _ = w.drop_image(img);
+                            }
+                            cx.notify();
+                            return;
+                        }
                         cache.clock = cache.clock.wrapping_add(1);
                         let tick = cache.clock;
                         let entry = match result {
@@ -1052,7 +1138,7 @@ mod stable_layout {
                     .pictures
                     .visible
                     .iter()
-                    .find(|k| matches!(k, ImageKey::Diagram(_, _, _)))
+                    .find(|k| matches!(k, ImageKey::Diagram { .. }))
                     .cloned()
                     .expect("diagram queued");
                 let svg_asset = super::pool::load(&svg_key).expect("svg decodes");

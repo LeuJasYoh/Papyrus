@@ -52,7 +52,7 @@ pub fn layout_block(
         return Err(LayoutError("Block diagram has no items".into()));
     }
 
-    let theme = DiagramTheme::new(options.theme);
+    let theme = options.resolved_theme();
     let width = options.width;
     let side = if width < 220.0 { 18.0 } else { SIDE };
     let has_labeled_edge = diagram.edges.iter().any(|e| e.label.is_some());

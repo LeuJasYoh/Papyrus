@@ -64,10 +64,10 @@ pwsh -NoProfile -File scripts/test_quality_gates.ps1
 - [x] 补齐 KaTeX 的 `\mapsfrom`、`\mathreflectbox` 和 `\reflectbox`，验证编辑器与导出结果。
 - [x] 让 Pandoc 导出的 DOCX 显示 Mermaid 图表。
 - [x] 在 PDF 中保留 HTML 表格的跨行、跨列边框。
-- [ ] **优先完善 Mermaid 流程图的布局语义与视觉效果（覆盖 GitHub、Papyrus TeX、Vellum 等主题）。**
+- [x] **优先完善 Mermaid 流程图的布局语义与视觉效果（覆盖 GitHub、Papyrus TeX、Vellum 等主题）。**
   - [x] 修正普通 `flowchart`/`graph` 的自动树形卡片化：简单链式及树状流程图默认保留独立节点、有向连线和箭头，遵循声明的布局方向；仅显式 `mindmap` 等相应语法采用树形布局。
   - [x] 改善受影响图表的形状（含圆柱体与子例程内边距）、箭头尖端回退裁剪、紧凑自然宽度与间距，保留用户显式样式及命中交互，并通过典型线性、分支、合流、环路、子图、长中文、公式节点的原生窗口与 SVG/HTML/PDF 真实产物回归验收。
-  - [ ] M4b 后续：统一 `papyrus-diagram` 与 `merman` 两条管线的主题配色、字体测量与三层缓存（导出冻结主题快照见 M5）。
+  - [x] M4b：统一 `papyrus-diagram` 与 `merman` 两条管线的 `RenderStyle` 主题配色、图表字体角色测量与三层缓存（含回退 `Circle`/`Cross` 标记与虚线修复；`zenuml` 固定单色色板在深色纸面使用独立底衬并输出诊断）。导出冻结主题快照留待 M5。
 - [ ] 排查关闭窗口后异步焦点回调偶发的 `window not found`。
 
 ### 后续验收与低优先级改进
