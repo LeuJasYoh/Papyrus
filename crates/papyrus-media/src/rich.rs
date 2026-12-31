@@ -5,16 +5,36 @@ use ratex_layout::FallbackGlyphMetrics;
 use ratex_svg::{SvgColorSyntax, SvgOptions, render_to_svg_with_color_syntax};
 use ratex_types::{Color, MathStyle};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 mod mermaid;
+
+type FallbackMetricsKey = ([u8; 32], u64, char);
+
+static FALLBACK_METRICS_HITS: AtomicU64 = AtomicU64::new(0);
+static FALLBACK_METRICS_MISSES: AtomicU64 = AtomicU64::new(0);
+
+fn fallback_metrics_cache() -> &'static Mutex<HashMap<FallbackMetricsKey, FallbackGlyphMetrics>> {
+    static CACHE: OnceLock<Mutex<HashMap<FallbackMetricsKey, FallbackGlyphMetrics>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Return `(hits, misses)` telemetry for the context-keyed RaTeX fallback glyph
+/// measurement cache.
+pub fn math_fallback_cache_stats() -> (u64, u64) {
+    (
+        FALLBACK_METRICS_HITS.load(Ordering::Relaxed),
+        FALLBACK_METRICS_MISSES.load(Ordering::Relaxed),
+    )
+}
 
 fn fallback_metrics_for(source: &str) -> Option<Arc<HashMap<char, FallbackGlyphMetrics>>> {
     if source.is_ascii() {
         return None;
     }
-    static CACHE: OnceLock<Mutex<HashMap<char, FallbackGlyphMetrics>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = fallback_metrics_cache();
     let mut map = HashMap::new();
     for ch in source.chars() {
         if ch.is_ascii() || map.contains_key(&ch) {
@@ -31,27 +51,134 @@ fn fallback_metrics_for(source: &str) -> Option<Arc<HashMap<char, FallbackGlyphM
             );
             continue;
         }
-        let cached = cache.lock().ok().and_then(|g| g.get(&ch).copied());
-        let metrics = cached.or_else(|| {
-            let m = crate::diagram::measure_fallback_glyph_em(ch)?;
-            let fb = FallbackGlyphMetrics {
-                width: m.width,
-                height: m.height,
-                depth: m.depth,
-            };
-            if let Ok(mut guard) = cache.lock() {
-                if guard.len() >= 4096 {
-                    guard.clear();
+        let key = ([0u8; 32], u64::MAX, ch);
+        let cached = cache.lock().ok().and_then(|g| g.get(&key).copied());
+        let metrics = if let Some(hit) = cached {
+            FALLBACK_METRICS_HITS.fetch_add(1, Ordering::Relaxed);
+            Some(hit)
+        } else {
+            FALLBACK_METRICS_MISSES.fetch_add(1, Ordering::Relaxed);
+            crate::diagram::measure_fallback_glyph_em(ch).map(|m| {
+                let fb = FallbackGlyphMetrics {
+                    width: m.width,
+                    height: m.height,
+                    depth: m.depth,
+                };
+                if let Ok(mut guard) = cache.lock() {
+                    if guard.len() >= 4096 {
+                        guard.clear();
+                    }
+                    guard.insert(key, fb);
                 }
-                guard.insert(ch, fb);
-            }
-            Some(fb)
-        });
+                fb
+            })
+        };
         if let Some(fb) = metrics {
             map.insert(ch, fb);
         }
     }
     (!map.is_empty()).then(|| Arc::new(map))
+}
+
+fn fallback_metrics_for_context(
+    source: &str,
+    font_hash: [u8; 32],
+    font_generation: u64,
+    fontdb: &resvg::usvg::fontdb::Database,
+    families: &[String],
+    weight: u16,
+) -> Option<Arc<HashMap<char, FallbackGlyphMetrics>>> {
+    if source.is_ascii() {
+        return None;
+    }
+    let cache = fallback_metrics_cache();
+    let mut map = HashMap::new();
+    for ch in source.chars() {
+        if ch.is_ascii() || map.contains_key(&ch) {
+            continue;
+        }
+        if matches!(ch, '\u{200d}' | '\u{fe0e}' | '\u{fe0f}') {
+            map.insert(
+                ch,
+                FallbackGlyphMetrics {
+                    width: 0.0,
+                    height: 0.0,
+                    depth: 0.0,
+                },
+            );
+            continue;
+        }
+        let key = (font_hash, font_generation, ch);
+        let cached = cache.lock().ok().and_then(|g| g.get(&key).copied());
+        let metrics = if let Some(hit) = cached {
+            FALLBACK_METRICS_HITS.fetch_add(1, Ordering::Relaxed);
+            Some(hit)
+        } else {
+            FALLBACK_METRICS_MISSES.fetch_add(1, Ordering::Relaxed);
+            crate::diagram::measure_fallback_glyph_em_with_fontdb(ch, fontdb, families, weight).map(
+                |m| {
+                    let fb = FallbackGlyphMetrics {
+                        width: m.width,
+                        height: m.height,
+                        depth: m.depth,
+                    };
+                    if let Ok(mut guard) = cache.lock() {
+                        if guard.len() >= 4096 {
+                            guard.clear();
+                        }
+                        guard.insert(key, fb);
+                    }
+                    fb
+                },
+            )
+        };
+        if let Some(fb) = metrics {
+            map.insert(ch, fb);
+        }
+    }
+    (!map.is_empty()).then(|| Arc::new(map))
+}
+
+fn svg_font_family_stack(default_family: &str, fallbacks: &[String]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut push_unique = |name: &str| {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if parts.iter().any(|p| p.eq_ignore_ascii_case(trimmed)) {
+            return;
+        }
+        parts.push(trimmed.to_owned());
+    };
+    push_unique(default_family);
+    for fb in fallbacks {
+        push_unique(fb);
+    }
+    let mut out = String::new();
+    for (idx, name) in parts.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        let is_generic = matches!(
+            name.to_ascii_lowercase().as_str(),
+            "serif" | "sans-serif" | "monospace" | "cursive" | "fantasy" | "system-ui"
+        );
+        if is_generic {
+            out.push_str(name);
+        } else {
+            out.push('\'');
+            out.push_str(&name.replace('\'', ""));
+            out.push('\'');
+        }
+    }
+    if !parts.iter().any(|p| p.eq_ignore_ascii_case("sans-serif")) {
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str("sans-serif");
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
@@ -288,6 +415,106 @@ pub fn math_svg_rgba(source: &str, display: bool, default_ink: [f32; 4]) -> Opti
     )
 }
 
+/// Render a LaTeX formula directly to standalone SVG using the frozen
+/// [`OffscreenContext`]'s `fontdb`, `font_hash`, `font_generation`, font
+/// family stack, and weight so non-ASCII fallback glyph measurement and
+/// `<text>` rendering (including `\text{...}` and `\reflectbox{...}`) stay
+/// isolated to the frozen font context.
+pub fn math_svg_rgba_with_context(
+    source: &str,
+    display: bool,
+    default_ink: [f32; 4],
+    ctx: &crate::render_snapshot::OffscreenContext,
+) -> Option<String> {
+    crate::math::check_source(source).ok()?;
+    let prepared = crate::math::katex_ext::preprocess(source).ok()?;
+    let nodes = ratex_parser::parse(&prepared.source).ok()?;
+    let base_options = ratex_layout::LayoutOptions {
+        style: if display {
+            MathStyle::Display
+        } else {
+            MathStyle::Text
+        },
+        color: Color::BLACK,
+        ..Default::default()
+    };
+    let alt_options = base_options.with_color(crate::math::ALT_PROBE_COLOR);
+    let mut families = Vec::with_capacity(1 + ctx.language_fallbacks.len());
+    if !ctx.default_font_family.trim().is_empty() {
+        families.push(ctx.default_font_family.clone());
+    }
+    for fb in &ctx.language_fallbacks {
+        if !fb.trim().is_empty() && !families.iter().any(|f| f == fb) {
+            families.push(fb.clone());
+        }
+    }
+    let weight = ctx.render_style.font.weight;
+    let fallback = fallback_metrics_for_context(
+        source,
+        ctx.font_hash,
+        ctx.font_generation,
+        &ctx.fontdb,
+        &families,
+        weight,
+    );
+    let root = if let Some(ref fb) = fallback {
+        ratex_layout::layout_with_fallback_metrics(&nodes, &base_options, Arc::clone(fb))
+    } else {
+        ratex_layout::layout(&nodes, &base_options)
+    };
+    ratex_layout::validate_layout(&root).ok()?;
+    let mut list = ratex_layout::to_display_list(&root);
+    let anchors = crate::math::katex_ext::extract_anchors(&mut list, prepared.reflect_boxes.len());
+    if !list.width.is_finite()
+        || !list.height.is_finite()
+        || !list.depth.is_finite()
+        || list.width.abs() > 4096.0
+        || list.height.abs() > 4096.0
+        || list.depth.abs() > 4096.0
+    {
+        return None;
+    }
+    if (list.items.is_empty() && anchors.is_empty()) || list.items.len() > crate::math::MAX_ITEMS {
+        return None;
+    }
+    let alt_root = if let Some(ref fb) = fallback {
+        ratex_layout::layout_with_fallback_metrics(&nodes, &alt_options, Arc::clone(fb))
+    } else {
+        ratex_layout::layout(&nodes, &alt_options)
+    };
+    ratex_layout::validate_layout(&alt_root).ok()?;
+    let mut alt_list = ratex_layout::to_display_list(&alt_root);
+    let alt_anchors =
+        crate::math::katex_ext::extract_anchors(&mut alt_list, prepared.reflect_boxes.len());
+    crate::math::resolve_display_list_colors(&mut list, &alt_list, default_ink).ok()?;
+
+    let opts = SvgOptions {
+        embed_glyphs: true,
+        font_size: 48.,
+        padding: 3.,
+        ..Default::default()
+    };
+    let family_stack = svg_font_family_stack(&ctx.default_font_family, &ctx.language_fallbacks);
+    let outer_svg = crate::math::katex_ext::render_display_list_svg_with_fallback_font(
+        &list,
+        &opts,
+        &family_stack,
+        weight,
+    );
+    crate::math::katex_ext::splice_reflected_svgs_with_fallback_font(
+        outer_svg,
+        &prepared.reflect_boxes,
+        &anchors,
+        &alt_anchors,
+        &base_options,
+        default_ink,
+        fallback.as_ref(),
+        48.0,
+        3.0,
+        Some((&family_stack, weight)),
+    )
+}
+
 /// Preview follows the document's unified [`RenderStyle`] unless the author selected a diagram theme.
 pub fn diagram_preview_with_style(
     source: &str,
@@ -370,7 +597,7 @@ pub fn math_preview_with_context(
     } else {
         ctx.inline_math_default_ink
     };
-    let svg = math_svg_rgba(source, display, ink)?;
+    let svg = math_svg_rgba_with_context(source, display, ink, ctx)?;
     let density = (72.0 / 96.0) * (ctx.scale / 2.0).clamp(0.5, 4.0);
     crate::vector::generated_pixels_with_size_fontdb_and_bg(
         &svg,
@@ -775,5 +1002,92 @@ mod tests {
             diag_svg.contains(&expected_rgb),
             "expected dark diagram text ink {expected_rgb} in embedded math SVG"
         );
+    }
+
+    #[test]
+    fn math_svg_and_preview_with_context_isolate_cjk_fontdb_and_keyed_cache() {
+        let wenkai_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/fonts/lxgw-wenkai/LXGWWenKai-Regular.ttf");
+        let bytes = std::fs::read(&wenkai_path).expect("read bundled LXGW WenKai");
+        let mut wenkai_db = resvg::usvg::fontdb::Database::new();
+        wenkai_db.load_font_data(bytes);
+        wenkai_db.set_sans_serif_family("LXGW WenKai");
+        wenkai_db.set_serif_family("LXGW WenKai");
+
+        let mut ctx_wenkai = crate::render_snapshot::OffscreenContext::fallback(false);
+        ctx_wenkai.fontdb = Arc::new(wenkai_db);
+        ctx_wenkai.font_hash = [0xA1; 32];
+        ctx_wenkai.font_generation = 101;
+        ctx_wenkai.default_font_family = "LXGW WenKai".to_owned();
+        ctx_wenkai.language_fallbacks = Vec::new();
+        ctx_wenkai.has_custom_fontdb = true;
+
+        let mut ctx_empty = ctx_wenkai.clone();
+        ctx_empty.fontdb = Arc::new(resvg::usvg::fontdb::Database::new());
+        ctx_empty.font_hash = [0xB2; 32];
+        ctx_empty.font_generation = 101;
+
+        let ink = [0.1, 0.2, 0.3, 1.0];
+        let svg_text = math_svg_rgba_with_context(r"\text{中文说明}", true, ink, &ctx_wenkai)
+            .expect("wenkai math svg");
+        assert!(
+            svg_text.contains("<text ") && svg_text.contains("'LXGW WenKai'"),
+            "expected WenKai <text> fallback in svg: {svg_text}"
+        );
+
+        let img_text = math_preview_with_context(r"\text{中文说明}", true, &ctx_wenkai)
+            .expect("wenkai preview");
+        assert!(
+            img_text.pixels().any(|p| p[3] > 0),
+            "isolated WenKai fontdb must render non-empty pixels for \\text{{中文说明}}"
+        );
+
+        let img_refl = math_preview_with_context(r"\reflectbox{中文}", true, &ctx_wenkai)
+            .expect("wenkai reflectbox preview");
+        assert!(
+            img_refl.pixels().any(|p| p[3] > 0),
+            "isolated WenKai fontdb must render non-empty pixels for \\reflectbox{{中文}}"
+        );
+
+        let img_empty_text = math_preview_with_context(r"\text{中文说明}", true, &ctx_empty)
+            .expect("empty fontdb preview");
+        assert!(
+            img_empty_text.pixels().all(|p| p[3] == 0),
+            "empty fontdb must render 0 pixels for \\text{{中文说明}} (no system font leak)"
+        );
+
+        let img_empty_refl = math_preview_with_context(r"\reflectbox{中文}", true, &ctx_empty)
+            .expect("empty fontdb reflectbox preview");
+        assert!(
+            img_empty_refl.pixels().all(|p| p[3] == 0),
+            "empty fontdb must render 0 pixels for \\reflectbox{{中文}} (no system font leak)"
+        );
+
+        // Verify keyed cache isolation across font_generation and font_hash.
+        let mut ctx_gen1 = ctx_wenkai.clone();
+        ctx_gen1.font_hash = [0xC3; 32];
+        ctx_gen1.font_generation = 7001;
+        let (hits0, misses0) = math_fallback_cache_stats();
+        let _ = math_svg_rgba_with_context(r"\text{测试}", true, ink, &ctx_gen1).unwrap();
+        let (hits1, misses1) = math_fallback_cache_stats();
+        assert!(
+            misses1 >= misses0 + 2,
+            "first call must miss for 2 CJK chars"
+        );
+
+        let _ = math_svg_rgba_with_context(r"\text{测试}", true, ink, &ctx_gen1).unwrap();
+        let (hits2, misses2) = math_fallback_cache_stats();
+        assert!(hits2 >= hits1 + 2, "repeat with same hash+gen must hit");
+        assert_eq!(misses2, misses1);
+
+        let mut ctx_gen2 = ctx_gen1.clone();
+        ctx_gen2.font_generation = 7002;
+        let _ = math_svg_rgba_with_context(r"\text{测试}", true, ink, &ctx_gen2).unwrap();
+        let (_, misses3) = math_fallback_cache_stats();
+        assert!(
+            misses3 >= misses2 + 2,
+            "bumping font_generation must miss instead of reusing stale metrics"
+        );
+        let _ = hits0;
     }
 }

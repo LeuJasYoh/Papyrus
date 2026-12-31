@@ -312,6 +312,120 @@ pub(crate) fn extract_anchors(list: &mut DisplayList, max_id: usize) -> Vec<Refl
     anchors
 }
 
+/// Render a RaTeX `DisplayList` to SVG using embedded KaTeX outlines for math
+/// glyphs, while emitting non-KaTeX fallback glyphs (such as CJK annotations)
+/// as `<text>` elements bound to `fallback_font_family` so `resvg` resolves them
+/// exclusively through the caller's frozen `fontdb` instead of `ratex-svg`'s
+/// internal `SystemFontResolver`.
+pub(crate) fn render_display_list_svg_with_fallback_font(
+    list: &DisplayList,
+    opts: &SvgOptions,
+    fallback_font_family: &str,
+    fallback_font_weight: u16,
+) -> String {
+    let has_fallback = list.items.iter().any(|item| match item {
+        DisplayItem::GlyphPath {
+            font, char_code, ..
+        } => super::is_fallback_glyph(font, *char_code),
+        _ => false,
+    });
+    if !has_fallback {
+        return render_to_svg_with_color_syntax(list, opts, SvgColorSyntax::Rgb);
+    }
+
+    let mut katex_items = Vec::with_capacity(list.items.len());
+    let mut fallback_items = Vec::new();
+    for item in &list.items {
+        if let DisplayItem::GlyphPath {
+            font, char_code, ..
+        } = item
+            && super::is_fallback_glyph(font, *char_code)
+        {
+            fallback_items.push(item);
+        } else {
+            katex_items.push(item.clone());
+        }
+    }
+
+    let filtered = DisplayList {
+        items: katex_items,
+        width: list.width,
+        height: list.height,
+        depth: list.depth,
+    };
+    let base_svg = render_to_svg_with_color_syntax(&filtered, opts, SvgColorSyntax::Rgb);
+    let Some(close_idx) = base_svg.rfind("</svg>") else {
+        return base_svg;
+    };
+
+    let escaped_family = escape_xml_attr(if fallback_font_family.trim().is_empty() {
+        "sans-serif"
+    } else {
+        fallback_font_family
+    });
+    let weight = if fallback_font_weight >= 100 {
+        fallback_font_weight
+    } else {
+        400
+    };
+
+    let mut out = String::with_capacity(base_svg.len() + fallback_items.len() * 140);
+    out.push_str(&base_svg[..close_idx]);
+    for item in fallback_items {
+        if let DisplayItem::GlyphPath {
+            x,
+            y,
+            scale,
+            char_code,
+            color,
+            ..
+        } = item
+        {
+            if matches!(*char_code, 0x200d | 0xfe0e | 0xfe0f) {
+                continue;
+            }
+            let ch = char::from_u32(*char_code).unwrap_or('\u{fffd}');
+            let px = *x * opts.font_size + opts.padding;
+            let py = *y * opts.font_size + opts.padding;
+            let fs = *scale * opts.font_size;
+            let r = (color.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let g = (color.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let b = (color.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let alpha = if color.a.is_finite() {
+                color.a.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            use std::fmt::Write;
+            let _ = write!(
+                out,
+                "<text x=\"{px:.6}\" y=\"{py:.6}\" font-family=\"{escaped_family}\" font-size=\"{fs:.6}\" font-weight=\"{weight}\" font-style=\"normal\" fill=\"rgb({r},{g},{b})\""
+            );
+            if alpha < 1.0 {
+                let _ = write!(out, " fill-opacity=\"{alpha:.6}\"");
+            }
+            out.push_str(" dominant-baseline=\"alphabetic\">");
+            match ch {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                _ => out.push(ch),
+            }
+            out.push_str("</text>");
+        }
+    }
+    out.push_str(&base_svg[close_idx..]);
+    out
+}
+
+fn escape_xml_attr(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
 /// Convert reflected sub-expressions into mirrored `Item::Path` outlines for GPUI `Scene`,
 /// tracking color origin across enclosing and nested `\color` scopes without RGB guessing.
 pub(crate) fn build_reflected_scene_items(
@@ -325,8 +439,45 @@ pub(crate) fn build_reflected_scene_items(
     if specs.is_empty() || anchors.is_empty() {
         return Ok(Vec::new());
     }
+    let uses_shared = Arc::ptr_eq(&fontdb, &crate::shared_fontdb());
+    let mut db_families: Vec<String> = Vec::new();
+    if !uses_shared {
+        for face in fontdb.faces() {
+            if let Some((name, _)) = face.families.first()
+                && !name.is_empty()
+                && !db_families.iter().any(|f| f == name)
+            {
+                db_families.push(name.clone());
+                if db_families.len() >= 8 {
+                    break;
+                }
+            }
+        }
+    }
+    let default_family = if uses_shared {
+        "Microsoft YaHei".to_owned()
+    } else {
+        db_families
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "sans-serif".to_owned())
+    };
+    let fallback_family_stack = if uses_shared {
+        "'Microsoft YaHei', sans-serif".to_owned()
+    } else if db_families.is_empty() {
+        "sans-serif".to_owned()
+    } else {
+        let mut stack = db_families
+            .iter()
+            .map(|f| format!("'{}'", f.replace('\'', "")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        stack.push_str(", sans-serif");
+        stack
+    };
     let usvg_opts = usvg::Options {
         fontdb,
+        font_family: default_family,
         ..usvg::Options::default()
     };
     let mut out_items = Vec::new();
@@ -403,8 +554,12 @@ pub(crate) fn build_reflected_scene_items(
                 height: sub_list.height,
                 depth: sub_list.depth,
             };
-            let sub_svg =
-                render_to_svg_with_color_syntax(&slice_list, &svg_opts, SvgColorSyntax::Rgb);
+            let sub_svg = render_display_list_svg_with_fallback_font(
+                &slice_list,
+                &svg_opts,
+                &fallback_family_stack,
+                400,
+            );
             let parsed = usvg::Tree::from_str(&sub_svg, &usvg_opts)
                 .map_err(|e| Error::InvalidLayout(format!("reflect svg parse: {e}")))?;
             collect_mirrored_group_paths(
@@ -439,6 +594,18 @@ fn collect_mirrored_group_paths(
             usvg::Node::Group(g) => {
                 collect_mirrored_group_paths(
                     g,
+                    tx,
+                    sub_w_px,
+                    scale_to_outer,
+                    origin_x,
+                    origin_y,
+                    foreground,
+                    out,
+                );
+            }
+            usvg::Node::Text(text) => {
+                collect_mirrored_group_paths(
+                    text.flattened(),
                     tx,
                     sub_w_px,
                     scale_to_outer,
@@ -542,6 +709,36 @@ pub(crate) fn splice_reflected_svgs(
     font_size_pt: f64,
     padding_pt: f64,
 ) -> Option<String> {
+    splice_reflected_svgs_with_fallback_font(
+        outer_svg,
+        specs,
+        anchors,
+        alt_anchors,
+        base_options,
+        default_ink,
+        fallback,
+        font_size_pt,
+        padding_pt,
+        None,
+    )
+}
+
+/// Like [`splice_reflected_svgs`], optionally binding non-KaTeX fallback glyphs
+/// inside reflected sub-expressions to an explicit `(font_family_stack, weight)`
+/// so `resvg` renders them exclusively from the caller's frozen `fontdb`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn splice_reflected_svgs_with_fallback_font(
+    outer_svg: String,
+    specs: &[ReflectSpec],
+    anchors: &[ReflectAnchor],
+    alt_anchors: &[ReflectAnchor],
+    base_options: &LayoutOptions,
+    default_ink: [f32; 4],
+    fallback: Option<&Arc<HashMap<char, FallbackGlyphMetrics>>>,
+    font_size_pt: f64,
+    padding_pt: f64,
+    fallback_font: Option<(&str, u16)>,
+) -> Option<String> {
     if specs.is_empty() || anchors.is_empty() {
         return Some(outer_svg);
     }
@@ -595,7 +792,11 @@ pub(crate) fn splice_reflected_svgs(
             padding: 0.0,
             ..Default::default()
         };
-        let sub_svg = render_to_svg_with_color_syntax(&sub_list, &sub_opts, SvgColorSyntax::Rgb);
+        let sub_svg = if let Some((family, weight)) = fallback_font {
+            render_display_list_svg_with_fallback_font(&sub_list, &sub_opts, family, weight)
+        } else {
+            render_to_svg_with_color_syntax(&sub_list, &sub_opts, SvgColorSyntax::Rgb)
+        };
         let raw_body = extract_svg_inner_body(&sub_svg)?;
         // Namespace any `<defs>` glyph IDs inside `raw_body` so they never collide with `outer_svg`.
         let pfx = format!("rf{}_", anchor.id);

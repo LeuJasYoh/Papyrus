@@ -545,6 +545,243 @@ fn offscreen_mermaid_and_math_reuse_m1_fontdb_and_m4_colors() {
 }
 
 #[test]
+fn svg_outline_paths_produces_real_vector_paths_and_renders_with_empty_fontdb() {
+    let catalog = Catalog::default();
+    let isolated_fonts = Arc::new(FrozenFontBundle::from_catalog(
+        &repo_root(),
+        &catalog,
+        &["wenkai.regular".to_owned(), "jb.regular".to_owned()],
+        1,
+        false,
+    ));
+    let theme = vellum_theme_snapshot(false, &isolated_fonts);
+    let mut outline_ctx =
+        OffscreenContext::from_theme_and_fonts(&theme, &isolated_fonts, 2.0, None, false);
+    outline_ctx.svg_delivery = OffscreenSvgDelivery::OutlinePaths;
+
+    let src_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="460" height="110" viewBox="0 0 460 110">
+        <title>路径化真实验证</title>
+        <desc>中文文楷与等宽字形转路径后无字体依赖</desc>
+        <rect x="6" y="6" width="448" height="98" rx="8" fill="#F3EFE6" fill-opacity="0.92" stroke="#6D675D" stroke-width="1.5"/>
+        <text x="20" y="50" font-family="LXGW WenKai" font-size="28" fill="#2A2723">霞墨微藏</text>
+        <text x="20" y="84" font-family="JetBrains Mono" font-size="18" fill="#2D5F7E" fill-opacity="0.85">OutlinePaths 100%</text>
+    </svg>"##;
+
+    let (outlined, diags) = vector::deliver_standalone_svg(src_svg.as_bytes(), &outline_ctx)
+        .expect("outline delivery succeeds");
+    assert!(
+        !outlined.contains("<text"),
+        "outlined SVG must contain zero <text> elements: {outlined}"
+    );
+    assert!(outlined.contains("<path "));
+    assert!(outlined.contains("<title>路径化真实验证</title>"));
+    assert!(outlined.contains("<desc>中文文楷与等宽字形转路径后无字体依赖</desc>"));
+    assert!(outlined.contains("viewBox=\"0 0 460 110\""));
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == "svg_outline_paths_selection")
+    );
+
+    // Re-rasterize the outlined SVG inside a COMPLETELY EMPTY fontdb: glyphs must still draw!
+    let empty_fonts = Arc::new(FrozenFontBundle::from_assets(
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        9,
+        false,
+    ));
+    let empty_ctx = OffscreenContext::from_theme_and_fonts(&theme, &empty_fonts, 2.0, None, false);
+    let rendered = vector::rasterize_rgba_with_context(outlined.as_bytes(), 920, 220, &empty_ctx)
+        .expect("outlined SVG renders in empty fontdb");
+    let dark_glyph_pixels = rendered
+        .pixels()
+        .filter(|p| p[3] > 180 && p[0] < 90 && p[1] < 90 && p[2] < 90)
+        .count();
+    assert!(
+        dark_glyph_pixels > 500,
+        "outlined SVG must render real dark glyph pixels even with empty fontdb, got {dark_glyph_pixels}"
+    );
+}
+
+#[test]
+fn frozen_math_measurement_and_reflectbox_respect_fontdb_and_generation_cache() {
+    let catalog = Catalog::default();
+    let isolated_fonts = Arc::new(FrozenFontBundle::from_catalog(
+        &repo_root(),
+        &catalog,
+        &["wenkai.regular".to_owned()],
+        10,
+        false,
+    ));
+    let theme = vellum_theme_snapshot(false, &isolated_fonts);
+    let ctx_gen10 = OffscreenContext::from_theme_and_fonts(
+        &theme,
+        &isolated_fonts,
+        2.0,
+        Some([0xFA, 0xF8, 0xF3, 0xFF]),
+        false,
+    );
+    let formula = r"\text{霞墨说明}\; x^2 + \textcolor{red}{y} + \reflectbox{\text{倒影}}";
+
+    let (hits0, misses0) = rich::math_fallback_cache_stats();
+    let img_wenkai = rich::math_preview_with_context(formula, true, &ctx_gen10)
+        .expect("mixed Chinese-English-reflectbox math renders with bundled wenkai");
+    let (_hits1, misses1) = rich::math_fallback_cache_stats();
+    assert!(
+        misses1 > misses0,
+        "first render under gen10 must measure fallback CJK chars"
+    );
+
+    // Repeating with the same generation hits the keyed fallback cache.
+    let _ = rich::math_preview_with_context(formula, true, &ctx_gen10).unwrap();
+    let (hits2, misses2) = rich::math_fallback_cache_stats();
+    assert!(hits2 > hits0, "same font_hash + generation must hit cache");
+    assert_eq!(misses2, misses1);
+
+    // Bumping font_generation MUST miss cache rather than reusing stale metrics.
+    let mut ctx_gen11 = ctx_gen10.clone();
+    ctx_gen11.font_generation = 11;
+    let _ = rich::math_preview_with_context(formula, true, &ctx_gen11).unwrap();
+    let (_hits3, misses3) = rich::math_fallback_cache_stats();
+    assert!(
+        misses3 > misses2,
+        "font_generation change must invalidate fallback metrics cache"
+    );
+
+    // Isolated bundled fontdb renders significantly more dark ink than an empty fontdb control
+    // (because Chinese \text{...} and \reflectbox{\text{...}} come from bundled wenkai, not OS).
+    let empty_fonts = Arc::new(FrozenFontBundle::from_assets(
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        10,
+        false,
+    ));
+    let empty_ctx = OffscreenContext::from_theme_and_fonts(
+        &theme,
+        &empty_fonts,
+        2.0,
+        Some([0xFA, 0xF8, 0xF3, 0xFF]),
+        false,
+    );
+    let img_empty = rich::math_preview_with_context(formula, true, &empty_ctx)
+        .expect("math still produces KaTeX glyphs with empty fontdb");
+    let dark_ink = |img: &image::RgbaImage| {
+        img.pixels()
+            .filter(|p| p[3] > 180 && p[0] < 100 && p[1] < 100 && p[2] < 100)
+            .count()
+    };
+    assert!(
+        dark_ink(&img_wenkai) > dark_ink(&img_empty) + 200,
+        "bundled wenkai must draw CJK math & reflectbox glyphs without system font leak: wenkai={} empty={}",
+        dark_ink(&img_wenkai),
+        dark_ink(&img_empty)
+    );
+}
+
+#[test]
+fn strict_fonts_rejects_font_library_build_fallback_even_with_nonempty_assets() {
+    let catalog = Catalog::default();
+    let mut bundle = FrozenFontBundle::from_catalog(
+        &repo_root(),
+        &catalog,
+        &["wenkai.regular".to_owned()],
+        1,
+        false,
+    );
+    assert!(!bundle.assets.is_empty());
+    assert!(bundle.missing_asset_ids.is_empty());
+    assert!(bundle.validate(true).is_ok());
+
+    // Simulate a library-build failure fallback while raw assets remain non-empty.
+    bundle.library_fallback_error = Some("simulated face mismatch".to_owned());
+    let err = bundle
+        .validate(true)
+        .expect_err("strict mode must fail when font library fell back");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("simulated face mismatch"));
+    assert!(
+        bundle.validate(false).is_ok(),
+        "non-strict mode allows fallback"
+    );
+}
+
+#[test]
+#[ignore]
+fn export_m5a_supplement_evidence() {
+    let out_dir = repo_root()
+        .join("target")
+        .join("m5a-acceptance")
+        .join("supplement");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    let catalog = Catalog::default();
+    let isolated_fonts = Arc::new(FrozenFontBundle::from_catalog(
+        &repo_root(),
+        &catalog,
+        &["wenkai.regular".to_owned(), "jb.regular".to_owned()],
+        1,
+        false,
+    ));
+    let theme = vellum_theme_snapshot(false, &isolated_fonts);
+    let mut outline_ctx = OffscreenContext::from_theme_and_fonts(
+        &theme,
+        &isolated_fonts,
+        2.0,
+        Some([0xFA, 0xF8, 0xF3, 0xFF]),
+        false,
+    );
+    outline_ctx.svg_delivery = OffscreenSvgDelivery::OutlinePaths;
+
+    let src_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="540" height="120" viewBox="0 0 540 120">
+        <title>M5a 补充收尾 · 字形路径化对比</title>
+        <desc>路径化前后 SVG 与空系统字体库渲染对比</desc>
+        <rect x="8" y="8" width="524" height="104" rx="8" fill="#F3EFE6" stroke="#6D675D" stroke-width="1.5"/>
+        <text x="24" y="54" font-family="LXGW WenKai" font-size="28" fill="#2A2723">霞墨微藏 · 矢量字形路径化</text>
+        <text x="24" y="92" font-family="JetBrains Mono" font-size="18" fill="#2D5F7E" fill-opacity="0.88">OutlinePaths -> zero &lt;text&gt; nodes</text>
+    </svg>"##;
+    let (outlined_svg, _) =
+        vector::deliver_standalone_svg(src_svg.as_bytes(), &outline_ctx).unwrap();
+
+    fs::write(out_dir.join("before_text.svg"), src_svg.as_bytes()).unwrap();
+    fs::write(out_dir.join("after_outlined.svg"), outlined_svg.as_bytes()).unwrap();
+
+    let empty_fonts = Arc::new(FrozenFontBundle::from_assets(
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        1,
+        false,
+    ));
+    let empty_ctx = OffscreenContext::from_theme_and_fonts(
+        &theme,
+        &empty_fonts,
+        2.0,
+        Some([0xFA, 0xF8, 0xF3, 0xFF]),
+        false,
+    );
+    vector::rasterize_rgba_with_context(src_svg.as_bytes(), 1080, 240, &outline_ctx)
+        .unwrap()
+        .save(out_dir.join("before_rendered_with_wenkai.png"))
+        .unwrap();
+    vector::rasterize_rgba_with_context(outlined_svg.as_bytes(), 1080, 240, &empty_ctx)
+        .unwrap()
+        .save(out_dir.join("after_outlined_empty_fontdb.png"))
+        .unwrap();
+
+    let math_mixed = rich::math_preview_with_context(
+        r"\text{霞墨公式：}\; E = mc^2 + \textcolor{red}{\alpha} + \reflectbox{\text{倒影}}",
+        true,
+        &outline_ctx,
+    )
+    .unwrap();
+    math_mixed
+        .save(out_dir.join("math_cjk_reflectbox_isolated_wenkai.png"))
+        .unwrap();
+}
+
+#[test]
 #[ignore]
 fn export_m5a_acceptance_bundle() {
     let out_dir = repo_root()

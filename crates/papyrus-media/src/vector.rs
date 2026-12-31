@@ -191,31 +191,715 @@ pub fn rasterize_rgba_with_context(
     Ok(img)
 }
 
-/// Audit a standalone SVG for offline delivery under `ctx`, preserving `<title>` / `<desc>`
-/// metadata and reporting diagnostics when `OutlinePaths` delivery is requested.
+/// Audit and prepare a standalone SVG for offline delivery under `ctx`.
+///
+/// - When [`OffscreenSvgDelivery::OutlinePaths`] is requested, converts the parsed
+///   `usvg::Tree` into a standalone `<svg>` whose `<text>` nodes are flattened into
+///   real `<path>` glyph outlines while preserving `<title>` / `<desc>`, geometry,
+///   gradients, clip-paths, transforms, opacities, and stroke/fill styles, then
+///   re-audits the emitted SVG through the full safety envelope.
+/// - When [`OffscreenSvgDelivery::AuthorizedEmbed`] is requested, keeps `<text>`
+///   referencing authorized font family names without claiming font binaries are
+///   embedded, and enforces `ctx.strict_fonts` against `ctx.fontdb`.
 pub fn deliver_standalone_svg(
     bytes: &[u8],
     ctx: &OffscreenContext,
 ) -> io::Result<(String, Vec<ExportDiagnostic>)> {
     let options = safe_options_with_fontdb(ctx.fontdb.clone(), &ctx.default_font_family);
-    prepare_with_options(bytes, 4096, 4096, options, |doc, _tree, _scale| {
+    prepare_with_options(bytes, 4096, 4096, options, |doc, tree, _scale| {
         let mut diagnostics = Vec::new();
-        let text = std::str::from_utf8(bytes)
-            .map_err(|_| invalid_input("SVG must be UTF-8 text"))?
-            .to_owned();
-        let has_text = doc
-            .descendants()
-            .any(|n| n.is_element() && n.tag_name().name() == "text");
-        if has_text && ctx.svg_delivery == OffscreenSvgDelivery::OutlinePaths {
-            diagnostics.push(ExportDiagnostic {
-                code: "svg_outline_paths_selection",
-                severity: ExportDiagnosticSeverity::Info,
-                message: "SVG 文本已标记为字形路径化交付；<title>/<desc> 已保留，文字将不可选中"
-                    .to_owned(),
-            });
+        let (has_text_element, has_non_whitespace_text) = doc_text_stats(doc);
+
+        match ctx.svg_delivery {
+            OffscreenSvgDelivery::OutlinePaths => {
+                let (outlined, outlined_text_paths) = serialize_outlined_svg(doc, tree);
+                if has_non_whitespace_text && outlined_text_paths == 0 {
+                    if ctx.strict_fonts {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "严格字体模式中止 SVG 字形路径化：当前字体库无法解析文本字形轮廓",
+                        ));
+                    }
+                    diagnostics.push(ExportDiagnostic {
+                        code: "svg_outline_missing_glyphs",
+                        severity: ExportDiagnosticSeverity::Warning,
+                        message:
+                            "SVG 包含非空 <text>，但当前字体库未能生成任何字形轮廓路径（可能缺少对应字体）"
+                                .to_owned(),
+                    });
+                } else if has_text_element && outlined_text_paths > 0 {
+                    if ctx.strict_fonts && tree_has_unrendered_non_whitespace_text(tree) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "严格字体模式中止 SVG 字形路径化：部分 <text> 在当前字体库中缺少字形轮廓",
+                        ));
+                    }
+                    diagnostics.push(ExportDiagnostic {
+                        code: "svg_outline_paths_selection",
+                        severity: ExportDiagnosticSeverity::Info,
+                        message:
+                            "SVG 文本已转换为矢量字形路径（<path>）；<title>/<desc> 已保留，文字将不可选中"
+                                .to_owned(),
+                    });
+                }
+
+                // Re-audit the emitted outlined SVG with an empty fontdb to prove
+                // it satisfies the full DTD/element/CSS/tree safety envelope and
+                // requires no external resources or fonts.
+                let verify_opts = safe_options_with_fontdb(
+                    Arc::new(usvg::fontdb::Database::new()),
+                    &ctx.default_font_family,
+                );
+                prepare_with_options(outlined.as_bytes(), 4096, 4096, verify_opts, |_, _, _| {
+                    Ok(())
+                })?;
+
+                Ok((outlined, diagnostics))
+            }
+            OffscreenSvgDelivery::AuthorizedEmbed => {
+                let text = std::str::from_utf8(bytes)
+                    .map_err(|_| invalid_input("SVG must be UTF-8 text"))?
+                    .to_owned();
+                if has_text_element {
+                    if ctx.strict_fonts
+                        && has_non_whitespace_text
+                        && (count_text_outline_paths(tree) == 0
+                            || tree_has_unrendered_non_whitespace_text(tree))
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "严格字体模式中止 SVG 交付：当前字体库无法解析部分或全部 <text> 字形",
+                        ));
+                    }
+                    diagnostics.push(ExportDiagnostic {
+                        code: "svg_authorized_family_reference",
+                        severity: ExportDiagnosticSeverity::Info,
+                        message:
+                            "独立 SVG 保留 <text> 并仅引用已授权字体族名，未内嵌原始字体二进制文件"
+                                .to_owned(),
+                    });
+                }
+                Ok((text, diagnostics))
+            }
         }
-        Ok((text, diagnostics))
     })
+}
+
+fn doc_text_stats(doc: &roxmltree::Document) -> (bool, bool) {
+    let mut has_text_element = false;
+    let mut has_non_whitespace_text = false;
+    for node in doc.descendants() {
+        if node.is_element() && node.tag_name().name() == "text" {
+            has_text_element = true;
+            if node
+                .descendants()
+                .filter(|d| d.is_text())
+                .filter_map(|d| d.text())
+                .any(|t| !t.trim().is_empty())
+            {
+                has_non_whitespace_text = true;
+            }
+        }
+    }
+    (has_text_element, has_non_whitespace_text)
+}
+
+fn count_visible_paths_in_group(group: &usvg::Group) -> usize {
+    let mut count = 0usize;
+    for child in group.children() {
+        match child {
+            usvg::Node::Path(path) => {
+                if path.is_visible() && path.data().segments().next().is_some() {
+                    count += 1;
+                }
+            }
+            usvg::Node::Group(sub) => {
+                count += count_visible_paths_in_group(sub);
+            }
+            usvg::Node::Text(text) => {
+                count += count_visible_paths_in_group(text.flattened());
+            }
+            usvg::Node::Image(_) => {}
+        }
+    }
+    count
+}
+
+fn count_text_outline_paths(tree: &usvg::Tree) -> usize {
+    fn walk(group: &usvg::Group) -> usize {
+        let mut count = 0usize;
+        for child in group.children() {
+            match child {
+                usvg::Node::Text(text) => {
+                    count += count_visible_paths_in_group(text.flattened());
+                }
+                usvg::Node::Group(sub) => {
+                    count += walk(sub);
+                }
+                usvg::Node::Path(_) | usvg::Node::Image(_) => {}
+            }
+        }
+        count
+    }
+    walk(tree.root())
+}
+
+fn tree_has_unrendered_non_whitespace_text(tree: &usvg::Tree) -> bool {
+    fn walk(group: &usvg::Group) -> bool {
+        for child in group.children() {
+            match child {
+                usvg::Node::Text(text) => {
+                    let has_non_ws = text.chunks().iter().any(|c| !c.text().trim().is_empty());
+                    if has_non_ws && count_visible_paths_in_group(text.flattened()) == 0 {
+                        return true;
+                    }
+                }
+                usvg::Node::Group(sub) => {
+                    if walk(sub) {
+                        return true;
+                    }
+                }
+                usvg::Node::Path(_) | usvg::Node::Image(_) => {}
+            }
+        }
+        false
+    }
+    walk(tree.root())
+}
+
+#[derive(Default)]
+struct SvgDefsRegistry {
+    linear_ids: HashMap<usize, String>,
+    radial_ids: HashMap<usize, String>,
+    clip_ids: HashMap<usize, String>,
+    defs_buf: String,
+    next_linear: usize,
+    next_radial: usize,
+    next_clip: usize,
+}
+
+impl SvgDefsRegistry {
+    fn register_linear_gradient(&mut self, lg: &Arc<usvg::LinearGradient>) -> String {
+        let key = Arc::as_ptr(lg) as usize;
+        if let Some(id) = self.linear_ids.get(&key) {
+            return id.clone();
+        }
+        let id = format!("lg{}", self.next_linear);
+        self.next_linear += 1;
+        self.linear_ids.insert(key, id.clone());
+
+        use std::fmt::Write as _;
+        let _ = write!(
+            self.defs_buf,
+            "<linearGradient id=\"{id}\" gradientUnits=\"userSpaceOnUse\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\"",
+            fmt_svg_num(lg.x1()),
+            fmt_svg_num(lg.y1()),
+            fmt_svg_num(lg.x2()),
+            fmt_svg_num(lg.y2()),
+        );
+        append_gradient_base(lg, &mut self.defs_buf);
+        self.defs_buf.push_str("</linearGradient>");
+        id
+    }
+
+    fn register_radial_gradient(&mut self, rg: &Arc<usvg::RadialGradient>) -> String {
+        let key = Arc::as_ptr(rg) as usize;
+        if let Some(id) = self.radial_ids.get(&key) {
+            return id.clone();
+        }
+        let id = format!("rg{}", self.next_radial);
+        self.next_radial += 1;
+        self.radial_ids.insert(key, id.clone());
+
+        use std::fmt::Write as _;
+        let _ = write!(
+            self.defs_buf,
+            "<radialGradient id=\"{id}\" gradientUnits=\"userSpaceOnUse\" cx=\"{}\" cy=\"{}\" r=\"{}\" fx=\"{}\" fy=\"{}\"",
+            fmt_svg_num(rg.cx()),
+            fmt_svg_num(rg.cy()),
+            fmt_svg_num(rg.r().get()),
+            fmt_svg_num(rg.fx()),
+            fmt_svg_num(rg.fy()),
+        );
+        append_gradient_base(rg, &mut self.defs_buf);
+        self.defs_buf.push_str("</radialGradient>");
+        id
+    }
+
+    fn register_clip_path(&mut self, clip: &usvg::ClipPath) -> String {
+        let key = clip as *const usvg::ClipPath as usize;
+        if let Some(id) = self.clip_ids.get(&key) {
+            return id.clone();
+        }
+        let id = format!("cp{}", self.next_clip);
+        self.next_clip += 1;
+        self.clip_ids.insert(key, id.clone());
+
+        let nested_id = clip
+            .clip_path()
+            .map(|nested| self.register_clip_path(nested));
+        let mut inner = String::new();
+        for child in clip.root().children() {
+            write_svg_node(child, true, self, &mut inner, None);
+        }
+
+        use std::fmt::Write as _;
+        let _ = write!(self.defs_buf, "<clipPath id=\"{id}\"");
+        if !clip.transform().is_identity() {
+            append_transform_attr("transform", clip.transform(), &mut self.defs_buf);
+        }
+        if let Some(nested) = nested_id {
+            let _ = write!(self.defs_buf, " clip-path=\"url(#{nested})\"");
+        }
+        self.defs_buf.push('>');
+        self.defs_buf.push_str(&inner);
+        self.defs_buf.push_str("</clipPath>");
+        id
+    }
+}
+
+fn append_gradient_base(base: &usvg::BaseGradient, out: &mut String) {
+    use std::fmt::Write as _;
+    if !base.transform().is_identity() {
+        append_transform_attr("gradientTransform", base.transform(), out);
+    }
+    match base.spread_method() {
+        usvg::SpreadMethod::Pad => {}
+        usvg::SpreadMethod::Reflect => out.push_str(" spreadMethod=\"reflect\""),
+        usvg::SpreadMethod::Repeat => out.push_str(" spreadMethod=\"repeat\""),
+    }
+    out.push('>');
+    for stop in base.stops() {
+        let c = stop.color();
+        let _ = write!(
+            out,
+            "<stop offset=\"{}\" stop-color=\"#{:02x}{:02x}{:02x}\"",
+            fmt_svg_num(stop.offset().get()),
+            c.red,
+            c.green,
+            c.blue,
+        );
+        if stop.opacity().get() < 1.0 {
+            let _ = write!(
+                out,
+                " stop-opacity=\"{}\"",
+                fmt_svg_num(stop.opacity().get())
+            );
+        }
+        out.push_str("/>");
+    }
+}
+
+fn serialize_outlined_svg(doc: &roxmltree::Document, tree: &usvg::Tree) -> (String, usize) {
+    let mut defs = SvgDefsRegistry::default();
+    let mut body = String::new();
+    let mut outlined_text_paths = 0usize;
+
+    let root = tree.root();
+    let root_needs_group =
+        !root.transform().is_identity() || root.opacity().get() < 1.0 || root.clip_path().is_some();
+    if root_needs_group {
+        write_svg_group(
+            root,
+            false,
+            &mut defs,
+            &mut body,
+            Some(&mut outlined_text_paths),
+            false,
+        );
+    } else {
+        for child in root.children() {
+            write_svg_node(
+                child,
+                false,
+                &mut defs,
+                &mut body,
+                Some(&mut outlined_text_paths),
+            );
+        }
+    }
+
+    let size = tree.size();
+    let w = fmt_svg_num(size.width());
+    let h = fmt_svg_num(size.height());
+    let mut out = String::with_capacity(body.len() + defs.defs_buf.len() + 256);
+    use std::fmt::Write as _;
+    let _ = write!(
+        out,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\">"
+    );
+    append_metadata(doc, &mut out);
+    if !defs.defs_buf.is_empty() {
+        out.push_str("<defs>");
+        out.push_str(&defs.defs_buf);
+        out.push_str("</defs>");
+    }
+    out.push_str(&body);
+    out.push_str("</svg>");
+    (out, outlined_text_paths)
+}
+
+fn append_metadata(doc: &roxmltree::Document, out: &mut String) {
+    for child in doc.root_element().children() {
+        if !child.is_element() {
+            continue;
+        }
+        let tag = child.tag_name().name();
+        if tag == "title" || tag == "desc" {
+            let mut content = String::new();
+            for desc in child.descendants() {
+                if desc.is_text()
+                    && let Some(t) = desc.text()
+                {
+                    content.push_str(t);
+                }
+            }
+            out.push('<');
+            out.push_str(tag);
+            out.push('>');
+            push_xml_escaped(&content, out);
+            out.push_str("</");
+            out.push_str(tag);
+            out.push('>');
+        }
+    }
+}
+
+fn write_svg_group(
+    group: &usvg::Group,
+    is_clip_path: bool,
+    defs: &mut SvgDefsRegistry,
+    out: &mut String,
+    mut text_path_counter: Option<&mut usize>,
+    inside_text_outline: bool,
+) {
+    if group.children().is_empty() {
+        return;
+    }
+    let clip_id = group.clip_path().map(|c| defs.register_clip_path(c));
+    let has_attrs = !group.transform().is_identity()
+        || (!is_clip_path && group.opacity().get() < 1.0)
+        || clip_id.is_some();
+
+    if has_attrs {
+        out.push_str("<g");
+        if !group.transform().is_identity() {
+            append_transform_attr("transform", group.transform(), out);
+        }
+        if !is_clip_path && group.opacity().get() < 1.0 {
+            use std::fmt::Write as _;
+            let _ = write!(out, " opacity=\"{}\"", fmt_svg_num(group.opacity().get()));
+        }
+        if let Some(ref id) = clip_id {
+            use std::fmt::Write as _;
+            let _ = write!(out, " clip-path=\"url(#{id})\"");
+        }
+        out.push('>');
+    }
+
+    for child in group.children() {
+        if inside_text_outline {
+            write_svg_text_outline_node(
+                child,
+                is_clip_path,
+                defs,
+                out,
+                text_path_counter.as_deref_mut(),
+            );
+        } else {
+            write_svg_node(
+                child,
+                is_clip_path,
+                defs,
+                out,
+                text_path_counter.as_deref_mut(),
+            );
+        }
+    }
+
+    if has_attrs {
+        out.push_str("</g>");
+    }
+}
+
+fn write_svg_node(
+    node: &usvg::Node,
+    is_clip_path: bool,
+    defs: &mut SvgDefsRegistry,
+    out: &mut String,
+    text_path_counter: Option<&mut usize>,
+) {
+    match node {
+        usvg::Node::Group(group) => {
+            write_svg_group(group, is_clip_path, defs, out, text_path_counter, false);
+        }
+        usvg::Node::Path(path) => {
+            write_svg_path(path, is_clip_path, defs, out, None);
+        }
+        usvg::Node::Text(text) => {
+            write_svg_group(
+                text.flattened(),
+                is_clip_path,
+                defs,
+                out,
+                text_path_counter,
+                true,
+            );
+        }
+        usvg::Node::Image(_) => {}
+    }
+}
+
+fn write_svg_text_outline_node(
+    node: &usvg::Node,
+    is_clip_path: bool,
+    defs: &mut SvgDefsRegistry,
+    out: &mut String,
+    text_path_counter: Option<&mut usize>,
+) {
+    match node {
+        usvg::Node::Group(group) => {
+            write_svg_group(group, is_clip_path, defs, out, text_path_counter, true);
+        }
+        usvg::Node::Path(path) => {
+            write_svg_path(path, is_clip_path, defs, out, text_path_counter);
+        }
+        usvg::Node::Text(text) => {
+            write_svg_group(
+                text.flattened(),
+                is_clip_path,
+                defs,
+                out,
+                text_path_counter,
+                true,
+            );
+        }
+        usvg::Node::Image(_) => {}
+    }
+}
+
+fn write_svg_path(
+    path: &usvg::Path,
+    is_clip_path: bool,
+    defs: &mut SvgDefsRegistry,
+    out: &mut String,
+    text_path_counter: Option<&mut usize>,
+) {
+    let d = format_path_data(path.data());
+    if d.is_empty() {
+        return;
+    }
+
+    if path.is_visible()
+        && let Some(counter) = text_path_counter
+    {
+        *counter += 1;
+    }
+
+    use std::fmt::Write as _;
+    let _ = write!(out, "<path d=\"{d}\"");
+
+    if is_clip_path {
+        if path
+            .fill()
+            .is_some_and(|f| f.rule() == usvg::FillRule::EvenOdd)
+        {
+            out.push_str(" clip-rule=\"evenodd\"");
+        }
+    } else {
+        if let Some(fill) = path.fill() {
+            append_paint_attr("fill", fill.paint(), defs, out);
+            if fill.opacity().get() < 1.0 {
+                let _ = write!(
+                    out,
+                    " fill-opacity=\"{}\"",
+                    fmt_svg_num(fill.opacity().get())
+                );
+            }
+            if fill.rule() == usvg::FillRule::EvenOdd {
+                out.push_str(" fill-rule=\"evenodd\"");
+            }
+        } else {
+            out.push_str(" fill=\"none\"");
+        }
+
+        if let Some(stroke) = path.stroke() {
+            append_paint_attr("stroke", stroke.paint(), defs, out);
+            if stroke.opacity().get() < 1.0 {
+                let _ = write!(
+                    out,
+                    " stroke-opacity=\"{}\"",
+                    fmt_svg_num(stroke.opacity().get())
+                );
+            }
+            let _ = write!(
+                out,
+                " stroke-width=\"{}\"",
+                fmt_svg_num(stroke.width().get())
+            );
+            match stroke.linecap() {
+                usvg::LineCap::Butt => {}
+                usvg::LineCap::Round => out.push_str(" stroke-linecap=\"round\""),
+                usvg::LineCap::Square => out.push_str(" stroke-linecap=\"square\""),
+            }
+            match stroke.linejoin() {
+                usvg::LineJoin::Miter => {}
+                usvg::LineJoin::MiterClip => out.push_str(" stroke-linejoin=\"miter-clip\""),
+                usvg::LineJoin::Round => out.push_str(" stroke-linejoin=\"round\""),
+                usvg::LineJoin::Bevel => out.push_str(" stroke-linejoin=\"bevel\""),
+            }
+            if (stroke.miterlimit().get() - 4.0).abs() > 1e-4 {
+                let _ = write!(
+                    out,
+                    " stroke-miterlimit=\"{}\"",
+                    fmt_svg_num(stroke.miterlimit().get())
+                );
+            }
+            if let Some(dashes) = stroke.dasharray()
+                && !dashes.is_empty()
+            {
+                out.push_str(" stroke-dasharray=\"");
+                for (i, dash) in dashes.iter().enumerate() {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    out.push_str(&fmt_svg_num(*dash));
+                }
+                out.push('"');
+            }
+            if stroke.dashoffset().abs() > 1e-4 {
+                let _ = write!(
+                    out,
+                    " stroke-dashoffset=\"{}\"",
+                    fmt_svg_num(stroke.dashoffset())
+                );
+            }
+        }
+
+        if path.paint_order() == usvg::PaintOrder::StrokeAndFill {
+            out.push_str(" paint-order=\"stroke\"");
+        }
+        if !path.is_visible() {
+            out.push_str(" visibility=\"hidden\"");
+        }
+    }
+
+    out.push_str("/>");
+}
+
+fn append_paint_attr(
+    attr: &str,
+    paint: &usvg::Paint,
+    defs: &mut SvgDefsRegistry,
+    out: &mut String,
+) {
+    use std::fmt::Write as _;
+    match paint {
+        usvg::Paint::Color(c) => {
+            let _ = write!(
+                out,
+                " {attr}=\"#{:02x}{:02x}{:02x}\"",
+                c.red, c.green, c.blue
+            );
+        }
+        usvg::Paint::LinearGradient(lg) => {
+            let id = defs.register_linear_gradient(lg);
+            let _ = write!(out, " {attr}=\"url(#{id})\"");
+        }
+        usvg::Paint::RadialGradient(rg) => {
+            let id = defs.register_radial_gradient(rg);
+            let _ = write!(out, " {attr}=\"url(#{id})\"");
+        }
+        usvg::Paint::Pattern(_) => {
+            let _ = write!(out, " {attr}=\"none\"");
+        }
+    }
+}
+
+fn append_transform_attr(attr: &str, ts: Transform, out: &mut String) {
+    use std::fmt::Write as _;
+    let _ = write!(
+        out,
+        " {attr}=\"matrix({} {} {} {} {} {})\"",
+        fmt_svg_num(ts.sx),
+        fmt_svg_num(ts.ky),
+        fmt_svg_num(ts.kx),
+        fmt_svg_num(ts.sy),
+        fmt_svg_num(ts.tx),
+        fmt_svg_num(ts.ty),
+    );
+}
+
+fn format_path_data(path: &usvg::tiny_skia_path::Path) -> String {
+    use std::fmt::Write as _;
+    use usvg::tiny_skia_path::PathSegment;
+
+    let mut d = String::new();
+    for seg in path.segments() {
+        if !d.is_empty() {
+            d.push(' ');
+        }
+        match seg {
+            PathSegment::MoveTo(p) => {
+                let _ = write!(d, "M{} {}", fmt_svg_num(p.x), fmt_svg_num(p.y));
+            }
+            PathSegment::LineTo(p) => {
+                let _ = write!(d, "L{} {}", fmt_svg_num(p.x), fmt_svg_num(p.y));
+            }
+            PathSegment::QuadTo(p1, p) => {
+                let _ = write!(
+                    d,
+                    "Q{} {} {} {}",
+                    fmt_svg_num(p1.x),
+                    fmt_svg_num(p1.y),
+                    fmt_svg_num(p.x),
+                    fmt_svg_num(p.y)
+                );
+            }
+            PathSegment::CubicTo(p1, p2, p) => {
+                let _ = write!(
+                    d,
+                    "C{} {} {} {} {} {}",
+                    fmt_svg_num(p1.x),
+                    fmt_svg_num(p1.y),
+                    fmt_svg_num(p2.x),
+                    fmt_svg_num(p2.y),
+                    fmt_svg_num(p.x),
+                    fmt_svg_num(p.y)
+                );
+            }
+            PathSegment::Close => {
+                d.push('Z');
+            }
+        }
+    }
+    d
+}
+
+fn fmt_svg_num(v: f32) -> String {
+    if !v.is_finite() || v.abs() < 1e-6 {
+        return "0".to_owned();
+    }
+    let s = format!("{v:.4}");
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    if trimmed == "-0" || trimmed.is_empty() {
+        "0".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn push_xml_escaped(text: &str, out: &mut String) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
 }
 
 fn prepare<T>(
@@ -1361,5 +2045,102 @@ mod tests {
         ));
         assert!(contains_external_css("@import 'evil.css';"));
         assert!(contains_external_css("background:image-set(url(a.png) 1x)"));
+    }
+
+    #[test]
+    fn deliver_standalone_svg_outline_paths_flattens_text_and_renders_with_empty_fontdb() {
+        let source = r##"<svg xmlns="http://www.w3.org/2000/svg" width="240" height="80" viewBox="0 0 240 80">
+            <title>Outline &amp; Metadata</title>
+            <desc>Preserved &lt;desc&gt; text</desc>
+            <rect x="4" y="4" width="232" height="72" fill="#f5f0e6" fill-opacity="0.8" stroke="#224466" stroke-width="2" stroke-opacity="0.9"/>
+            <text x="20" y="52" font-size="28" fill="#1a1a1a">Papyrus</text>
+        </svg>"##;
+
+        let mut ctx = OffscreenContext::fallback(false);
+        ctx.svg_delivery = OffscreenSvgDelivery::OutlinePaths;
+
+        let (outlined, diags) =
+            deliver_standalone_svg(source.as_bytes(), &ctx).expect("outline svg delivery");
+
+        assert!(
+            !outlined.contains("<text"),
+            "outlined SVG must contain zero <text> elements: {outlined}"
+        );
+        assert!(
+            outlined.contains("<path d=\""),
+            "outlined SVG must contain <path d=\"...\"> outlines: {outlined}"
+        );
+        assert!(outlined.contains("<title>Outline &amp; Metadata</title>"));
+        assert!(outlined.contains("<desc>Preserved &lt;desc&gt; text</desc>"));
+        assert!(outlined.contains("width=\"240\""));
+        assert!(outlined.contains("height=\"80\""));
+        assert!(outlined.contains("viewBox=\"0 0 240 80\""));
+        assert!(outlined.contains("fill=\"#f5f0e6\""));
+        assert!(outlined.contains("fill-opacity=\"0.8\""));
+        assert!(outlined.contains("stroke=\"#224466\""));
+        assert!(outlined.contains("stroke-width=\"2\""));
+        assert!(outlined.contains("stroke-opacity=\"0.9\""));
+        assert!(diags.iter().any(|d| d.code == "svg_outline_paths_selection"
+            && d.severity == ExportDiagnosticSeverity::Info));
+
+        // Re-rasterizing with a completely empty fontdb must pass security audit
+        // and still produce visible ink from the outlined glyph paths.
+        let mut empty_ctx = OffscreenContext::fallback(false);
+        empty_ctx.fontdb = Arc::new(usvg::fontdb::Database::new());
+        empty_ctx.has_custom_fontdb = true;
+        let rendered = rasterize_with_context(outlined.as_bytes(), 240, 80, &empty_ctx)
+            .expect("outlined SVG must pass rasterize_with_context audit");
+        let dark_glyph_pixels = rendered
+            .pixels()
+            .filter(|p| p[3] > 128 && p[0] < 60 && p[1] < 60 && p[2] < 60)
+            .count();
+        assert!(
+            dark_glyph_pixels > 50,
+            "outlined glyph paths must render visible dark pixels even with empty fontdb, got {dark_glyph_pixels}"
+        );
+    }
+
+    #[test]
+    fn deliver_standalone_svg_strict_fonts_rejects_missing_glyphs_in_empty_fontdb() {
+        let source = r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40">
+            <text x="10" y="28" font-size="20">MissingFont</text>
+        </svg>"##;
+
+        let mut empty_ctx = OffscreenContext::fallback(false);
+        empty_ctx.fontdb = Arc::new(usvg::fontdb::Database::new());
+        empty_ctx.has_custom_fontdb = true;
+
+        // OutlinePaths with strict_fonts = false emits warning diagnostic.
+        empty_ctx.svg_delivery = OffscreenSvgDelivery::OutlinePaths;
+        empty_ctx.strict_fonts = false;
+        let (outlined, diags) =
+            deliver_standalone_svg(source.as_bytes(), &empty_ctx).expect("non-strict outline");
+        assert!(!outlined.contains("<text"));
+        assert!(diags.iter().any(|d| d.code == "svg_outline_missing_glyphs"
+            && d.severity == ExportDiagnosticSeverity::Warning));
+
+        // OutlinePaths with strict_fonts = true fails cleanly with NotFound.
+        empty_ctx.strict_fonts = true;
+        let err = deliver_standalone_svg(source.as_bytes(), &empty_ctx)
+            .expect_err("strict outline must fail on missing glyphs");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        // AuthorizedEmbed with strict_fonts = true also fails cleanly with NotFound.
+        empty_ctx.svg_delivery = OffscreenSvgDelivery::AuthorizedEmbed;
+        let err = deliver_standalone_svg(source.as_bytes(), &empty_ctx)
+            .expect_err("strict authorized embed must fail on missing glyphs");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        // AuthorizedEmbed with strict_fonts = false emits honest family-reference diagnostic.
+        empty_ctx.strict_fonts = false;
+        let (delivered, diags) = deliver_standalone_svg(source.as_bytes(), &empty_ctx)
+            .expect("non-strict authorized embed");
+        assert!(delivered.contains("<text"));
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code == "svg_authorized_family_reference"
+                    && d.severity == ExportDiagnosticSeverity::Info)
+        );
     }
 }

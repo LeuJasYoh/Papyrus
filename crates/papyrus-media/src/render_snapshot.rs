@@ -573,6 +573,7 @@ pub struct FrozenFontBundle {
     pub fingerprint: [u8; 32],
     pub assets: Vec<FrozenFontAsset>,
     pub missing_asset_ids: Vec<String>,
+    pub library_fallback_error: Option<String>,
     pub diagnostics: Vec<ExportDiagnostic>,
     pub fontdb: Arc<fontdb::Database>,
     pub includes_system_fonts: bool,
@@ -584,6 +585,7 @@ impl std::fmt::Debug for FrozenFontBundle {
             .field("generation", &self.generation)
             .field("assets", &self.assets.len())
             .field("missing_asset_ids", &self.missing_asset_ids)
+            .field("library_fallback_error", &self.library_fallback_error)
             .field("includes_system_fonts", &self.includes_system_fonts)
             .finish()
     }
@@ -600,6 +602,7 @@ impl FrozenFontBundle {
             fingerprint: h.finalize().into(),
             assets: Vec::new(),
             missing_asset_ids: Vec::new(),
+            library_fallback_error: None,
             diagnostics: Vec::new(),
             fontdb: crate::shared_fontdb(),
             includes_system_fonts: true,
@@ -665,42 +668,43 @@ impl FrozenFontBundle {
             Arc::new(empty)
         };
 
-        let (fontdb, lib_fp) = match FontLibrary::with_base(&base_db, &loaded) {
-            Ok(lib) => {
-                if !include_system_fonts {
-                    let mut db = (*lib.database).clone();
-                    if let Some(first_family) =
-                        loaded.iter().find_map(|a| a.entry.family.as_deref())
-                    {
-                        db.set_sans_serif_family(first_family);
-                        db.set_serif_family(first_family);
+        let (fontdb, lib_fp, library_fallback_error) =
+            match FontLibrary::with_base(&base_db, &loaded) {
+                Ok(lib) => {
+                    if !include_system_fonts {
+                        let mut db = (*lib.database).clone();
+                        if let Some(first_family) =
+                            loaded.iter().find_map(|a| a.entry.family.as_deref())
+                        {
+                            db.set_sans_serif_family(first_family);
+                            db.set_serif_family(first_family);
+                        }
+                        if let Some(mono_family) = loaded
+                            .iter()
+                            .find(|a| {
+                                a.entry
+                                    .id
+                                    .as_deref()
+                                    .is_some_and(|id| id.starts_with("jb."))
+                            })
+                            .and_then(|a| a.entry.family.as_deref())
+                        {
+                            db.set_monospace_family(mono_family);
+                        }
+                        (Arc::new(db), lib.fingerprint, None)
+                    } else {
+                        (lib.database, lib.fingerprint, None)
                     }
-                    if let Some(mono_family) = loaded
-                        .iter()
-                        .find(|a| {
-                            a.entry
-                                .id
-                                .as_deref()
-                                .is_some_and(|id| id.starts_with("jb."))
-                        })
-                        .and_then(|a| a.entry.family.as_deref())
-                    {
-                        db.set_monospace_family(mono_family);
-                    }
-                    (Arc::new(db), lib.fingerprint)
-                } else {
-                    (lib.database, lib.fingerprint)
                 }
-            }
-            Err(err) => {
-                diagnostics.push(ExportDiagnostic {
-                    code: "font_library_build_fallback",
-                    severity: ExportDiagnosticSeverity::Warning,
-                    message: format!("构建离线字体库失败（{err}），已回退至基础字体库"),
-                });
-                (base_db, [0u8; 32])
-            }
-        };
+                Err(err) => {
+                    diagnostics.push(ExportDiagnostic {
+                        code: "font_library_build_fallback",
+                        severity: ExportDiagnosticSeverity::Warning,
+                        message: format!("构建离线字体库失败（{err}），已回退至基础字体库"),
+                    });
+                    (base_db, [0u8; 32], Some(err))
+                }
+            };
 
         let mut assets: Vec<FrozenFontAsset> = loaded
             .iter()
@@ -712,6 +716,11 @@ impl FrozenFontBundle {
         h.update(lib_fp);
         h.update(generation.to_le_bytes());
         h.update([u8::from(include_system_fonts)]);
+        if let Some(ref err) = library_fallback_error {
+            h.update(b"lib-fallback:");
+            h.update(err.as_bytes());
+            h.update([0]);
+        }
         for a in &assets {
             h.update(a.sha256.as_bytes());
             h.update(a.face_index.to_le_bytes());
@@ -727,6 +736,7 @@ impl FrozenFontBundle {
             fingerprint: h.finalize().into(),
             assets,
             missing_asset_ids,
+            library_fallback_error,
             diagnostics,
             fontdb,
             includes_system_fonts: include_system_fonts,
@@ -734,14 +744,25 @@ impl FrozenFontBundle {
     }
 
     /// Enforce strict font policy before writing any export output.
+    /// Rejects both missing font assets AND font-library build fallbacks even when
+    /// the raw asset list is non-empty.
     pub fn validate(&self, strict_fonts: bool) -> io::Result<()> {
-        if strict_fonts && !self.missing_asset_ids.is_empty() {
+        if !strict_fonts {
+            return Ok(());
+        }
+        if !self.missing_asset_ids.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!(
                     "严格字体模式中止导出：缺少所需字体资产 [{}]",
                     self.missing_asset_ids.join(", ")
                 ),
+            ));
+        }
+        if let Some(ref err) = self.library_fallback_error {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("严格字体模式中止导出：离线字体库构建失败并已回退（{err}）"),
             ));
         }
         Ok(())

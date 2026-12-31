@@ -380,6 +380,90 @@ pub fn measure_fallback_glyph_em(ch: char) -> Option<crate::math::GlyphMetrics> 
     })
 }
 
+/// Measure a single non-KaTeX character (e.g. CJK) in `em` units purely from the
+/// supplied `fontdb` without consulting global system fonts. Returns `None` when
+/// `fontdb` has no face containing `ch`.
+pub(crate) fn measure_fallback_glyph_em_with_fontdb(
+    ch: char,
+    fontdb: &resvg::usvg::fontdb::Database,
+    families: &[String],
+    weight: u16,
+) -> Option<crate::math::GlyphMetrics> {
+    use resvg::usvg::fontdb;
+
+    let measure_face = |id: fontdb::ID| -> Option<crate::math::GlyphMetrics> {
+        fontdb
+            .with_face_data(id, |data, index| {
+                let face = ttf_parser::Face::parse(data, index).ok()?;
+                let gid = face.glyph_index(ch)?;
+                if gid.0 == 0 {
+                    return None;
+                }
+                let upm = f64::from(face.units_per_em());
+                if !upm.is_finite() || upm <= 0.0 {
+                    return None;
+                }
+                let hor_advance = face.glyph_hor_advance(gid)?;
+                let width = f64::from(hor_advance) / upm;
+                let (height, depth) = if let Some(bb) = face.glyph_bounding_box(gid) {
+                    (
+                        (f64::from(bb.y_max) / upm).max(0.0),
+                        (-f64::from(bb.y_min) / upm).max(0.0),
+                    )
+                } else {
+                    (
+                        (f64::from(face.ascender()) / upm).max(0.0),
+                        (-f64::from(face.descender()) / upm).max(0.0),
+                    )
+                };
+                if !width.is_finite() || !height.is_finite() || !depth.is_finite() || width <= 0.0 {
+                    return None;
+                }
+                Some(crate::math::GlyphMetrics {
+                    width,
+                    height,
+                    depth,
+                })
+            })
+            .flatten()
+    };
+
+    let req_weight = fontdb::Weight(if weight >= 100 { weight } else { 400 });
+    let mut tried: Vec<fontdb::ID> = Vec::new();
+    for fam in families {
+        let trimmed = fam.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let query = fontdb::Query {
+            families: &[fontdb::Family::Name(trimmed)],
+            weight: req_weight,
+            ..Default::default()
+        };
+        if let Some(id) = fontdb.query(&query)
+            && !tried.contains(&id)
+        {
+            tried.push(id);
+            if let Some(metrics) = measure_face(id) {
+                return Some(metrics);
+            }
+        }
+    }
+
+    let mut remaining: Vec<(u16, fontdb::ID)> = fontdb
+        .faces()
+        .filter(|face| !tried.contains(&face.id))
+        .map(|face| (face.weight.0.abs_diff(req_weight.0), face.id))
+        .collect();
+    remaining.sort_by_key(|(diff, _)| *diff);
+    for (_, id) in remaining {
+        if let Some(metrics) = measure_face(id) {
+            return Some(metrics);
+        }
+    }
+    None
+}
+
 /// Parse, lay out at adaptive natural width with [`RenderStyle`], and render to static SVG.
 pub fn render_svg_auto_with_style(source: &str, style: &RenderStyle) -> Option<String> {
     let scene = layout_scene_auto_with_style(source, style)?;
@@ -705,5 +789,31 @@ mod tests {
         assert!(layout("").is_none());
         assert!(layout(&"A\n".repeat(40_000)).is_none());
         assert!(layout("zenuml\nA->B.call()").is_none());
+    }
+
+    #[test]
+    fn measure_fallback_glyph_em_with_fontdb_is_isolated_from_system_fonts() {
+        let empty = resvg::usvg::fontdb::Database::new();
+        assert!(
+            measure_fallback_glyph_em_with_fontdb('中', &empty, &["LXGW WenKai".to_owned()], 400)
+                .is_none(),
+            "empty fontdb must never leak system font metrics"
+        );
+
+        let wenkai_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/fonts/lxgw-wenkai/LXGWWenKai-Regular.ttf");
+        let bytes = std::fs::read(&wenkai_path).expect("read bundled LXGW WenKai");
+        let mut db = resvg::usvg::fontdb::Database::new();
+        db.load_font_data(bytes.clone());
+
+        let m = measure_fallback_glyph_em_with_fontdb('中', &db, &["LXGW WenKai".to_owned()], 400)
+            .expect("bundled WenKai must measure CJK glyph");
+        let face = ttf_parser::Face::parse(&bytes, 0).expect("parse WenKai");
+        let gid = face.glyph_index('中').expect("glyph index");
+        let upm = f64::from(face.units_per_em());
+        let expected_w = f64::from(face.glyph_hor_advance(gid).expect("advance")) / upm;
+        assert!((m.width - expected_w).abs() < 1e-6);
+        assert!(m.height > 0.0 && m.height < 2.0);
+        assert!(m.depth >= 0.0 && m.depth < 1.0);
     }
 }

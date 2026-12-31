@@ -412,22 +412,51 @@ fn convert_command(command: PathCommand) -> Result<Command, Error> {
     })
 }
 
+/// Returns `true` when `(font, char_code)` is not covered by embedded KaTeX
+/// math fonts and must be resolved via fallback text fonts (e.g. CJK).
+pub(crate) fn is_fallback_glyph(font: &str, char_code: u32) -> bool {
+    let id = ratex_font::FontId::parse(font).filter(|id| {
+        !matches!(
+            id,
+            ratex_font::FontId::CjkRegular
+                | ratex_font::FontId::CjkFallback
+                | ratex_font::FontId::EmojiFallback
+        )
+    });
+    let katex_codepoint = id.map(|id| ratex_font::katex_ttf_glyph_char(id, char_code) as u32);
+    let has_katex_glyph = id
+        .zip(katex_codepoint)
+        .is_some_and(|(id, codepoint)| katex_cmap::contains(id.as_str(), codepoint));
+    !has_katex_glyph
+}
+
 /// 每式独立捕获 unwind；输入深度另设上限，避免耗尽原生线程栈。
 pub fn layout(
     source: &str,
     style: Style,
     metrics: &HashMap<char, GlyphMetrics>,
 ) -> Result<Scene, Error> {
-    catch_unwind(AssertUnwindSafe(|| layout_inner(source, style, metrics))).unwrap_or_else(
-        |panic| {
-            let message = panic
-                .downcast_ref::<String>()
-                .cloned()
-                .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
-                .unwrap_or_else(|| "Formula engine panicked".into());
-            Err(Error::Panic(message))
-        },
-    )
+    layout_with_fontdb(source, style, metrics, crate::shared_fontdb())
+}
+
+/// Like [`layout`], resolving reflected fallback text outlines purely from `fontdb`.
+pub fn layout_with_fontdb(
+    source: &str,
+    style: Style,
+    metrics: &HashMap<char, GlyphMetrics>,
+    fontdb: Arc<resvg::usvg::fontdb::Database>,
+) -> Result<Scene, Error> {
+    catch_unwind(AssertUnwindSafe(|| {
+        layout_inner(source, style, metrics, fontdb)
+    }))
+    .unwrap_or_else(|panic| {
+        let message = panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_else(|| "Formula engine panicked".into());
+        Err(Error::Panic(message))
+    })
 }
 
 pub(crate) fn check_source(source: &str) -> Result<(), Error> {
@@ -548,16 +577,18 @@ fn layout_inner(
     source: &str,
     style: Style,
     metrics: &HashMap<char, GlyphMetrics>,
+    fontdb: Arc<resvg::usvg::fontdb::Database>,
 ) -> Result<Scene, Error> {
     let fallback = validate_and_build_fallback(metrics)?;
-    layout_with_fallback(source, style, metrics, fallback)
+    layout_with_fallback_and_fontdb(source, style, metrics, fallback, fontdb)
 }
 
-fn layout_with_fallback(
+fn layout_with_fallback_and_fontdb(
     source: &str,
     style: Style,
     metrics: &HashMap<char, GlyphMetrics>,
     fallback: Arc<HashMap<char, FallbackGlyphMetrics>>,
+    fontdb: Arc<resvg::usvg::fontdb::Database>,
 ) -> Result<Scene, Error> {
     check_source(source)?;
     let prepared = katex_ext::preprocess(source)?;
@@ -745,7 +776,7 @@ fn layout_with_fallback(
             &alt_reflect_anchors,
             &options,
             &fallback,
-            crate::shared_fontdb(),
+            fontdb,
         )?;
         items.extend(reflected);
     }
@@ -795,16 +826,35 @@ impl Engine {
     pub fn render(&mut self, source: &str, style: Style) -> Result<Arc<Scene>, Error> {
         self.render_with_macro_env(source, 0, style)
     }
+    pub fn render_with_fontdb(
+        &mut self,
+        source: &str,
+        style: Style,
+        fontdb: Arc<resvg::usvg::fontdb::Database>,
+    ) -> Result<Arc<Scene>, Error> {
+        self.render_with_macro_env_and_fontdb(source, 0, style, fontdb)
+    }
     pub fn render_with_macro_env(
         &mut self,
         source: &str,
         macro_env_hash: u64,
         style: Style,
     ) -> Result<Arc<Scene>, Error> {
-        if let Some(index) = self
-            .cache
-            .iter()
-            .position(|(s, env, t, _, _)| s == source && *env == macro_env_hash && *t == style)
+        self.render_with_macro_env_and_fontdb(source, macro_env_hash, style, crate::shared_fontdb())
+    }
+    pub fn render_with_macro_env_and_fontdb(
+        &mut self,
+        source: &str,
+        macro_env_hash: u64,
+        style: Style,
+        fontdb: Arc<resvg::usvg::fontdb::Database>,
+    ) -> Result<Arc<Scene>, Error> {
+        let uses_shared = Arc::ptr_eq(&fontdb, &crate::shared_fontdb());
+        if uses_shared
+            && let Some(index) = self
+                .cache
+                .iter()
+                .position(|(s, env, t, _, _)| s == source && *env == macro_env_hash && *t == style)
         {
             let entry = self.cache.remove(index).unwrap();
             let scene = Arc::clone(&entry.3);
@@ -821,7 +871,7 @@ impl Engine {
         };
         let scene = Arc::new(
             catch_unwind(AssertUnwindSafe(|| {
-                layout_with_fallback(source, style, &self.metrics, fallback)
+                layout_with_fallback_and_fontdb(source, style, &self.metrics, fallback, fontdb)
             }))
             .unwrap_or_else(|panic| {
                 let message = panic
@@ -832,6 +882,9 @@ impl Engine {
                 Err(Error::Panic(message))
             })?,
         );
+        if !uses_shared {
+            return Ok(scene);
+        }
         let bytes = source.len()
             + scene.items.len() * std::mem::size_of::<Item>()
             + scene.missing_metrics.len() * 4
@@ -1157,5 +1210,42 @@ mod error_tests {
                 .any(|i| matches!(i, Item::Path { color, .. } if color.foreground)),
             "mixed \\mathreflectbox must keep default tail foreground"
         );
+    }
+
+    #[test]
+    fn render_with_fontdb_reflectbox_cjk_uses_custom_fontdb_without_system_leak() {
+        let wenkai_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/fonts/lxgw-wenkai/LXGWWenKai-Regular.ttf");
+        let bytes = std::fs::read(&wenkai_path).expect("read bundled LXGW WenKai");
+        let mut db = resvg::usvg::fontdb::Database::new();
+        db.load_font_data(bytes);
+        db.set_sans_serif_family("LXGW WenKai");
+        let wenkai_db = Arc::new(db);
+        let empty_db = Arc::new(resvg::usvg::fontdb::Database::new());
+
+        let mut engine = Engine::default();
+        for expr in [r"\reflectbox{中文}", r"\reflectbox{\text{中文}}"] {
+            let scene = engine
+                .render_with_fontdb(expr, Style::Display, Arc::clone(&wenkai_db))
+                .expect("render reflected CJK with isolated WenKai fontdb");
+            assert!(
+                scene
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, Item::Path { .. })),
+                "{expr} must produce mirrored Path outlines from bundled WenKai"
+            );
+
+            let empty_scene = engine
+                .render_with_fontdb(expr, Style::Display, Arc::clone(&empty_db))
+                .expect("render reflected CJK with empty fontdb");
+            assert!(
+                empty_scene
+                    .items
+                    .iter()
+                    .all(|item| !matches!(item, Item::Path { .. })),
+                "{expr} with empty fontdb must not leak system font outlines"
+            );
+        }
     }
 }
