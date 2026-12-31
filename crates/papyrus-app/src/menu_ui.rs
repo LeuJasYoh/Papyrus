@@ -63,7 +63,7 @@ fn menu_items(group: MenuGroup) -> &'static [MenuRow] {
             },
             MenuRow::Item {
                 id: CommandId::FileOpenRecent,
-                label: "最近打开的文件 ▸",
+                label: "最近打开的文件",
                 implemented: true,
             },
             MenuRow::Item {
@@ -560,7 +560,7 @@ fn menu_item_label(
         CommandId::FileOpen => "Open…",
         CommandId::FileOpenFolder => "Open Folder…",
         CommandId::FileOpenQuickly => "Open Quickly…",
-        CommandId::FileOpenRecent => "Open Recent ▸",
+        CommandId::FileOpenRecent => "Open Recent",
         CommandId::FileReopenClosed => "Reopen Closed File",
         CommandId::FileSave => "Save",
         CommandId::FileSaveAll => "Save All",
@@ -1173,9 +1173,18 @@ impl Papyrus {
                         )
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(SharedString::from(shortcut)),
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(SharedString::from(shortcut)),
+                                )
+                                .when(id == CommandId::FileOpenRecent, |d| {
+                                    d.child(submenu_arrow())
+                                }),
                         )
                         .into_any_element()
                 }
@@ -1545,5 +1554,35 @@ impl Papyrus {
                 .child(panel)
                 .into_any_element(),
         )
+    }
+}
+
+pub(super) fn submenu_arrow() -> gpui::Div {
+    div().flex_none().child("›")
+}
+
+#[cfg(test)]
+mod recent_tests {
+    use super::*;
+    use papyrus_commands::ResolvedLang;
+    #[test]
+    fn recent_files_label_keeps_the_indicator_out_of_both_translations() {
+        let id = CommandId::FileOpenRecent;
+        let label = menu_items(MenuGroup::File)
+            .iter()
+            .find_map(|row| match row {
+                MenuRow::Item {
+                    id: cmd,
+                    label,
+                    implemented: true,
+                } if *cmd == id => Some(*label),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            menu_item_label(id, label, ResolvedLang::ZhHans),
+            "最近打开的文件"
+        );
+        assert_eq!(menu_item_label(id, label, ResolvedLang::En), "Open Recent");
     }
 }

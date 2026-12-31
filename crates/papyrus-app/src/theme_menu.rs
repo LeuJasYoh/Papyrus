@@ -16,6 +16,7 @@ pub(super) struct Navigation {
 struct Item {
     label: String,
     checked: bool,
+    paper_for: Option<String>,
     action: Option<ThemeAction>,
     children: Vec<Item>,
 }
@@ -25,14 +26,20 @@ impl Item {
         Self {
             label,
             checked,
+            paper_for: None,
             action: Some(action),
             children: vec![],
         }
     }
+    fn enabled(&self, current: &str) -> bool {
+        self.paper_for.as_deref().is_none_or(|id| id == current)
+    }
+
     fn branch(label: &str, children: Vec<Item>) -> Self {
         Self {
             label: label.into(),
             checked: children.iter().any(|i| i.checked),
+            paper_for: None,
             action: None,
             children,
         }
@@ -48,7 +55,7 @@ impl Papyrus {
         let mut users = Vec::new();
         let mut vellum = Vec::new();
         const TEX_FAMILY: &str = "Papyrus TeX";
-        let mut vellum_name = String::new();
+        let mut vellum_info = None;
         for (action, title, active) in themes {
             let ThemeAction::SelectTheme(id) = &action else {
                 unreachable!()
@@ -64,7 +71,7 @@ impl Papyrus {
             } else {
                 let builtin = pack.builtin;
                 if builtin {
-                    vellum_name = title.clone();
+                    vellum_info = Some((id.clone(), title.clone()));
                 }
                 let target = if builtin { &mut vellum } else { &mut users };
                 if pack.file.modes.light.is_some() && pack.file.modes.dark.is_some() {
@@ -95,15 +102,6 @@ impl Papyrus {
                 }
             }
         }
-        for (name, items) in [
-            (TEX_FAMILY, tex),
-            (vellum_name.as_str(), vellum),
-            (msg(MsgKey::UserThemes), users),
-        ] {
-            if !items.is_empty() {
-                roots.push(Item::branch(name, items));
-            }
-        }
         // Keep the existing order in preferences, but lead with inheritance here.
         if let Some(index) = paper
             .iter()
@@ -113,17 +111,38 @@ impl Papyrus {
             inherit.1 = msg(MsgKey::PaperDefault).into();
             paper.insert(0, inherit);
         }
-        let mut sheet = Item::branch(
-            msg(MsgKey::ThemePaper),
-            paper.into_iter().map(Item::leaf).collect(),
-        );
-        sheet.checked = false;
-        roots.push(sheet);
+        // Paper commands operate on the current theme only. Keep the owner in
+        // the rendered choice so even an intervening window update is safe.
+        let append_paper = |items: &mut Vec<Item>, owner: &str| {
+            let active = self.active_theme.id == owner;
+            for (action, name, checked) in paper.iter().cloned() {
+                let label = format!("{} · {name}", msg(MsgKey::ThemePaper));
+                let mut child = Item::leaf((action, label, active && checked));
+                child.paper_for = Some(owner.to_owned());
+                items.push(child);
+            }
+        };
+        if !tex.is_empty() {
+            roots.push(Item::branch(TEX_FAMILY, tex));
+        }
+        if let Some((id, name)) = vellum_info {
+            append_paper(&mut vellum, &id);
+            roots.push(Item::branch(&name, vellum));
+        }
+        if users.iter().any(|item| item.checked) {
+            append_paper(&mut users, &self.active_theme.id);
+        }
+        if !users.is_empty() {
+            roots.push(Item::branch(msg(MsgKey::UserThemes), users));
+        }
         roots.extend(tools.into_iter().map(Item::leaf));
         roots
     }
 
     fn theme_pick(&mut self, item: &Item, w: &mut Window, cx: &mut Context<Self>) {
+        if !item.enabled(&self.active_theme.id) {
+            return;
+        }
         if let Some(action) = &item.action {
             self.close_menus(cx);
             self.dispatch_theme(action.clone(), w, cx);
@@ -184,7 +203,12 @@ impl Papyrus {
             "escape" | "left" => self.close_menus(cx),
             "up" | "down" => {
                 let (cursor, len) = if inside {
-                    (&mut nav.child, row.children.len())
+                    let count = row
+                        .children
+                        .iter()
+                        .take_while(|i| i.enabled(&self.active_theme.id))
+                        .count();
+                    (&mut nav.child, count)
                 } else {
                     (&mut nav.parent, items.len())
                 };
@@ -227,6 +251,7 @@ impl Papyrus {
         let theme = &self.active_theme;
         let bg = rgb(theme.popover_bg.to_u32_rgb());
         let fg = rgb(theme.text_primary.to_u32_rgb());
+        let muted = rgb(theme.text_muted.to_u32_rgb());
         let border = rgb(theme.border_color.to_u32_rgb());
         let hover = rgb(theme.active_item_bg.to_u32_rgb());
         let ink = rgb(theme.active_item_fg.to_u32_rgb());
@@ -262,10 +287,13 @@ impl Papyrus {
                 .on_mouse_down(gpui::MouseButton::Left, |_, _, c| c.stop_propagation())
         };
         let render = |i: usize, item: &Item, sub: bool| {
-            let selected = if sub { state.child } else { state.parent } == Some(i);
+            let enabled = item.enabled(&self.active_theme.id);
+            let selected = enabled && (if sub { state.child } else { state.parent } == Some(i));
             let branch = !item.children.is_empty();
             let tool = matches!(item.action, Some(ThemeAction::RescanThemes));
             let label = item.label.clone();
+            let start_paper = matches!(item.action, Some(ThemeAction::ResetPaper));
+            let paper_owner = item.paper_for.clone();
             div()
                 .id((if sub { "theme-sub" } else { "theme-parent" }, i))
                 .flex()
@@ -275,14 +303,17 @@ impl Papyrus {
                 .px_2()
                 .gap_1()
                 .text_sm()
-                .cursor_pointer()
-                .text_color(fg)
+                .when(enabled, |d| d.cursor_pointer())
+                .text_color(if enabled { fg } else { muted })
                 .when(selected, |d| d.bg(hover).text_color(ink))
-                .when(tool, |d| d.border_t_1().border_color(border))
+                .when(tool || start_paper, |d| d.border_t_1().border_color(border))
                 .child(div().w(px(16.)).child(if item.checked { "✓" } else { "" }))
                 .child(div().flex_1().truncate().child(SharedString::from(label)))
-                .when(branch, |d| d.child("›"))
+                .when(branch, |d| d.child(super::menu_ui::submenu_arrow()))
                 .on_mouse_move(cx.listener(move |this, _, _, c| {
+                    if !enabled {
+                        return;
+                    }
                     let nav = &mut this.theme_menu;
                     if sub {
                         if nav.child == Some(i) {
@@ -304,6 +335,13 @@ impl Papyrus {
                     gpui::MouseButton::Left,
                     cx.listener(move |this, _, w, c| {
                         c.stop_propagation();
+                        if !enabled
+                            || paper_owner
+                                .as_ref()
+                                .is_some_and(|id| id != &this.active_theme.id)
+                        {
+                            return;
+                        }
                         let tree = this.theme_tree();
                         let nav = &mut this.theme_menu;
                         let choice = if sub {
@@ -362,7 +400,7 @@ impl Papyrus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use papyrus_config::{DocumentMode, PatternSetting};
+    use papyrus_config::DocumentMode;
     use papyrus_theme::Pattern;
 
     #[gpui::test]
@@ -408,6 +446,8 @@ mod tests {
         cx.update(|w, cx| {
             view.update(cx, |app, c| {
                 let original = app.editor.read(c).document.content_id();
+                assert!(app.theme_tree().iter().all(|root| root.paper_for.is_none()
+                    && root.children.iter().all(|item| item.children.is_empty())));
                 let modes = app
                     .theme_tree()
                     .into_iter()
@@ -447,6 +487,16 @@ mod tests {
                     let rows = app.theme_tree();
                     let branch = rows.iter().find(|r| r.label == modes.label).unwrap();
                     assert!(!branch.checked && !branch.children.iter().any(|r| r.checked));
+                    assert!(
+                        branch.children[3..]
+                            .iter()
+                            .all(|r| !r.enabled(&app.active_theme.id))
+                    );
+                    let before = app.settings.paper_overrides.clone();
+                    let old_id = app.active_theme.id.clone();
+                    app.theme_pick(&branch.children[4], w, c);
+                    assert_eq!(app.active_theme.id, old_id);
+                    assert_eq!(app.settings.paper_overrides, before);
                     app.dispatch_theme(branch.children[i].action.clone().unwrap(), w, c);
                     assert_eq!(app.settings.document_mode, mode);
                     assert_eq!(app.active_theme.id, id);
@@ -461,9 +511,25 @@ mod tests {
                     let rows = app.theme_tree();
                     let selected = rows.iter().find(|r| r.label == modes.label).unwrap();
                     assert!(selected.checked && selected.children[i].checked);
-                    assert_eq!(selected.children.iter().filter(|r| r.checked).count(), 1);
+                    assert_eq!(selected.children.len(), 7);
+                    assert_eq!(
+                        selected.children[..3].iter().filter(|r| r.checked).count(),
+                        1
+                    );
+                    assert_eq!(
+                        selected.children[3..].iter().filter(|r| r.checked).count(),
+                        1
+                    );
                     assert_eq!(rows.iter().filter(|r| r.checked).count(), 1);
-                    app.dispatch_theme(ThemeAction::Paper(PatternSetting::Ruled), w, c);
+                    for index in [4, 5, 6] {
+                        app.theme_pick(&selected.children[index], w, c);
+                        assert_eq!(app.active_theme.id, id);
+                        assert_eq!(app.settings.document_mode, mode);
+                        let menu = app.theme_tree();
+                        let variant = menu.iter().find(|r| r.label == modes.label).unwrap();
+                        assert!(variant.children[i].checked && variant.children[index].checked);
+                        assert_eq!(variant.children.iter().filter(|r| r.checked).count(), 2);
+                    }
                     app.dispatch_theme(legacy.children[0].action.clone().unwrap(), w, c);
                     assert!(!app.active_theme.is_dark);
                     assert_eq!(app.active_theme.paper.pattern, Pattern::Plain);
@@ -471,18 +537,13 @@ mod tests {
                 app.dispatch_theme(ThemeAction::SelectTheme(id.clone()), w, c);
                 assert_eq!(app.active_theme.paper.pattern, Pattern::Ruled);
                 let rows = app.theme_tree();
-                let paper = rows
-                    .iter()
-                    .find(|r| {
-                        matches!(
-                            r.children.first().and_then(|i| i.action.as_ref()),
-                            Some(ThemeAction::ResetPaper)
-                        )
-                    })
-                    .unwrap();
-                assert_eq!(paper.children.iter().filter(|r| r.checked).count(), 1);
-                assert!(paper.children.last().unwrap().checked);
-                app.dispatch_theme(paper.children[0].action.clone().unwrap(), w, c);
+                let current = rows.iter().find(|r| r.label == modes.label).unwrap();
+                let paper = &current.children[3..];
+                assert_eq!(paper.len(), 4);
+                assert_eq!(paper.iter().filter(|r| r.checked).count(), 1);
+                assert!(paper[3].checked);
+                assert!(matches!(paper[0].action, Some(ThemeAction::ResetPaper)));
+                app.theme_pick(&paper[0], w, c);
                 assert!(!app.settings.paper_overrides.contains_key(&id));
                 assert_eq!(app.editor.read(c).document.content_id(), original);
             })
