@@ -86,6 +86,26 @@ pub fn html_with_sidebar(
     Ok(document_with_toc(&title, &body, toc.as_deref()))
 }
 
+/// Export using a frozen M5a [`crate::render_snapshot::ExportContext`].
+///
+/// Validates strict font requirements before generating output. In M5a this entry
+/// point preserves existing HTML generation semantics while establishing the stable
+/// frozen contract consumed by M5b's Vellum CSS and offline-directory writer.
+pub fn html_with_context(ctx: &crate::render_snapshot::ExportContext) -> io::Result<String> {
+    ctx.validate()?;
+    match ctx.format {
+        crate::render_snapshot::ExportFormat::PlainHtml => {
+            html_without_styles(&ctx.source, ctx.document_path.as_deref(), &ctx.dialect)
+        }
+        _ => html_with_sidebar(
+            &ctx.source,
+            ctx.document_path.as_deref(),
+            &ctx.dialect,
+            ctx.html_include_sidebar,
+        ),
+    }
+}
+
 /// Export `source` as HTML without embedded theme styles (`HTML (without styles)`).
 pub fn html_without_styles(
     source: &str,

@@ -320,12 +320,13 @@ pub(crate) fn build_reflected_scene_items(
     alt_anchors: &[ReflectAnchor],
     base_options: &LayoutOptions,
     fallback: &Arc<HashMap<char, FallbackGlyphMetrics>>,
+    fontdb: Arc<usvg::fontdb::Database>,
 ) -> Result<Vec<Item>, Error> {
     if specs.is_empty() || anchors.is_empty() {
         return Ok(Vec::new());
     }
     let usvg_opts = usvg::Options {
-        fontdb: crate::shared_fontdb(),
+        fontdb,
         ..usvg::Options::default()
     };
     let mut out_items = Vec::new();

@@ -211,6 +211,7 @@ impl SettingsStore {
 
         // Fast path: full struct deserializes cleanly.
         if let Ok(mut settings) = serde_json::from_value::<AppSettings>(parsed.clone()) {
+            migrate_legacy_export_settings(&parsed, &mut settings);
             settings.normalize();
             return Ok(LoadOutcome {
                 settings,
@@ -225,15 +226,15 @@ impl SettingsStore {
             _ => Map::new(),
         };
         let mut warnings = Vec::new();
-        if let Value::Object(incoming) = parsed {
+        if let Value::Object(ref incoming) = parsed {
             for (key, value) in incoming {
-                if !base.contains_key(&key) {
+                if !base.contains_key(key) {
                     continue;
                 }
                 let mut probe = base.clone();
                 probe.insert(key.clone(), value.clone());
                 if serde_json::from_value::<AppSettings>(Value::Object(probe)).is_ok() {
-                    base.insert(key, value);
+                    base.insert(key.clone(), value.clone());
                 } else {
                     warnings.push(format!("Reset invalid setting field `{key}` to default"));
                 }
@@ -242,6 +243,7 @@ impl SettingsStore {
 
         let mut settings: AppSettings =
             serde_json::from_value(Value::Object(base)).unwrap_or_else(|_| AppSettings::default());
+        migrate_legacy_export_settings(&parsed, &mut settings);
         settings.normalize();
 
         Ok(LoadOutcome {
@@ -266,6 +268,26 @@ impl SettingsStore {
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         let replace = path.exists();
         papyrus_platform::atomic_write(&path, replace, |file| file.write_all(&bytes), || Ok(()))
+    }
+}
+
+fn migrate_legacy_export_settings(raw: &Value, settings: &mut AppSettings) {
+    let Some(export_obj) = raw.get("export").and_then(Value::as_object) else {
+        return;
+    };
+    // Pre-M5a settings files did not carry `pdf_style`. Distinguish the historical
+    // default `"technical"` (which older versions always serialized) from an explicit
+    // user preset choice (such as `"classic"`), preserving the user's choice while
+    // allowing default configs to adopt theme defaults cleanly.
+    if !export_obj.contains_key("pdf_style")
+        && let Some(raw_theme) = export_obj.get("pdf_theme").and_then(Value::as_str)
+    {
+        let trimmed = raw_theme.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("technical") {
+            settings.export.pdf_style = crate::settings::ExportStyleSetting::ExistingPreset {
+                preset: trimmed.to_owned(),
+            };
+        }
     }
 }
 
@@ -486,5 +508,88 @@ mod appearance_tests {
         let previous: AppSettings =
             serde_json::from_slice(&fs::read(paths.settings_backup_file()).unwrap()).unwrap();
         assert_eq!(previous.light_theme_id, "Vellum");
+    }
+
+    #[test]
+    fn legacy_export_migration_distinguishes_default_technical_from_user_preset() {
+        use crate::{ExportStyleSetting, HtmlDeliveryMode};
+
+        let temp = tempfile::tempdir().unwrap();
+        let paths =
+            StoragePaths::from_roots(temp.path().join("roaming"), temp.path().join("local"));
+        let store = SettingsStore::new(paths.clone());
+        fs::create_dir_all(&paths.roaming_dir).unwrap();
+
+        // 1. Pre-M5a config with historical default `"pdf_theme": "technical"` migrates to ThemeDefault.
+        fs::write(
+            paths.settings_file(),
+            r#"{"export": {"pdf_paper": "A4", "pdf_theme": "technical"}}"#,
+        )
+        .unwrap();
+        let loaded = store.load().unwrap().settings;
+        assert_eq!(loaded.export.pdf_theme, "technical");
+        assert_eq!(loaded.export.pdf_style, ExportStyleSetting::ThemeDefault);
+        assert_eq!(loaded.export.html_style, ExportStyleSetting::ThemeDefault);
+        assert_eq!(loaded.export.html_delivery, HtmlDeliveryMode::SingleFile);
+        assert!(!loaded.export.html_embed_full_cjk);
+        assert!(!loaded.export.pdf_paper_pattern);
+        assert!(!loaded.export.strict_fonts);
+
+        // 2. Pre-M5a config with explicit `"pdf_theme": "classic"` preserves ExistingPreset("classic").
+        fs::write(
+            paths.settings_file(),
+            r#"{"export": {"pdf_paper": "Letter", "pdf_theme": "classic"}}"#,
+        )
+        .unwrap();
+        let loaded = store.load().unwrap().settings;
+        assert_eq!(loaded.export.pdf_theme, "classic");
+        assert_eq!(
+            loaded.export.pdf_style,
+            ExportStyleSetting::ExistingPreset {
+                preset: "classic".into()
+            }
+        );
+
+        // 3. Explicit M5a `"existing_preset": "technical"` is NOT rewritten back to ThemeDefault.
+        let mut s = AppSettings::default();
+        assert!(
+            !SettingsReducer::apply(
+                &mut s,
+                SettingsMutation::SetPdfThemePreset("technical".into()),
+            )
+            .is_empty()
+        );
+        assert!(
+            !SettingsReducer::apply(
+                &mut s,
+                SettingsMutation::SetHtmlDelivery(HtmlDeliveryMode::Directory),
+            )
+            .is_empty()
+        );
+        assert!(
+            !SettingsReducer::apply(&mut s, SettingsMutation::SetStrictFonts(true),).is_empty()
+        );
+        store.save(&s).unwrap();
+        let reloaded = store.load().unwrap().settings;
+        assert_eq!(
+            reloaded.export.pdf_style,
+            ExportStyleSetting::ExistingPreset {
+                preset: "technical".into()
+            }
+        );
+        assert_eq!(reloaded.export.html_delivery, HtmlDeliveryMode::Directory);
+        assert!(reloaded.export.strict_fonts);
+
+        // 4. Switching back to ThemeDefault while pdf_theme remains "classic" stays ThemeDefault.
+        let mut s2 = reloaded;
+        s2.export.pdf_theme = "classic".into();
+        SettingsReducer::apply(
+            &mut s2,
+            SettingsMutation::SetPdfStyle(ExportStyleSetting::ThemeDefault),
+        );
+        store.save(&s2).unwrap();
+        let reloaded2 = store.load().unwrap().settings;
+        assert_eq!(reloaded2.export.pdf_theme, "classic");
+        assert_eq!(reloaded2.export.pdf_style, ExportStyleSetting::ThemeDefault);
     }
 }

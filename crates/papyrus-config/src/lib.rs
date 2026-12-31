@@ -12,8 +12,8 @@ pub use drafts::{
 pub use reducer::{SettingsMutation, SettingsReducer, SettingsSideEffect};
 pub use session::{SessionState, SessionStore};
 pub use settings::{
-    AppSettings, DefaultLineEnding, DocumentMode, DropAction, ExportSettings, FileFilterMode,
-    HeadingStyle, ImageInsertAction, OrderedListStyle, PatternSetting, SCHEMA_VERSION,
-    SpellCheckMode, StartupAction, UiLanguage, UnorderedListStyle,
+    AppSettings, DefaultLineEnding, DocumentMode, DropAction, ExportSettings, ExportStyleSetting,
+    FileFilterMode, HeadingStyle, HtmlDeliveryMode, ImageInsertAction, OrderedListStyle,
+    PatternSetting, SCHEMA_VERSION, SpellCheckMode, StartupAction, UiLanguage, UnorderedListStyle,
 };
 pub use store::{LoadOutcome, SettingsStore, StoragePaths};

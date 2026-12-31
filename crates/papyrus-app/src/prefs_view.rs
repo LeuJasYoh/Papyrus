@@ -1371,19 +1371,37 @@ impl Papyrus {
             .flatten()
             .collect(),
             PrefCategory::Export => {
+                use papyrus_config::{ExportStyleSetting, HtmlDeliveryMode};
+
                 let paper_label = if self.settings.export.pdf_paper.eq_ignore_ascii_case("Letter") {
                     "US Letter"
                 } else {
                     "A4"
                 };
-                let pdf_theme_is_classic = matches!(
-                    papyrus_media::pdf::PdfThemeId::from_name(&self.settings.export.pdf_theme),
-                    papyrus_media::pdf::PdfThemeId::Classic
-                );
-                let pdf_theme_label = if pdf_theme_is_classic {
-                    "书卷学术（衬线 + 三线表）"
-                } else {
-                    "技术文档（无衬线 + 网格表）"
+                let pdf_style_label = match &self.settings.export.pdf_style {
+                    ExportStyleSetting::ThemeDefault => "采用主题默认（Vellum 浅色打印 / 旧主题沿用预设）",
+                    ExportStyleSetting::PrintLight => "浅色打印（当前主题浅色）",
+                    ExportStyleSetting::FollowDocument => "跟随文档明暗",
+                    ExportStyleSetting::ExistingPreset { preset } => {
+                        if matches!(
+                            papyrus_media::pdf::PdfThemeId::from_name(preset),
+                            papyrus_media::pdf::PdfThemeId::Classic
+                        ) {
+                            "书卷学术（旧预设 · 衬线 + 三线表）"
+                        } else {
+                            "技术文档（旧预设 · 无衬线 + 网格表）"
+                        }
+                    }
+                };
+                let html_style_label = match &self.settings.export.html_style {
+                    ExportStyleSetting::ThemeDefault => "采用主题默认（Vellum 跟随文档 / 旧主题沿用旧样式）",
+                    ExportStyleSetting::FollowDocument => "跟随文档主题",
+                    ExportStyleSetting::PrintLight => "浅色打印",
+                    ExportStyleSetting::ExistingPreset { .. } => "沿用旧 HTML 样式",
+                };
+                let html_delivery_label = match self.settings.export.html_delivery {
+                    HtmlDeliveryMode::SingleFile => "单文件（轻量内联）",
+                    HtmlDeliveryMode::Directory => "离线目录（HTML + 资源文件夹）",
                 };
                 [
                     make_section(
@@ -1434,7 +1452,7 @@ impl Papyrus {
                     ),
                     make_section(
                         "PDF 排版",
-                        "pdf paper a4 letter theme classic technical page number 纸张 页面大小 打印主题 页码",
+                        "pdf paper a4 letter theme classic technical page number pattern 纸张 页面大小 打印主题 纸纹 页码",
                         None,
                         vec![
                             div()
@@ -1482,26 +1500,75 @@ impl Papyrus {
                                         .text_xs()
                                         .text_color(muted)
                                         .w(px(72.))
-                                        .child("打印主题"),
+                                        .child("打印样式"),
                                 )
                                 .child(select_box(
                                     "dd-pdf-theme",
-                                    pdf_theme_label,
+                                    pdf_style_label,
                                     vec![
                                         (
-                                            "技术文档（无衬线 + 网格表）",
-                                            !pdf_theme_is_classic,
+                                            "采用主题默认（Vellum 浅色打印 / 旧主题沿用预设）",
+                                            self.settings.export.pdf_style == ExportStyleSetting::ThemeDefault,
                                             Box::new(|this, _, c| {
-                                                this.settings.export.pdf_theme = "technical".into();
+                                                this.settings.export.pdf_style = ExportStyleSetting::ThemeDefault;
                                                 this.persist_settings();
                                                 c.notify();
                                             }),
                                         ),
                                         (
-                                            "书卷学术（衬线 + 三线表）",
-                                            pdf_theme_is_classic,
+                                            "浅色打印（当前主题浅色）",
+                                            self.settings.export.pdf_style == ExportStyleSetting::PrintLight,
+                                            Box::new(|this, _, c| {
+                                                this.settings.export.pdf_style = ExportStyleSetting::PrintLight;
+                                                this.persist_settings();
+                                                c.notify();
+                                            }),
+                                        ),
+                                        (
+                                            "跟随文档明暗",
+                                            self.settings.export.pdf_style == ExportStyleSetting::FollowDocument,
+                                            Box::new(|this, _, c| {
+                                                this.settings.export.pdf_style = ExportStyleSetting::FollowDocument;
+                                                this.persist_settings();
+                                                c.notify();
+                                            }),
+                                        ),
+                                        (
+                                            "技术文档（旧预设 · 无衬线 + 网格表）",
+                                            matches!(
+                                                &self.settings.export.pdf_style,
+                                                ExportStyleSetting::ExistingPreset { preset }
+                                                    if !matches!(
+                                                        papyrus_media::pdf::PdfThemeId::from_name(preset),
+                                                        papyrus_media::pdf::PdfThemeId::Classic
+                                                    )
+                                            ),
+                                            Box::new(|this, _, c| {
+                                                this.settings.export.pdf_theme = "technical".into();
+                                                this.settings.export.pdf_style =
+                                                    ExportStyleSetting::ExistingPreset {
+                                                        preset: "technical".into(),
+                                                    };
+                                                this.persist_settings();
+                                                c.notify();
+                                            }),
+                                        ),
+                                        (
+                                            "书卷学术（旧预设 · 衬线 + 三线表）",
+                                            matches!(
+                                                &self.settings.export.pdf_style,
+                                                ExportStyleSetting::ExistingPreset { preset }
+                                                    if matches!(
+                                                        papyrus_media::pdf::PdfThemeId::from_name(preset),
+                                                        papyrus_media::pdf::PdfThemeId::Classic
+                                                    )
+                                            ),
                                             Box::new(|this, _, c| {
                                                 this.settings.export.pdf_theme = "classic".into();
+                                                this.settings.export.pdf_style =
+                                                    ExportStyleSetting::ExistingPreset {
+                                                        preset: "classic".into(),
+                                                    };
                                                 this.persist_settings();
                                                 c.notify();
                                             }),
@@ -1521,13 +1588,147 @@ impl Papyrus {
                                     c.notify();
                                 }),
                             ),
+                            check_row(
+                                "pref-export-pdf-paper-pattern",
+                                "PDF 导出保留点阵/横线纸纹（默认关闭）",
+                                self.settings.export.pdf_paper_pattern,
+                                false,
+                                Box::new(|this, _, c| {
+                                    this.settings.export.pdf_paper_pattern =
+                                        !this.settings.export.pdf_paper_pattern;
+                                    this.persist_settings();
+                                    c.notify();
+                                }),
+                            ),
                         ],
                     ),
                     make_section(
-                        "导出后",
-                        "export html sidebar folder 大纲 目录",
+                        "HTML 与字体策略",
+                        "export html sidebar delivery single directory cjk strict fonts folder 大纲 目录 离线 字体",
                         None,
                         vec![
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .w(px(72.))
+                                        .child("HTML 样式"),
+                                )
+                                .child(select_box(
+                                    "dd-html-style",
+                                    html_style_label,
+                                    vec![
+                                        (
+                                            "采用主题默认（Vellum 跟随文档 / 旧主题沿用旧样式）",
+                                            self.settings.export.html_style == ExportStyleSetting::ThemeDefault,
+                                            Box::new(|this, _, c| {
+                                                this.settings.export.html_style = ExportStyleSetting::ThemeDefault;
+                                                this.persist_settings();
+                                                c.notify();
+                                            }),
+                                        ),
+                                        (
+                                            "跟随文档主题",
+                                            self.settings.export.html_style == ExportStyleSetting::FollowDocument,
+                                            Box::new(|this, _, c| {
+                                                this.settings.export.html_style = ExportStyleSetting::FollowDocument;
+                                                this.persist_settings();
+                                                c.notify();
+                                            }),
+                                        ),
+                                        (
+                                            "浅色打印",
+                                            self.settings.export.html_style == ExportStyleSetting::PrintLight,
+                                            Box::new(|this, _, c| {
+                                                this.settings.export.html_style = ExportStyleSetting::PrintLight;
+                                                this.persist_settings();
+                                                c.notify();
+                                            }),
+                                        ),
+                                        (
+                                            "沿用旧 HTML 样式",
+                                            matches!(
+                                                self.settings.export.html_style,
+                                                ExportStyleSetting::ExistingPreset { .. }
+                                            ),
+                                            Box::new(|this, _, c| {
+                                                this.settings.export.html_style =
+                                                    ExportStyleSetting::ExistingPreset {
+                                                        preset: "papyrus-html".into(),
+                                                    };
+                                                this.persist_settings();
+                                                c.notify();
+                                            }),
+                                        ),
+                                    ],
+                                ))
+                                .into_any_element(),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .w(px(72.))
+                                        .child("HTML 交付"),
+                                )
+                                .child(select_box(
+                                    "dd-html-delivery",
+                                    html_delivery_label,
+                                    vec![
+                                        (
+                                            "单文件（轻量内联）",
+                                            self.settings.export.html_delivery == HtmlDeliveryMode::SingleFile,
+                                            Box::new(|this, _, c| {
+                                                this.settings.export.html_delivery =
+                                                    HtmlDeliveryMode::SingleFile;
+                                                this.persist_settings();
+                                                c.notify();
+                                            }),
+                                        ),
+                                        (
+                                            "离线目录（HTML + 资源文件夹）",
+                                            self.settings.export.html_delivery == HtmlDeliveryMode::Directory,
+                                            Box::new(|this, _, c| {
+                                                this.settings.export.html_delivery =
+                                                    HtmlDeliveryMode::Directory;
+                                                this.persist_settings();
+                                                c.notify();
+                                            }),
+                                        ),
+                                    ],
+                                ))
+                                .into_any_element(),
+                            check_row(
+                                "pref-export-html-full-cjk",
+                                "单文件 HTML 嵌入完整中文字体（体积较大）",
+                                self.settings.export.html_embed_full_cjk,
+                                false,
+                                Box::new(|this, _, c| {
+                                    this.settings.export.html_embed_full_cjk =
+                                        !this.settings.export.html_embed_full_cjk;
+                                    this.persist_settings();
+                                    c.notify();
+                                }),
+                            ),
+                            check_row(
+                                "pref-export-strict-fonts",
+                                "严格字体模式（缺失所需字体资产时中止导出）",
+                                self.settings.export.strict_fonts,
+                                false,
+                                Box::new(|this, _, c| {
+                                    this.settings.export.strict_fonts =
+                                        !this.settings.export.strict_fonts;
+                                    this.persist_settings();
+                                    c.notify();
+                                }),
+                            ),
                             check_row(
                                 "pref-export-html-toc",
                                 "导出 HTML 时保留大纲侧边栏",

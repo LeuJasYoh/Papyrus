@@ -238,6 +238,32 @@ where
     )
 }
 
+/// Export PDF using a frozen M5a [`crate::render_snapshot::ExportContext`].
+///
+/// Validates strict font requirements BEFORE creating or modifying `target`.
+/// In M5a this entry point preserves existing native PDF output while freezing
+/// theme, font bundle, and presentation options cleanly for M5c's font-binding work.
+pub fn export_with_context_cancellable<F>(
+    ctx: &crate::render_snapshot::ExportContext,
+    target: &Path,
+    cancel: &AtomicBool,
+    on_progress: F,
+) -> io::Result<()>
+where
+    F: FnMut(usize, usize),
+{
+    ctx.validate()?;
+    export_with_pdf_options_cancellable(
+        &ctx.source,
+        ctx.document_path.as_deref(),
+        target,
+        &ctx.dialect,
+        ctx.effective_pdf_options(),
+        cancel,
+        on_progress,
+    )
+}
+
 pub fn export_with_pdf_options_cancellable<F>(
     source: &str,
     document: Option<&Path>,

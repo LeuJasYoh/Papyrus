@@ -24,10 +24,17 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use image::RgbaImage;
 use resvg::tiny_skia::{Pixmap, Transform};
 use resvg::usvg::{self, roxmltree};
+use sha2::{Digest, Sha256};
+
+use crate::render_snapshot::{
+    ExportDiagnostic, ExportDiagnosticSeverity, OffscreenContext, OffscreenSvgDelivery,
+};
 
 /// Maximum accepted SVG input size in bytes (4 MiB).
 const MAX_SVG_BYTES: usize = 4 * 1024 * 1024;
@@ -53,10 +60,41 @@ const MAX_FILTER_PRIMITIVES: usize = 128;
 const MAX_FILTER_WORK: f64 = 64_000_000.0;
 /// Maximum length of a single path `d` or `points` attribute.
 const MAX_PATH_DATA: usize = 128 * 1024;
-/// Maximum accepted render target side in pixels.
-const MAX_RENDER_SIDE: u32 = 8192;
-/// Maximum accepted render target pixel count.
-const MAX_RENDER_PIXELS: u64 = 16_777_216;
+/// Maximum accepted render target side in pixels (aligned with crate-wide image cap).
+pub const MAX_RENDER_SIDE: u32 = 16_384;
+/// Maximum accepted render target pixel count (aligned with crate-wide 40M pixel cap).
+pub const MAX_RENDER_PIXELS: u64 = 40_000_000;
+/// Maximum entries in the keyed offscreen SVG raster cache.
+const MAX_OFFSCREEN_RASTER_CACHE: usize = 128;
+
+/// Telemetry for keyed offscreen SVG rasterization cache.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OffscreenCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub entries: usize,
+}
+
+static OFFSCREEN_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static OFFSCREEN_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+
+fn offscreen_raster_cache() -> &'static Mutex<HashMap<[u8; 32], RgbaImage>> {
+    static CACHE: OnceLock<Mutex<HashMap<[u8; 32], RgbaImage>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Return current offscreen SVG rasterization cache hit/miss statistics.
+pub fn offscreen_cache_stats() -> OffscreenCacheStats {
+    let entries = offscreen_raster_cache()
+        .lock()
+        .map(|g| g.len())
+        .unwrap_or(0);
+    OffscreenCacheStats {
+        hits: OFFSCREEN_CACHE_HITS.load(Ordering::Relaxed),
+        misses: OFFSCREEN_CACHE_MISSES.load(Ordering::Relaxed),
+        entries,
+    }
+}
 
 /// Rasterize the SVG file at `path` into a thumbnail fitting `width` x `height`.
 ///
@@ -100,8 +138,83 @@ fn read_svg(path: &Path) -> io::Result<Vec<u8>> {
 /// references are supported by the upstream renderer. The returned buffer
 /// holds straight-alpha BGRA bytes for GPUI.
 pub fn rasterize(bytes: &[u8], width: u32, height: u32) -> io::Result<RgbaImage> {
-    prepare(bytes, width, height, |_, tree, scale| {
+    prepare_with_options(bytes, width, height, safe_options(), |_, tree, scale| {
         render_tree(tree, width, height, scale)
+    })
+}
+
+/// Rasterize in-memory SVG `bytes` using an explicit [`OffscreenContext`] (injecting
+/// M1 font assets/fontdb, language fallbacks, scale, and target background) with
+/// full security auditing and keyed offscreen caching.
+///
+/// Returns straight-alpha BGRA bytes matching [`rasterize`].
+pub fn rasterize_with_context(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    ctx: &OffscreenContext,
+) -> io::Result<RgbaImage> {
+    check_target(width, height)?;
+    let content_sha: [u8; 32] = Sha256::digest(bytes).into();
+    let key = ctx.cache_key(content_sha, width, height);
+    if let Ok(guard) = offscreen_raster_cache().lock()
+        && let Some(hit) = guard.get(&key)
+    {
+        OFFSCREEN_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+        return Ok(hit.clone());
+    }
+    OFFSCREEN_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+    let options = safe_options_with_fontdb(ctx.fontdb.clone(), &ctx.default_font_family);
+    let image = prepare_with_options(bytes, width, height, options, |_, tree, scale| {
+        render_tree_with_bg(tree, width, height, scale, ctx.target_background)
+    })?;
+    if let Ok(mut guard) = offscreen_raster_cache().lock() {
+        if guard.len() >= MAX_OFFSCREEN_RASTER_CACHE {
+            guard.clear();
+        }
+        guard.insert(key, image.clone());
+    }
+    Ok(image)
+}
+
+/// Like [`rasterize_with_context`], returning straight-alpha RGBA bytes for export pipelines.
+pub fn rasterize_rgba_with_context(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    ctx: &OffscreenContext,
+) -> io::Result<RgbaImage> {
+    let mut img = rasterize_with_context(bytes, width, height, ctx)?;
+    for p in img.pixels_mut() {
+        p.0.swap(0, 2);
+    }
+    Ok(img)
+}
+
+/// Audit a standalone SVG for offline delivery under `ctx`, preserving `<title>` / `<desc>`
+/// metadata and reporting diagnostics when `OutlinePaths` delivery is requested.
+pub fn deliver_standalone_svg(
+    bytes: &[u8],
+    ctx: &OffscreenContext,
+) -> io::Result<(String, Vec<ExportDiagnostic>)> {
+    let options = safe_options_with_fontdb(ctx.fontdb.clone(), &ctx.default_font_family);
+    prepare_with_options(bytes, 4096, 4096, options, |doc, _tree, _scale| {
+        let mut diagnostics = Vec::new();
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| invalid_input("SVG must be UTF-8 text"))?
+            .to_owned();
+        let has_text = doc
+            .descendants()
+            .any(|n| n.is_element() && n.tag_name().name() == "text");
+        if has_text && ctx.svg_delivery == OffscreenSvgDelivery::OutlinePaths {
+            diagnostics.push(ExportDiagnostic {
+                code: "svg_outline_paths_selection",
+                severity: ExportDiagnosticSeverity::Info,
+                message: "SVG 文本已标记为字形路径化交付；<title>/<desc> 已保留，文字将不可选中"
+                    .to_owned(),
+            });
+        }
+        Ok((text, diagnostics))
     })
 }
 
@@ -109,6 +222,16 @@ fn prepare<T>(
     bytes: &[u8],
     width: u32,
     height: u32,
+    render: impl FnOnce(&roxmltree::Document, &usvg::Tree, f32) -> io::Result<T>,
+) -> io::Result<T> {
+    prepare_with_options(bytes, width, height, safe_options(), render)
+}
+
+fn prepare_with_options<T>(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    options: usvg::Options<'static>,
     render: impl FnOnce(&roxmltree::Document, &usvg::Tree, f32) -> io::Result<T>,
 ) -> io::Result<T> {
     check_target(width, height)?;
@@ -141,7 +264,7 @@ fn prepare<T>(
     }
 
     audit_source(&doc)?;
-    let tree = usvg::Tree::from_xmltree(&doc, &safe_options()).map_err(map_usvg_error)?;
+    let tree = usvg::Tree::from_xmltree(&doc, &options).map_err(map_usvg_error)?;
     let scale = fit_scale(tree.size(), width, height);
     audit_tree(&tree, scale)?;
     render(&doc, &tree, scale)
@@ -190,6 +313,67 @@ pub fn preview(path: &Path, width: u32, height: u32) -> io::Result<Preview> {
             Ok(Preview::Native(scene))
         } else {
             render_tree(tree, width, height, scale).map(Preview::Bitmap)
+        }
+    })
+}
+
+/// Like [`preview`], injecting the caller's [`OffscreenContext`] font library and
+/// background settings. When the context supplies a custom `fontdb` and the SVG
+/// contains `<text>`, rasterizes through `resvg` so bundled fonts render accurately.
+pub fn preview_with_context(
+    path: &Path,
+    width: u32,
+    height: u32,
+    ctx: &OffscreenContext,
+) -> io::Result<Preview> {
+    let bytes = read_svg(path)?;
+    let options = safe_options_with_fontdb(ctx.fontdb.clone(), &ctx.default_font_family);
+    prepare_with_options(&bytes, width, height, options, |doc, tree, scale| {
+        let has_text = doc
+            .descendants()
+            .any(|n| n.is_element() && n.tag_name().name() == "text");
+        if !(ctx.has_custom_fontdb && has_text)
+            && ctx.target_background.is_none()
+            && let Some(scene) = simple_scene(doc.root_element(), scale)
+        {
+            Ok(Preview::Native(scene))
+        } else {
+            render_tree_with_bg(tree, width, height, scale, ctx.target_background)
+                .map(Preview::Bitmap)
+        }
+    })
+}
+
+/// Like [`preview_at_density`], injecting an explicit [`OffscreenContext`].
+pub fn preview_at_density_with_context(
+    path: &Path,
+    width: u32,
+    height: u32,
+    density: f32,
+    ctx: &OffscreenContext,
+) -> io::Result<(Preview, (f32, f32))> {
+    let bytes = read_svg(path)?;
+    let options = safe_options_with_fontdb(ctx.fontdb.clone(), &ctx.default_font_family);
+    prepare_with_options(&bytes, width, height, options, |doc, tree, fit| {
+        let logical = (tree.size().width().max(1.0), tree.size().height().max(1.0));
+        let has_text = doc
+            .descendants()
+            .any(|n| n.is_element() && n.tag_name().name() == "text");
+        if !(ctx.has_custom_fontdb && has_text)
+            && ctx.target_background.is_none()
+            && let Some(scene) = simple_scene(doc.root_element(), fit)
+        {
+            Ok((Preview::Native(scene), logical))
+        } else {
+            let eff_density = if density.is_finite() && density > 0.0 {
+                density
+            } else {
+                ctx.scale
+            };
+            let scale = fit.min(eff_density.clamp(1.0, 6.0));
+            audit_tree(tree, scale)?;
+            render_tree_with_bg(tree, width, height, scale, ctx.target_background)
+                .map(|bmp| (Preview::Bitmap(bmp), logical))
         }
     })
 }
@@ -325,7 +509,8 @@ fn native_text_and_geometry_preserve_order_and_fallback() {
     );
     assert!(parse(&xml.replace("<rect ", "<rect rx=\"5\" ")).is_none());
 }
-/// Validate the requested render target before any work happens.
+/// Validate the requested render target before any work happens, including
+/// explicit integer-overflow guards on pixel count and RGBA buffer byte size.
 fn check_target(width: u32, height: u32) -> io::Result<()> {
     if width == 0 || height == 0 {
         return Err(invalid_input("render target size must be positive"));
@@ -333,8 +518,19 @@ fn check_target(width: u32, height: u32) -> io::Result<()> {
     if width > MAX_RENDER_SIDE || height > MAX_RENDER_SIDE {
         return Err(invalid_input("render target side exceeds the limit"));
     }
-    if u64::from(width) * u64::from(height) > MAX_RENDER_PIXELS {
+    let pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or_else(|| invalid_input("render target pixel count overflows"))?;
+    if pixels > MAX_RENDER_PIXELS {
         return Err(invalid_input("render target pixel count exceeds the limit"));
+    }
+    let bytes = pixels
+        .checked_mul(4)
+        .ok_or_else(|| invalid_input("render target byte size overflows"))?;
+    if usize::try_from(bytes).is_err() {
+        return Err(invalid_input(
+            "render target byte size exceeds addressable memory",
+        ));
     }
     Ok(())
 }
@@ -522,6 +718,16 @@ pub(crate) fn generated_pixels_with_size_and_fontdb(
     fontdb: std::sync::Arc<usvg::fontdb::Database>,
     default_family: &str,
 ) -> Option<(RgbaImage, (f32, f32))> {
+    generated_pixels_with_size_fontdb_and_bg(svg, density, fontdb, default_family, None)
+}
+
+pub(crate) fn generated_pixels_with_size_fontdb_and_bg(
+    svg: &str,
+    density: f32,
+    fontdb: std::sync::Arc<usvg::fontdb::Database>,
+    default_family: &str,
+    target_background: Option<[u8; 4]>,
+) -> Option<(RgbaImage, (f32, f32))> {
     if svg.len() > MAX_SVG_BYTES {
         return None;
     }
@@ -543,7 +749,7 @@ pub(crate) fn generated_pixels_with_size_and_fontdb(
     let logical = (tree.size().width().max(1.0), tree.size().height().max(1.0));
     let scale = fit_scale(tree.size(), 4096, 3072).min(density.clamp(0.1, 6.0));
     audit_tree(&tree, scale).ok()?;
-    let mut image = render_tree(&tree, 4096, 3072, scale).ok()?;
+    let mut image = render_tree_with_bg(&tree, 4096, 3072, scale, target_background).ok()?;
     for p in image.pixels_mut() {
         p.0.swap(0, 2);
     }
@@ -610,16 +816,47 @@ pub(crate) fn audited_pixels_with_size(
     })
 }
 
+pub(crate) fn audited_pixels_with_size_and_context(
+    bytes: &[u8],
+    density: f32,
+    max_w: u32,
+    max_h: u32,
+    ctx: &OffscreenContext,
+) -> io::Result<(RgbaImage, (f32, f32))> {
+    let options = safe_options_with_fontdb(ctx.fontdb.clone(), &ctx.default_font_family);
+    prepare_with_options(bytes, max_w, max_h, options, |_, tree, fit| {
+        let logical = (tree.size().width().max(1.0), tree.size().height().max(1.0));
+        let scale = fit.min(density.clamp(1.0, 6.0));
+        audit_tree(tree, scale)?;
+        let mut image = render_tree_with_bg(tree, max_w, max_h, scale, ctx.target_background)?;
+        for p in image.pixels_mut() {
+            p.0.swap(0, 2);
+        }
+        Ok((image, logical))
+    })
+}
+
 fn safe_options() -> usvg::Options<'static> {
+    safe_options_with_fontdb(crate::shared_fontdb(), "Microsoft YaHei")
+}
+
+fn safe_options_with_fontdb(
+    fontdb: Arc<usvg::fontdb::Database>,
+    default_family: &str,
+) -> usvg::Options<'static> {
     usvg::Options {
         resources_dir: None,
         image_href_resolver: usvg::ImageHrefResolver {
             resolve_data: Box::new(|_, _, _| None),
             resolve_string: Box::new(|_, _| None),
         },
-        fontdb: crate::shared_fontdb(),
+        fontdb,
         // Chinese-friendly default for SVG <text> without explicit font-family.
-        font_family: "Microsoft YaHei".to_owned(),
+        font_family: if default_family.trim().is_empty() {
+            "Microsoft YaHei".to_owned()
+        } else {
+            default_family.to_owned()
+        },
         ..usvg::Options::default()
     }
 }
@@ -751,11 +988,29 @@ fn push_subroots<'a>(
 
 /// Render the audited tree and convert premultiplied RGBA to straight BGRA.
 fn render_tree(tree: &usvg::Tree, width: u32, height: u32, scale: f32) -> io::Result<RgbaImage> {
+    render_tree_with_bg(tree, width, height, scale, None)
+}
+
+/// Render the audited tree, optionally compositing over `target_background` (`[r, g, b, a]`),
+/// and convert premultiplied RGBA to straight BGRA.
+fn render_tree_with_bg(
+    tree: &usvg::Tree,
+    width: u32,
+    height: u32,
+    scale: f32,
+    target_background: Option<[u8; 4]>,
+) -> io::Result<RgbaImage> {
     let size = tree.size();
     let out_width = ((size.width() * scale).round() as u32).clamp(1, width);
     let out_height = ((size.height() * scale).round() as u32).clamp(1, height);
+    check_target(out_width, out_height)?;
     let mut pixmap = Pixmap::new(out_width, out_height)
         .ok_or_else(|| invalid_input("render target allocation failed"))?;
+    if let Some([r, g, b, a]) = target_background
+        && a > 0
+    {
+        pixmap.fill(resvg::tiny_skia::Color::from_rgba8(r, g, b, a));
+    }
     resvg::render(
         tree,
         Transform::from_scale(scale, scale),

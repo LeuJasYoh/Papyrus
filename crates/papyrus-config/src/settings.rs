@@ -95,6 +95,28 @@ pub enum UiLanguage {
     En,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ExportStyleSetting {
+    /// Follow the active theme's built-in export default.
+    #[default]
+    ThemeDefault,
+    /// Explicitly follow the active document's light/dark theme.
+    FollowDocument,
+    /// Explicitly resolve the active theme's light print mode.
+    PrintLight,
+    /// Explicitly use a legacy preset (`technical`, `classic`, `papyrus-html`, etc.).
+    ExistingPreset { preset: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HtmlDeliveryMode {
+    #[default]
+    SingleFile,
+    Directory,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExportSettings {
@@ -109,6 +131,12 @@ pub struct ExportSettings {
     pub pdf_footer: String,
     pub pdf_author: Option<String>,
     pub html_include_sidebar: bool,
+    pub html_style: ExportStyleSetting,
+    pub pdf_style: ExportStyleSetting,
+    pub html_delivery: HtmlDeliveryMode,
+    pub html_embed_full_cjk: bool,
+    pub pdf_paper_pattern: bool,
+    pub strict_fonts: bool,
     pub image_width_px: u32,
     pub image_font_size_px: u8,
 }
@@ -127,6 +155,12 @@ impl Default for ExportSettings {
             pdf_footer: String::new(),
             pdf_author: None,
             html_include_sidebar: false,
+            html_style: ExportStyleSetting::ThemeDefault,
+            pdf_style: ExportStyleSetting::ThemeDefault,
+            html_delivery: HtmlDeliveryMode::SingleFile,
+            html_embed_full_cjk: false,
+            pdf_paper_pattern: false,
+            strict_fonts: false,
             image_width_px: 640,
             image_font_size_px: 24,
         }

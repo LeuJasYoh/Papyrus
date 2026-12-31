@@ -745,6 +745,7 @@ fn layout_with_fallback(
             &alt_reflect_anchors,
             &options,
             &fallback,
+            crate::shared_fontdb(),
         )?;
         items.extend(reflected);
     }

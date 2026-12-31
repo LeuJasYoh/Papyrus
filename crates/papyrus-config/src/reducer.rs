@@ -1,5 +1,7 @@
 use crate::dialect::DialectOptions;
-use crate::settings::{AppSettings, StartupAction, UiLanguage};
+use crate::settings::{
+    AppSettings, ExportStyleSetting, HtmlDeliveryMode, StartupAction, UiLanguage,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsSideEffect {
@@ -27,6 +29,13 @@ pub enum SettingsMutation {
     SetLightTheme(String),
     SetUseSeparateDarkTheme(bool),
     SetDarkTheme(String),
+    SetHtmlStyle(ExportStyleSetting),
+    SetPdfStyle(ExportStyleSetting),
+    SetPdfThemePreset(String),
+    SetHtmlDelivery(HtmlDeliveryMode),
+    SetHtmlEmbedFullCjk(bool),
+    SetPdfPaperPattern(bool),
+    SetStrictFonts(bool),
     SetUiLanguage(UiLanguage),
     SetDialect(DialectOptions),
     ResetToDefaults,
@@ -122,6 +131,53 @@ impl SettingsReducer {
                 settings.dark_theme_id = id;
                 effects.push(SettingsSideEffect::Persist);
                 effects.push(SettingsSideEffect::RelayoutDocuments);
+            }
+            SettingsMutation::SetHtmlStyle(style) => {
+                if settings.export.html_style != style {
+                    settings.export.html_style = style;
+                    effects.push(SettingsSideEffect::Persist);
+                }
+            }
+            SettingsMutation::SetPdfStyle(style) => {
+                if settings.export.pdf_style != style {
+                    settings.export.pdf_style = style;
+                    effects.push(SettingsSideEffect::Persist);
+                }
+            }
+            SettingsMutation::SetPdfThemePreset(preset) => {
+                let target_style = ExportStyleSetting::ExistingPreset {
+                    preset: preset.clone(),
+                };
+                if settings.export.pdf_theme != preset || settings.export.pdf_style != target_style
+                {
+                    settings.export.pdf_theme = preset;
+                    settings.export.pdf_style = target_style;
+                    effects.push(SettingsSideEffect::Persist);
+                }
+            }
+            SettingsMutation::SetHtmlDelivery(delivery) => {
+                if settings.export.html_delivery != delivery {
+                    settings.export.html_delivery = delivery;
+                    effects.push(SettingsSideEffect::Persist);
+                }
+            }
+            SettingsMutation::SetHtmlEmbedFullCjk(embed) => {
+                if settings.export.html_embed_full_cjk != embed {
+                    settings.export.html_embed_full_cjk = embed;
+                    effects.push(SettingsSideEffect::Persist);
+                }
+            }
+            SettingsMutation::SetPdfPaperPattern(enabled) => {
+                if settings.export.pdf_paper_pattern != enabled {
+                    settings.export.pdf_paper_pattern = enabled;
+                    effects.push(SettingsSideEffect::Persist);
+                }
+            }
+            SettingsMutation::SetStrictFonts(strict) => {
+                if settings.export.strict_fonts != strict {
+                    settings.export.strict_fonts = strict;
+                    effects.push(SettingsSideEffect::Persist);
+                }
             }
             SettingsMutation::SetUiLanguage(lang) => {
                 if settings.ui_language != lang {

@@ -308,6 +308,102 @@ pub fn diagram_preview_with_style(
     )
 }
 
+/// Preview a Mermaid diagram using an explicit [`OffscreenContext`] (reusing M1 fontdb,
+/// M4a/M4b colors & font roles, scale, and target background) with keyed offscreen caching.
+pub fn diagram_preview_with_context(
+    source: &str,
+    ctx: &crate::render_snapshot::OffscreenContext,
+) -> Option<(RgbaImage, (f32, f32))> {
+    use sha2::{Digest, Sha256};
+
+    let source = source.trim().trim_start_matches('\u{feff}').trim_start();
+    if source.is_empty() || source.len() > 65536 {
+        return None;
+    }
+    type DiagramOffscreenEntry = (RgbaImage, (f32, f32));
+    type DiagramOffscreenCache = HashMap<[u8; 32], DiagramOffscreenEntry>;
+    static CACHE: OnceLock<Mutex<DiagramOffscreenCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let content_sha: [u8; 32] = Sha256::digest(source.as_bytes()).into();
+    let key = ctx.cache_key(content_sha, 4096, 3072);
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.get(&key)
+    {
+        return Some(hit.clone());
+    }
+    let rendered = mermaid::render_with_style(source, &ctx.render_style)?;
+    let default_family = if !ctx.render_style.font.primary_family.is_empty() {
+        ctx.render_style.font.primary_family.as_str()
+    } else {
+        ctx.default_font_family.as_str()
+    };
+    let result = crate::vector::generated_pixels_with_size_fontdb_and_bg(
+        &rendered.svg,
+        ctx.scale,
+        ctx.fontdb.clone(),
+        default_family,
+        ctx.target_background,
+    )?;
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 128 {
+            guard.clear();
+        }
+        guard.insert(key, result.clone());
+    }
+    Some(result)
+}
+
+/// Render a LaTeX formula offscreen using the frozen [`OffscreenContext`]'s M4a math
+/// default ink (`math_default_ink` for display, `inline_math_default_ink` for inline)
+/// and M1 `fontdb` without mutating explicit author colors or alpha.
+pub fn math_preview_with_context(
+    source: &str,
+    display: bool,
+    ctx: &crate::render_snapshot::OffscreenContext,
+) -> Option<RgbaImage> {
+    let source = source.trim();
+    if source.is_empty() || source.len() > 65536 {
+        return None;
+    }
+    let ink = if display {
+        ctx.math_default_ink
+    } else {
+        ctx.inline_math_default_ink
+    };
+    let svg = math_svg_rgba(source, display, ink)?;
+    let density = (72.0 / 96.0) * (ctx.scale / 2.0).clamp(0.5, 4.0);
+    crate::vector::generated_pixels_with_size_fontdb_and_bg(
+        &svg,
+        density,
+        ctx.fontdb.clone(),
+        &ctx.default_font_family,
+        ctx.target_background,
+    )
+    .map(|(img, _)| img)
+}
+
+/// Rasterize a standalone `<svg>...</svg>` block offscreen using [`OffscreenContext`].
+pub fn standalone_svg_with_context(
+    source: &str,
+    max_w: u32,
+    max_h: u32,
+    ctx: &crate::render_snapshot::OffscreenContext,
+) -> std::io::Result<(RgbaImage, (f32, f32))> {
+    if !is_standalone_svg(source) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a valid standalone <svg> block",
+        ));
+    }
+    crate::vector::audited_pixels_with_size_and_context(
+        source.trim().as_bytes(),
+        ctx.scale,
+        max_w,
+        max_h,
+        ctx,
+    )
+}
+
 /// Render a Mermaid diagram to SVG with pipeline metadata and diagnostics under [`RenderStyle`].
 pub fn diagram_svg_with_style(
     source: &str,
