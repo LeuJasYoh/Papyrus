@@ -32,9 +32,11 @@ impl Editor {
             "home" => self.scroll_pixels(-640.),
             "fold" => self.set_preview(false, cx),
             "preview" => self.set_preview(true, cx),
-            "zoom125" | "zoom100" => {
+            "zoom100" | "zoom125" | "zoom150" | "zoom200" => {
+                // Finish any scripted seek before measuring zoom alone.
+                self.scroll_pixels(0.);
                 self.reflow_row = self.visible_source().or(self.reflow_row);
-                self.probe_scale = Some(if op == "zoom125" { 1.25 } else { 1. });
+                self.probe_scale = Some(op[4..].parse::<f32>().unwrap() / 100.);
                 self.shapes = Default::default();
                 self.grid.0.iter_mut().for_each(|grid| grid.metrics = None);
                 self.pin = None;
@@ -151,7 +153,22 @@ impl Editor {
             self.snapshot.id
         );
         assert!(!self.rows.is_empty());
-        if matches!(tag, "sample-rule" | "sample-dots" | "sample-select") {
+        let expected = match tag {
+            "zoom150" | "back150" => Some((1.5, 36.)),
+            "zoom200" | "back200" => Some((2., 48.)),
+            _ => None,
+        };
+        if let Some((scale, pitch)) = expected {
+            assert_eq!(self.zoom_ratio(), scale);
+            assert_eq!(
+                self.snapshot.paper.dots.spacing_px * self.zoom_ratio(),
+                pitch
+            );
+        }
+        if matches!(
+            tag,
+            "sample-rule" | "sample-dots" | "sample-select" | "rule150" | "rule200"
+        ) {
             assert!(self.rich());
             assert!(self.rows.iter().any(|r| !r.highlights.is_empty()));
             if tag == "sample-select" {

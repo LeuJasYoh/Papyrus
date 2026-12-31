@@ -366,7 +366,7 @@ mod tests {
     #[test]
     fn phase_roundtrip_and_dpi_grid_use_clipped_logical_coordinates() {
         for dpi in [1., 1.25, 1.5, 2.] {
-            for scale in [1., 1.25] {
+            for scale in [1., 1.25, 1.5, 2.] {
                 let step = 24. * scale;
                 let clip = Bounds::new(point(px(50.), px(30.)), size(px(920.), px(612.)));
                 let actual =
@@ -397,7 +397,7 @@ mod tests {
     fn repeated_tiles_have_an_empty_seam_and_device_correct_ink() {
         use super::{TileKey, raster};
         for dpi in [1., 1.25, 1.5, 2.] {
-            for scale in [1., 1.25] {
+            for scale in [1., 1.25, 1.5, 2.] {
                 let key = TileKey {
                     spacing: 24.,
                     diameter: 1.2,

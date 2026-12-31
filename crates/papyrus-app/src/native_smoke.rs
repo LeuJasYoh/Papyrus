@@ -638,7 +638,7 @@ fn theme_case(case: String, index: papyrus_theme::Catalog, safe: bool) {
                         let mut mid=None;
                         let mut sample_anchor=None;
                         let probe:&[&str]=if showcase{
-                            &["paper-light","paper-dark","away","back","sample-rule","sample-dots","sample-select","clear","sample-notes","narrow","narrow125"]
+                            &["paper-light","paper-dark","away","back","zoom150","away150","back150","zoom200","away200","back200","zoom100","sample-rule","sample-dots","rule150","rule200","sample-dots100","sample-select","clear","sample-notes","narrow","narrow125"]
                         }else{&["main-light","main-dark","away","back","select","clear","short-dark","short-light","return-dark","compose","ime-switch","cancel-ime","detail","rewind","page","page-light","zoom125","zoom100","fold","preview","home","foot","foot-back","narrow","narrow-dark","narrow125","narrow-light125"]};
                         for &tag in probe{
                             cx.background_executor().timer(Duration::from_millis(400)).await;
@@ -668,6 +668,13 @@ fn theme_case(case: String, index: papyrus_theme::Catalog, safe: bool) {
                                         app.dispatch_theme(ThemeAction::DocumentMode(if dark{Mode::Dark}else{Mode::Light}),w,c);
                                         app.dispatch_theme(ThemeAction::Paper(if dark{Paper::Dots}else{Paper::Ruled}),w,c);
                                     }
+                                    "rule150"|"rule200"|"sample-dots100"=>{
+                                        let dark=tag=="sample-dots100";
+                                        app.dispatch_theme(ThemeAction::DocumentMode(if dark{Mode::Dark}else{Mode::Light}),w,c);
+                                        app.dispatch_theme(ThemeAction::Paper(if dark{Paper::Dots}else{Paper::Ruled}),w,c);
+                                        app.editor.update(c,|e,c|e.probe_adjust(match tag{"rule150"=>"zoom150","rule200"=>"zoom200",_=>"zoom100"},c));
+                                    }
+                                    "away150"|"away200"|"back150"|"back200"=>app.editor.update(c,|e,c|e.probe_adjust(if tag.starts_with("away"){"away"}else{"back"},c)),
                                     "narrow"=>w.resize(gpui::size(px(740.),px(807.))),
                                     _=>app.editor.update(c,|e,c|e.probe_adjust(if tag=="narrow125"{"zoom125"}else{tag},c)),
                                 }
@@ -676,13 +683,13 @@ fn theme_case(case: String, index: papyrus_theme::Catalog, safe: bool) {
                             cx.update(|w,c|weak.update(c,|app,c|{
                                 let e=app.editor.read(c);
                                 e.probe_frame(tag);
-                                if matches!(tag,"sample-rule"|"sample-dots"){
+                                if matches!(tag,"sample-rule"|"sample-dots"|"rule150"|"rule200"|"sample-dots100"){
                                     let (src,y)=e.probe_anchor().unwrap();
                                     let (origin,y0)=*sample_anchor.get_or_insert((src,y));
                                     assert_eq!(src,origin);
                                     assert!((y-y0).abs()<=1.);
                                 }
-                                if matches!(tag,"page"|"page-light"|"zoom125"|"zoom100"|"fold"|"preview"){
+                                if !showcase && matches!(tag,"page"|"page-light"|"zoom125"|"zoom100"|"fold"|"preview"){
                                     let (source,y)=e.probe_anchor().unwrap();
                                     let (expected,top)=*mid.get_or_insert((source,y));
                                     let anchored=e.probe_source_y(expected).expect("source anchor was lost");
@@ -693,7 +700,7 @@ fn theme_case(case: String, index: papyrus_theme::Catalog, safe: bool) {
                                 if tag=="ime-switch"{assert!(e.is_composing());assert_eq!(e.snapshot().paper.pattern,papyrus_theme::Pattern::Dots);}
                                 if tag=="cancel-ime"{assert!(!e.is_composing());assert_eq!(e.snapshot().paper.pattern,papyrus_theme::Pattern::Ruled);}
                                 eprintln!("SHOT {tag} dpi={} size={:?} pattern={:?}",w.scale_factor(),w.viewport_size(),app.active_theme.paper.pattern);
-                                if matches!(tag,"paper-light"|"paper-dark"|"main-light"|"main-dark"|"back"|"rewind"|"short-dark"|"short-light"|"home"|"foot-back"){
+                                if matches!(tag,"paper-light"|"paper-dark"|"main-light"|"main-dark"|"back"|"zoom150"|"back150"|"zoom200"|"back200"|"rewind"|"short-dark"|"short-light"|"home"|"foot-back"){
                                     let (source,y)=e.probe_anchor().unwrap();
                                     let (expected,top)=*baseline.get_or_insert((source,y));
                                     assert_eq!(source,expected);
