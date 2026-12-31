@@ -71,6 +71,18 @@ fn splice_placeholder(
             .filter(|(d, s)| *d > end || (*d == end && *s > source_range.end))
             .map(|(d, s)| (replaced_end + (*d - end), *s)),
     );
+    for bands in [&mut row.marks, &mut row.notes] {
+        bands.retain_mut(|band| {
+            if band.end <= start {
+                return true;
+            }
+            if band.start < end {
+                return false;
+            }
+            *band = replaced_end + (band.start - end)..replaced_end + (band.end - end);
+            true
+        });
+    }
     row.text.replace_range(start..end, placeholder);
     row.runs = runs;
     row.boundaries = boundaries;

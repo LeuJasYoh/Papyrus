@@ -77,6 +77,19 @@ impl Stops {
             .or_else(|| self.0.last())
             .map_or(px(0.), |p| p.1)
     }
+    pub(crate) fn intervals(
+        &self,
+        range: Range<usize>,
+    ) -> impl Iterator<Item = Range<Pixels>> + '_ {
+        let i = self.0.partition_point(|p| p.0 < range.start);
+        self.0[i..]
+            .windows(2)
+            .take_while(move |g| g[1].0 <= range.end)
+            .filter_map(|g| {
+                let (a, b) = (g[0].1, g[1].1);
+                (a != b).then_some(a.min(b)..a.max(b))
+            })
+    }
     pub(crate) fn nearest(&self, x: Pixels) -> usize {
         self.0
             .iter()
@@ -265,6 +278,51 @@ pub(super) fn shape_checked(
 }
 
 #[test]
+fn marker_geometry_does_not_fill_visual_gaps_or_code_boundaries() {
+    let map = Stops(
+        vec![
+            (0, px(0.)),
+            (1, px(8.)),
+            (2, px(16.)),
+            (3, px(40.)),
+            (4, px(32.)),
+            (5, px(24.)),
+        ]
+        .into(),
+    );
+    let bands = crate::paint::paper::bands(&[6..8, 9..11], &(6..11), &map);
+    assert_eq!(bands, [px(0.)..px(16.), px(24.)..px(40.)]);
+    let split = crate::paint::paper::bands(std::slice::from_ref(&(3..10)), &(6..8), &map);
+    assert_eq!(split, [px(0.)..px(16.)]);
+    assert!(crate::paint::paper::bands(std::slice::from_ref(&(99..100)), &(6..8), &map).is_empty());
+}
+
+#[test]
+fn visual_union_merges_late_bridges_and_keeps_holes() {
+    let make = |points: &[f32]| {
+        Stops(
+            points
+                .iter()
+                .enumerate()
+                .map(|(byte, &x)| (byte, px(x)))
+                .collect::<Vec<_>>()
+                .into(),
+        )
+    };
+    let marks = [0..1, 2..3, 4..5];
+    let map = make(&[0., 10., 20., 30., 8., 22.]);
+    let spans = crate::paint::paper::bands(&marks, &(0..5), &map);
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0], px(0.)..px(30.));
+    let scrambled = make(&[62., 50., 0., 10., 20., 10., 43., 32.]);
+    let separate = crate::paint::paper::bands(&[0..1, 2..3, 4..5, 6..7], &(0..7), &scrambled);
+    assert_eq!(
+        separate,
+        [px(0.)..px(20.), px(32.)..px(43.), px(50.)..px(62.)]
+    );
+}
+
+#[test]
 fn merged_stops_are_local_to_a_single_style_and_never_split_unicode() {
     let mut run = TextRun {
         font: gpui::font("JetBrains Mono"),
@@ -309,6 +367,63 @@ fn merged_stops_are_local_to_a_single_style_and_never_split_unicode() {
 /// Exercise the registered DirectWrite faces, not the headless test backend.
 #[cfg(feature = "native-smoke")]
 impl crate::Editor {
+    fn probe_bidi_markers(&mut self, w: &mut Window, cx: &mut gpui::Context<Self>) {
+        let text = "中文 אבג middle e\u{301} مرحبا 42 ABC שלום 末";
+        self.replace_document(crate::Document::new(text), w, cx);
+        self.set_preview(false, cx);
+        let state = self.layout_surface(
+            gpui::Bounds::new(gpui::point(px(0.), px(0.)), gpui::size(px(1050.), px(320.))),
+            w,
+            cx,
+        );
+        let row = &state.rows[0];
+        assert_eq!(row.shape.text.as_str(), text);
+        let span = |s: &str| {
+            let a = text.find(s).unwrap();
+            a..a + s.len()
+        };
+        let marks = [span("אבג"), span("مرحبا"), span("שלום")];
+        let visual = crate::paint::paper::bands(&marks, &(0..text.len()), &row.stops);
+        assert_eq!(visual.len(), 3);
+        for label in ["middle", "ABC", "中文", "末"] {
+            let gap = span(label);
+            let x = (row.stops.x(gap.start) + row.stops.x(gap.end)) * 0.5;
+            assert!(
+                visual.iter().all(|region| !region.contains(&x)),
+                "unexpected coverage of {label}"
+            );
+        }
+        for logical in &marks {
+            for (byte, _) in text[logical.clone()].grapheme_indices(true) {
+                let at = logical.start + byte;
+                let x = row.stops.x(at);
+                let index = row.hit(row.x(at as u64));
+                assert_eq!(index, at as u64);
+                assert!(visual.iter().any(|span| span.start <= x && x <= span.end));
+            }
+        }
+        let start = marks[0].start as u64;
+        let end = marks[2].end as u64;
+        for (a, b) in [(start, end), (end, start)] {
+            self.move_to(a, false, w, cx);
+            self.move_to(b, true, w, cx);
+            assert_eq!(
+                self.document
+                    .read(self.effective_copy_range().unwrap())
+                    .unwrap(),
+                &text[start as usize..end as usize]
+            );
+        }
+        assert_eq!(self.document.prefix(512).unwrap(), text);
+        assert_eq!(self.document.version(), 0);
+        assert!(!self.document.can_undo() && !self.document.is_dirty());
+        eprintln!(
+            "BIDI GPUI bytes={} glyphs={} ranges={marks:?} visual={visual:?} gaps=4 hit=ok select=both source=ok",
+            text.len(),
+            row.shape.runs.iter().map(|r| r.glyphs.len()).sum::<usize>()
+        );
+    }
+
     pub fn probe_operators(&mut self, w: &mut Window, cx: &mut gpui::Context<Self>) {
         use gpui::{EntityInputHandler, FontStyle, px};
         let ops = "-> => != === <= :: !== >= ...";
@@ -392,6 +507,7 @@ impl crate::Editor {
                 g.ranges.len()
             );
         }
+        self.probe_bidi_markers(w, cx);
         let raw = "x === y -> z\t中文 e\u{301} 👩‍💻 אבג";
         self.replace_document(crate::Document::new(raw), w, cx);
         self.set_preview(false, cx);
@@ -410,6 +526,27 @@ impl crate::Editor {
         {
             let offset = byte as u64;
             assert_eq!(row.hit(row.x(offset)), offset, "failed at {offset}");
+        }
+        for grapheme in ["e\u{301}", "👩‍💻", "中", "\t"] {
+            let a = raw.find(grapheme).unwrap() as u64;
+            let b = a + grapheme.len() as u64;
+            self.move_to(a, false, w, cx);
+            self.move_horizontal(true, false, w, cx);
+            assert_eq!(self.caret, b);
+            self.move_horizontal(false, true, w, cx);
+            assert_eq!(self.range(), a..b);
+            assert_eq!(self.document.read(self.range()).unwrap(), grapheme);
+        }
+        self.move_to(2, false, w, cx);
+        for edge in 3..=5 {
+            self.move_horizontal(true, true, w, cx);
+            assert_eq!(self.range(), 2..edge);
+            assert_eq!(
+                self.document
+                    .read(self.effective_copy_range().unwrap())
+                    .unwrap(),
+                "=".repeat((edge - 2) as usize)
+            );
         }
         let anchor = row.hit(row.x(2));
         let edge = row.hit(row.x(4));
@@ -452,7 +589,7 @@ impl crate::Editor {
         self.undo(w, cx);
         assert_eq!(self.document.prefix(512).unwrap(), raw);
         eprintln!(
-            "operator_edit hit=ok selection=both redo=ok copy_range=ok backspace=ok delete=ok ime=ok undo=ok"
+            "operator_edit shift_arrow=ok grapheme_navigation=ok hit=ok selection=both redo=ok copy_range=ok backspace=ok delete=ok ime=ok undo=ok"
         );
     }
 }

@@ -158,7 +158,7 @@ impl Editor {
             ));
         }
         let theme = self.theme();
-        let zoom_f = self.zoom.factor();
+        let zoom_f = self.zoom_ratio();
         let font_size = self.effective_font_size_px();
         let (reveal_media, active_math_block_preview, block_math_diag) = if reuse {
             match self.try_layout_block_media(
@@ -244,6 +244,7 @@ impl Editor {
                 run.font.family = theme.mono_font_family.clone().into();
             }
         }
+        line.apply_ink(&self.snapshot);
         self.document_fonts.route(&mut line, &self.snapshot.roles);
         if self.snapshot.roles.code_ligatures.is_some()
             && !self.single_line
@@ -480,6 +481,8 @@ impl Editor {
                 height: px(height),
                 font_size: px(font_size),
                 stops: Default::default(),
+                highlights: vec![],
+                rule: false,
                 shape,
                 boundaries: Some(vec![(0, span.start), (0, span.end)]),
                 cell: None,
@@ -557,6 +560,8 @@ impl Editor {
             height: px(total_h),
             font_size: px(font_size),
             stops: Default::default(),
+            highlights: vec![],
+            rule: false,
             shape,
             boundaries: Some(vec![(0, at), (0, end)]),
             cell: None,
@@ -648,6 +653,13 @@ impl Editor {
             gutter_label: None,
             code_lang: None,
             collapsed: false,
+            marks: vec![],
+            notes: vec![],
+            alerts: vec![],
+            anchor: 0,
+            note_definition: false,
+            use_stroke: false,
+            heading: false,
             decor: RowDecor::None,
         });
         // Keep paragraph geometry while rendering marked text. Do not

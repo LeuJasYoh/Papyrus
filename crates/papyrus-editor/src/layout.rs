@@ -18,6 +18,9 @@ pub(super) struct Cell {
 }
 
 pub(super) enum Decoration {
+    NoteMarker {
+        bounds: Bounds<Pixels>,
+    },
     HeadingUnderline {
         bounds: Bounds<Pixels>,
     },
@@ -27,12 +30,15 @@ pub(super) enum Decoration {
         bottom: bool,
     },
     LeftBar {
+        depth: u8,
+        anchor: u64,
         bounds: Bounds<Pixels>,
         color: papyrus_theme::Color,
         bar_width: f32,
         tint_alpha: u8,
     },
     HorizontalRule {
+        anchor: u64,
         bounds: Bounds<Pixels>,
     },
     GutterLabel {
@@ -81,6 +87,13 @@ fn plain(text: String, base: &TextRun, font_size: f32, line_height: f32) -> Prev
         gutter_label: None,
         code_lang: None,
         collapsed: false,
+        marks: vec![],
+        notes: vec![],
+        alerts: vec![],
+        anchor: 0,
+        note_definition: false,
+        use_stroke: false,
+        heading: false,
         decor: RowDecor::None,
     }
 }
@@ -214,6 +227,73 @@ pub(super) fn with_keycap_emoji_runs<'a>(
 }
 
 impl PreviewRow {
+    pub(super) fn apply_ink(&mut self, theme: &papyrus_theme::ResolvedTheme) {
+        self.use_stroke = theme.strokes.quote.amplitude_px > 0.;
+        self.note_definition &= theme.strokes.annotation.show_marker;
+        if self.use_stroke || theme.strokes.divider.amplitude_px > 0. {
+            self.anchor = self
+                .text
+                .bytes()
+                .take(128)
+                .fold(0xcbf29ce484222325, |hash, b| {
+                    (hash ^ u64::from(b)).wrapping_mul(0x100000001b3)
+                });
+        }
+        let brush = theme.strokes.highlight;
+        let marker = brush.overhang_px > 0.;
+        let notes = theme.strokes.annotation.show_marker;
+        if !marker {
+            self.marks.clear();
+        }
+        if !notes {
+            self.notes.clear();
+        }
+        if self.marks.is_empty() && self.notes.is_empty() && (!notes || self.alerts.is_empty()) {
+            return;
+        }
+        let mut label = None;
+        if notes && !self.alerts.is_empty() {
+            let first = &self.alerts[0];
+            let text = self.text[first.clone()].trim_start();
+            if text.starts_with("[!")
+                && let Some(end) = text.find(']')
+            {
+                let start = first.end - text.len();
+                label = Some(start..start + end + 1);
+            }
+        }
+        let mut start = 0;
+        for run in &mut self.runs {
+            let end = start + run.len;
+            if self.marks.binary_search_by_key(&start, |r| r.start).is_ok() {
+                run.background_color = None;
+                if theme.highlight_uses_body {
+                    run.color = rgb(theme.ink.body.to_u32_rgb()).into();
+                }
+            }
+            if notes
+                && self
+                    .alerts
+                    .binary_search_by_key(&start, |r| r.start)
+                    .is_ok()
+            {
+                run.color = rgb(theme.ink.body.to_u32_rgb()).into();
+            }
+            if self.notes.binary_search_by_key(&start, |r| r.start).is_ok() {
+                run.color = rgb(theme.ink.annotation.to_u32_rgb()).into();
+            }
+            start = end;
+        }
+        if let Some(label) = label {
+            let mut styled = slice_runs(&self.runs, 0..label.start);
+            for mut run in slice_runs(&self.runs, label.clone()) {
+                run.color = rgb(theme.ink.annotation.to_u32_rgb()).into();
+                styled.push(run);
+            }
+            styled.extend(slice_runs(&self.runs, label.end..self.text.len()));
+            self.runs = styled;
+        }
+    }
     fn atoms(&self) -> Vec<Range<usize>> {
         let mut pos = 0;
         let mut result = vec![];
@@ -331,7 +411,7 @@ impl Line {
             };
             let row_x = self.origin.x + px(line.indent_x + align_shift);
             let ink = rgb(theme.text_primary.to_u32_rgb());
-            for item in visible_inline {
+            for item in &visible_inline {
                 let x = row_x + stops.x(item.display.start - range.start);
                 let top = y + px((height - item.height) * 0.5);
                 match &item.kind {
@@ -366,6 +446,14 @@ impl Line {
                 origin: point(row_x, y + px((height - row_h) * 0.5)),
                 height: px(row_h),
                 font_size: line.font_size,
+                highlights: paint::paper::bands(&line.marks, range, &stops),
+                rule: !line.heading
+                    && !fragment.text.is_empty()
+                    && matches!(
+                        line.decor,
+                        RowDecor::None | RowDecor::Quote { .. } | RowDecor::Alert { .. }
+                    )
+                    && visible_inline.is_empty(),
                 stops,
                 shape: fragment,
                 boundaries,
@@ -381,6 +469,13 @@ impl Line {
                 point(self.origin.x, content_top),
                 size(px(self.width), px(content_height)),
             );
+            if line.use_stroke
+                && (line.note_definition || matches!(line.decor, RowDecor::Alert { .. }))
+            {
+                state.decorations.push(Decoration::NoteMarker {
+                    bounds: block_bounds,
+                });
+            }
             match line.decor {
                 RowDecor::None => {}
                 RowDecor::HeadingUnderline => {
@@ -408,11 +503,14 @@ impl Line {
                 }
                 RowDecor::HorizontalRule => {
                     state.decorations.push(Decoration::HorizontalRule {
+                        anchor: line.anchor,
                         bounds: block_bounds,
                     });
                 }
-                RowDecor::Quote { depth } if depth >= 2 => {
+                RowDecor::Quote { depth } if depth >= 2 || line.use_stroke => {
                     state.decorations.push(Decoration::LeftBar {
+                        depth,
+                        anchor: line.anchor,
                         bounds: block_bounds,
                         color: theme.blockquote_border,
                         bar_width: (4. * zoom_f).max(2.),
@@ -430,6 +528,8 @@ impl Line {
                         BlockQuoteKind::Caution => theme.alert_caution,
                     };
                     state.decorations.push(Decoration::LeftBar {
+                        depth: 0,
+                        anchor: line.anchor,
                         bounds: block_bounds,
                         color,
                         bar_width: (4. * zoom_f).max(2.),
@@ -496,6 +596,7 @@ impl Editor {
         let caret = self.display_caret();
         let base_row_h = self.base_row_height();
         let mut state = SurfacePaint {
+            paper: None,
             rows: vec![],
             selection: self.display_range(),
             caret,
@@ -510,8 +611,15 @@ impl Editor {
         };
         // Keep the incoming position until a local scroll or caret action.
         // Reflow (including a late image or parse) then cannot echo back.
+        let restore = self
+            .reflow_row
+            .take()
+            .filter(|(at, _)| *at <= self.display_len() && self.composition.is_none());
         let target = self.link_target.filter(|_| self.composition.is_none());
-        if let Some(pos) = target {
+        if let Some((offset, _)) = restore {
+            self.top = self.line_start(offset);
+            self.skip = 0.;
+        } else if let Some(pos) = target {
             let mut at = (pos as u64).min(self.display_len());
             for _ in 0..3 {
                 if at == 0 || self.document.byte_to_utf16(at).is_ok() {
@@ -530,7 +638,7 @@ impl Editor {
         if self.rich() && self.grid.index(self.top).is_some() {
             self.top = self.line_start(self.top);
         }
-        let zoom_f = self.zoom.factor();
+        let zoom_f = self.zoom_ratio();
         let col_width = if self.is_preview() {
             width.min(self.theme().writing_column_max_width_px * zoom_f)
         } else {
@@ -562,18 +670,35 @@ impl Editor {
             state.media.clear();
             state.floating_media.clear();
             self.pictures.visible.clear();
+            self.paper_origin.at(self.top, base_row_h);
             // Walk back only as far as needed to fill the exposed portion of the viewport.
             while self.skip < 0. && self.top > 0 {
                 let prev = self.before(self.top);
                 if prev >= self.top {
                     break;
                 }
-                let Some((_, height, _)) =
+                let Some((after, height, _)) =
                     self.layout_line(prev, origin, width, &mut state, window)
                 else {
                     break;
                 };
-                self.skip += height.max(1.);
+                // An expanded image or diagram can cover several source rows.
+                // Walk to the rendered block start once, just as on a forward pass.
+                let prev = state.rows.first().map_or(prev, |r| {
+                    if r.start < prev
+                        && state
+                            .media
+                            .last()
+                            .is_some_and(|m| m.source.start == r.start && m.source.end == after)
+                    {
+                        r.start
+                    } else {
+                        prev
+                    }
+                });
+                // A folded gap advances the source, but consumes zero pixels in both directions.
+                self.skip += height;
+                self.paper_origin.advance(prev, -height);
                 self.top = prev;
                 state.rows.clear();
                 state.cells.clear();
@@ -611,7 +736,10 @@ impl Editor {
                         self.top = start;
                         at = start;
                     }
-                    if let Some(point) = target {
+                    if pass == 0
+                        && restore.is_none()
+                        && let Some(point) = target
+                    {
                         let skip =
                             interpolate(point, start as f64, next as f64, height as f64) as f32;
                         if (skip - self.skip).abs() > 0.01 {
@@ -660,6 +788,7 @@ impl Editor {
                 }
                 y += px(height);
                 if !last && y <= origin.y && next > at {
+                    self.paper_origin.advance(next, height);
                     self.top = next;
                     self.skip = f32::from(origin.y - y);
                     state.rows.truncate(start_rows);
@@ -674,6 +803,19 @@ impl Editor {
                     break;
                 }
                 at = next;
+            }
+            if pass < 2
+                && let Some((offset, dy)) = restore
+                && let Some(row) = state
+                    .rows
+                    .iter()
+                    .find(|r| r.start == offset || (r.start < offset && offset < r.next))
+            {
+                let diff = f32::from(row.origin.y - bounds.top() - dy);
+                if diff.abs() > 0.1 {
+                    self.skip += diff;
+                    continue;
+                }
             }
             if pass < 2
                 && !self.single_line
@@ -843,6 +985,24 @@ impl Editor {
                     scrollable: true,
                 };
             }
+        }
+        if self.is_preview()
+            && !self.single_line
+            && (self.snapshot.paper.pattern != papyrus_theme::Pattern::Plain
+                || self.snapshot.strokes.quote.amplitude_px > 0.)
+        {
+            let doc_y = self.paper_origin.at(self.top, base_row_h) + f64::from(self.skip);
+            let scale = self.effective_font_size_px() / self.snapshot.roles.body.size_px;
+            let mut view =
+                paint::paper::View::new(bounds, origin, width, doc_y, scale, window.scale_factor());
+            if let Some(frame) = state.page_frame
+                && frame.draw_bottom
+            {
+                view.clip.size.height = (frame.bottom - view.clip.top())
+                    .max(px(0.))
+                    .min(view.clip.size.height);
+            }
+            state.paper = Some(view);
         }
         state
     }

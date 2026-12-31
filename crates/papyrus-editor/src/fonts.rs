@@ -185,11 +185,16 @@ impl Editor {
             self.rendered = Arc::new(doc);
             // ShapedLine still owns colored runs. Never reuse a stale paint.
             self.shapes = Default::default();
-            self.rows.clear();
+            if geometry_changed {
+                self.reflow_row = self.visible_source().or(self.reflow_row);
+            }
+            // Color-only updates retain the painted source geometry until
+            // the next frame, including during a second synchronous change.
             if !geometry_changed {
                 cx.notify();
                 return;
             }
+            self.rows.clear();
             self.pin = None;
             for grid in &mut self.grid.0 {
                 grid.metrics = None;

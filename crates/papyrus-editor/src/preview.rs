@@ -157,9 +157,36 @@ pub(super) struct PreviewRow {
     pub code_lang: Option<String>,
     pub collapsed: bool,
     pub decor: RowDecor,
+    pub use_stroke: bool,
+    pub note_definition: bool,
+    pub heading: bool,
+    pub marks: Vec<Range<usize>>,
+    pub notes: Vec<Range<usize>>,
+    pub alerts: Vec<Range<usize>>,
+    pub anchor: u64,
 }
 
 impl PreviewRow {
+    fn append_rich(&mut self, text: &str, source: Range<u64>, exact: bool, style: InlineInk) {
+        let InlineInk {
+            run,
+            mark,
+            note,
+            alert,
+        } = style;
+        let start = self.text.len();
+        self.append(text, source, exact, run);
+        if mark {
+            self.marks.push(start..self.text.len());
+        }
+        if alert {
+            self.alerts.push(start..self.text.len());
+        }
+        // Only a projected superscript event may carry a footnote label.
+        if note && text.starts_with("[^") && text.contains(']') {
+            self.notes.push(start..self.text.len());
+        }
+    }
     fn append(&mut self, text: &str, source: Range<u64>, exact: bool, run: TextRun) {
         if text.is_empty() {
             return;
@@ -186,15 +213,28 @@ impl PreviewRow {
     }
 }
 
+struct InlineInk {
+    run: TextRun,
+    mark: bool,
+    note: bool,
+    alert: bool,
+}
+
 fn styled(
     base: &TextRun,
     theme: &papyrus_theme::DocumentTheme,
     styles: impl Iterator<Item = Style>,
-) -> TextRun {
+) -> InlineInk {
+    let mut alert = false;
+    let mut semantic_fg = false;
+    let mut mark = false;
+    let mut note = false;
+    let mut literal = false;
     let mut run = base.clone();
     let mut explicit_fg: Option<u32> = None;
     let mut explicit_bg: Option<u32> = None;
     for style in styles {
+        semantic_fg |= matches!(style, Style::Link | Style::Heading(_) | Style::Strong);
         match style {
             Style::Heading(_) => {
                 run.font.weight = FontWeight::BOLD;
@@ -213,10 +253,12 @@ fn styled(
                 });
             }
             Style::Highlight => {
+                mark = true;
                 run.background_color = Some(rgb(theme.highlight_bg.to_u32_rgb()).into());
                 run.color = rgb(theme.highlight_fg.to_u32_rgb()).into();
             }
             Style::Code => {
+                literal = true;
                 run.font.family = theme.mono_font_family.clone().into();
                 run.font.fallbacks = Some(FontFallbacks::from_fonts(
                     theme
@@ -249,6 +291,7 @@ fn styled(
             }
             Style::Quote => run.color = rgb(theme.text_muted.to_u32_rgb()).into(),
             Style::Alert(kind) => {
+                alert = true;
                 let color = match kind {
                     BlockQuoteKind::Note => theme.alert_note,
                     BlockQuoteKind::Tip => theme.alert_tip,
@@ -272,6 +315,7 @@ fn styled(
                 })
             }
             Style::Superscript | Style::Subscript => {
+                note = style == Style::Superscript;
                 run.color = rgb(theme.meta_color.to_u32_rgb()).into();
             }
             _ => {}
@@ -283,7 +327,12 @@ fn styled(
     if let Some(c) = explicit_bg {
         run.background_color = Some(rgb(c).into());
     }
-    run
+    InlineInk {
+        run,
+        mark: mark && explicit_bg.is_none() && !literal,
+        note: note && explicit_fg.is_none() && !literal,
+        alert: alert && explicit_fg.is_none() && !literal && !semantic_fg && !mark,
+    }
 }
 
 fn quote_depth(source: &str) -> u8 {
@@ -352,6 +401,13 @@ pub(super) fn row_with_editing(
         gutter_label: None,
         code_lang: None,
         collapsed: false,
+        marks: vec![],
+        notes: vec![],
+        alerts: vec![],
+        anchor: at,
+        note_definition: false,
+        use_stroke: false,
+        heading: false,
         decor: RowDecor::None,
     };
     let mut muted_syntax = base.clone();
@@ -370,6 +426,9 @@ pub(super) fn row_with_editing(
         let caret_on_row = at <= caret && caret <= end;
         let defer_commit = active_editing_line && caret_on_row;
         let is_block_first = at <= block.source.start;
+        if block.kind == BlockKind::Container(TagEnd::FootnoteDefinition) && is_block_first {
+            result.note_definition = true;
+        }
         let is_block_last = end.saturating_add(2) >= block.source.end;
 
         // Fold single inter-block blank lines (`\n` / `\r\n`) into pure typographic margins.
@@ -439,6 +498,7 @@ pub(super) fn row_with_editing(
         };
         if let Some(level) = heading_level {
             is_heading_block = true;
+            result.heading = true;
             if !caret_on_row && !defer_commit && !is_block_first {
                 let trimmed_setext = source.trim();
                 if !trimmed_setext.is_empty()
@@ -662,7 +722,7 @@ pub(super) fn row_with_editing(
                                 .filter(|r| r.display.start <= pair[0] && r.display.end >= pair[1])
                                 .map(|r| r.style),
                         );
-                        result.append(text, src, true, run);
+                        result.append_rich(text, src, true, run);
                     }
                 }
                 _ => {
@@ -684,15 +744,15 @@ pub(super) fn row_with_editing(
                     let single_line_summary_sep =
                         display == "\n" && source_piece.eq_ignore_ascii_case("</summary>");
                     if single_line_summary_sep && !caret_on_row && !defer_commit {
-                        result.append("  ", a..b, false, run);
+                        result.append_rich("  ", a..b, false, run);
                     } else if a != segment.source.start
                         || b != segment.source.end
                         || display.contains(['\r', '\n'])
                         || (caret_on_row && display == "<br>")
                     {
-                        result.append(source_piece, a..b, true, run);
+                        result.append_rich(source_piece, a..b, true, run);
                     } else {
-                        result.append(display, a..b, false, run);
+                        result.append_rich(display, a..b, false, run);
                     }
                 }
             }
@@ -740,6 +800,93 @@ mod tests {
             underline: None,
             strikethrough: None,
         }
+    }
+
+    #[test]
+    fn note_and_mark_ink_requires_projected_semantics_and_respects_author_colors() {
+        use papyrus_markdown::projection::Style;
+        let mut theme = (*crate::test_theme(papyrus_theme::ThemeId::default())).clone();
+        theme.strokes.highlight.overhang_px = 1.5;
+        theme.strokes.annotation.show_marker = true;
+        let text = "==第一段== 普通 CAUTION 批注 脚注 ==第二段==";
+        let dialect = papyrus_config::DialectOptions {
+            enable_highlight: true,
+            ..Default::default()
+        };
+        let stop = AtomicBool::new(false);
+        let parsed =
+            papyrus_markdown::parse_with_dialect(&Document::new(text).snapshot(), &dialect, &stop)
+                .unwrap();
+        let projection =
+            papyrus_markdown::projection::project_with_dialect(&parsed, text, &dialect, &stop)
+                .unwrap();
+        let mut line = row(&projection, text, 0, u64::MAX, &base(), &theme, 17.).unwrap();
+        assert_eq!(line.marks.len(), 2);
+        assert!(line.notes.is_empty() && line.alerts.is_empty());
+        assert_eq!(&line.text[line.marks[0].clone()], "第一段");
+        assert_eq!(&line.text[line.marks[1].clone()], "第二段");
+        let original = line.boundaries.clone();
+        line.apply_ink(&theme);
+        assert_eq!(line.boundaries, original);
+        assert!(line.runs.iter().all(|r| r.background_color.is_none()));
+        let span = super::styled(
+            &base(),
+            &theme,
+            [Style::Highlight, Style::BackgroundColor(0x123456)].into_iter(),
+        );
+        assert!(!span.mark);
+        assert_eq!(span.run.background_color, Some(rgb(0x123456).into()));
+        let span = super::styled(&base(), &theme, [Style::Code, Style::Highlight].into_iter());
+        assert!(!span.mark);
+    }
+
+    #[test]
+    fn alerts_keep_body_and_ordinary_words_distinct() {
+        let theme = crate::test_theme(papyrus_theme::ThemeId::default());
+        for input in [
+            "CAUTION",
+            "WARNING",
+            "批注",
+            "脚注",
+            "[^字面]",
+            "~~CAUTION~~",
+        ] {
+            let projected = project_text(input);
+            let item = row(&projected, input, 0, u64::MAX, &base(), &theme, 17.).unwrap();
+            assert!(item.alerts.is_empty() && item.notes.is_empty() && !item.note_definition);
+        }
+    }
+    #[test]
+    fn footnote_markers_map_to_labels_only_and_code_stays_literal() {
+        let text = "正文[^1] 与 `[^1]`\n\n[^1]: 批注内容\n";
+        let map = project_text(text);
+        let theme = crate::test_theme(papyrus_theme::ThemeId::default());
+        let first = row(
+            &map,
+            text.lines().next().unwrap(),
+            0,
+            u64::MAX,
+            &base(),
+            &theme,
+            17.,
+        )
+        .unwrap();
+        assert_eq!(first.notes.len(), 1);
+        assert_eq!(&first.text[first.notes[0].clone()], "[^1]");
+        let at = text.rfind("[^1]:").unwrap();
+        let last = row(
+            &map,
+            text[at..].trim_end(),
+            at as u64,
+            u64::MAX,
+            &base(),
+            &theme,
+            17.,
+        )
+        .unwrap();
+        assert!(last.note_definition);
+        assert_eq!(last.notes.len(), 1);
+        assert_eq!(&last.text[last.notes[0].clone()], "[^1]: ");
     }
 
     #[test]

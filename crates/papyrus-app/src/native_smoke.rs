@@ -498,6 +498,15 @@ fn theme_case(case: String, index: papyrus_theme::Catalog, safe: bool) {
     };
     let expected = std::env::var("PAPYRUS_EXPECT_ID").unwrap();
     let source="# 主题窗口 · 繁體字 e\u{301}\n\n正文 中文、English 42 👨‍👩‍👧‍👦 与行内代码\n\n~~~rust\nlet ink = 42; // 注释\n~~~\n".repeat(8);
+    let paper = case == "paper";
+    let showcase = paper && std::env::var_os("PAPYRUS_PAPER_SHOWCASE").is_some();
+    let source = if paper {
+        let test = std::path::PathBuf::from(std::env::var_os("PAPYRUS_DATA_DIR").unwrap())
+            .join("sample.md");
+        std::fs::read_to_string(test).unwrap()
+    } else {
+        source
+    };
     gpui_platform::application().run(move|cx|{
         papyrus_editor::bind_keys(cx);
         theme_catalog::install(index,&prefs,cx);
@@ -508,6 +517,19 @@ fn theme_case(case: String, index: papyrus_theme::Catalog, safe: bool) {
             let view=cx.new(|c|Papyrus::new(w,c,None,safe));
             view.update(cx,|app,c|{
                 app.editor.update(c,|e,c|e.replace_document(Document::new(&source),w,c));
+                if paper{
+                    app.editor.update(c,|e,c|{
+                        let mut opt=e.dialect.clone();
+                        opt.enable_highlight=true;
+                        opt.enable_alert=true;
+                        e.set_dialect(opt,c);
+                    });
+                }
+                if paper{
+                    w.resize(gpui::size(px(1200.),px(807.)));
+                    app.dispatch_theme(ThemeAction::Paper(Paper::Ruled),w,c);
+                    app.editor.update(c,|e,c|{e.set_preview(true,c);e.probe_adjust("clear",c)});
+                }
                 eprintln!("startup id={} dark={} catalog={} diagnostics={} status={} scale={} size={:?} safe={}",app.active_theme.id,app.active_theme.is_dark,app.themes.len(),app.themes.diagnostics.len(),app.status,w.scale_factor(),w.viewport_size(),app.safe_mode);
                 let expected=if expected=="@shell"{
                     let d=AppSettings::default();
@@ -604,6 +626,83 @@ fn theme_case(case: String, index: papyrus_theme::Catalog, safe: bool) {
                             eprintln!("write_failure {}",app.status);
                         }
                     })).unwrap().unwrap();
+                    if paper{
+                        cx.update(|w,c|weak.update(c,|app,c|{
+                            let sample=c.new(|c|papyrus_editor::Editor::new(Document::new(""),c));
+                            sample.update(c,|e,c|{
+                                e.install_snapshot(app.active_theme.clone(),app.font_request.faces.clone(),c);
+                                e.probe_geometry(w,c);
+                            });
+                        })).unwrap().unwrap();
+                        let mut baseline=None;
+                        let mut mid=None;
+                        let mut sample_anchor=None;
+                        let probe:&[&str]=if showcase{
+                            &["paper-light","paper-dark","away","back","sample-rule","sample-dots","sample-select","clear","sample-notes","narrow","narrow125"]
+                        }else{&["main-light","main-dark","away","back","select","clear","short-dark","short-light","return-dark","compose","ime-switch","cancel-ime","detail","rewind","page","page-light","zoom125","zoom100","fold","preview","home","foot","foot-back","narrow","narrow-dark","narrow125","narrow-light125"]};
+                        for &tag in probe{
+                            cx.background_executor().timer(Duration::from_millis(400)).await;
+                            cx.update(|w,c|weak.update(c,|app,c|{
+                                match tag{
+                                    "short-dark"|"short-light"=>{
+                                        let dark=tag=="short-dark";
+                                        app.dispatch_theme(ThemeAction::DocumentMode(if dark{Mode::Dark}else{Mode::Light}),w,c);
+                                        app.dispatch_theme(ThemeAction::Paper(if dark{Paper::Dots}else{Paper::Ruled}),w,c);
+                                        app.editor.update(c,|e,c|e.probe_adjust(if dark{"zoom125"}else{"zoom100"},c));
+                                    }
+                                    "sample-rule"=>{
+                                        app.dispatch_theme(ThemeAction::DocumentMode(Mode::Light),w,c);
+                                        app.dispatch_theme(ThemeAction::Paper(Paper::Ruled),w,c);
+                                        app.editor.update(c,|e,c|e.probe_adjust(tag,c));
+                                    }
+                                    "main-dark"|"page-light"|"return-dark"|"paper-dark"|"sample-dots"=>{
+                                        let dark=tag!="page-light";
+                                        app.dispatch_theme(ThemeAction::DocumentMode(if dark{Mode::Dark}else{Mode::Light}),w,c);
+                                        app.dispatch_theme(ThemeAction::Paper(if dark{Paper::Dots}else{Paper::Ruled}),w,c);
+                                    }
+                                    "compose"|"cancel-ime"=>app.editor.update(c,|e,c|e.probe_input(tag,w,c)),
+                                    "ime-switch"=>app.dispatch_theme(ThemeAction::Paper(Paper::Ruled),w,c),
+                                    "foot"|"foot-back"=>app.editor.update(c,|e,c|e.probe_adjust(if tag=="foot"{"end-sample"}else{"reset-sample"},c)),
+                                    "narrow-dark"|"narrow-light125"=>{
+                                        let dark=tag=="narrow-dark";
+                                        app.dispatch_theme(ThemeAction::DocumentMode(if dark{Mode::Dark}else{Mode::Light}),w,c);
+                                        app.dispatch_theme(ThemeAction::Paper(if dark{Paper::Dots}else{Paper::Ruled}),w,c);
+                                    }
+                                    "narrow"=>w.resize(gpui::size(px(740.),px(807.))),
+                                    _=>app.editor.update(c,|e,c|e.probe_adjust(if tag=="narrow125"{"zoom125"}else{tag},c)),
+                                }
+                            })).unwrap().unwrap();
+                            cx.background_executor().timer(Duration::from_millis(430)).await;
+                            cx.update(|w,c|weak.update(c,|app,c|{
+                                let e=app.editor.read(c);
+                                e.probe_frame(tag);
+                                if matches!(tag,"sample-rule"|"sample-dots"){
+                                    let (src,y)=e.probe_anchor().unwrap();
+                                    let (origin,y0)=*sample_anchor.get_or_insert((src,y));
+                                    assert_eq!(src,origin);
+                                    assert!((y-y0).abs()<=1.);
+                                }
+                                if matches!(tag,"page"|"page-light"|"zoom125"|"zoom100"|"fold"|"preview"){
+                                    let (source,y)=e.probe_anchor().unwrap();
+                                    let (expected,top)=*mid.get_or_insert((source,y));
+                                    let anchored=e.probe_source_y(expected).expect("source anchor was lost");
+                                    eprintln!("REFLOW {tag} baseline={expected} observed_first={source} first_y={y} anchor_y={anchored} delta={}",(anchored-top).abs());
+                                    if tag!="fold"{assert_eq!(source,expected,"{tag}");}
+                                    assert!((anchored-top).abs()<=1.,"{tag} y={anchored} top={top}");
+                                }
+                                if tag=="ime-switch"{assert!(e.is_composing());assert_eq!(e.snapshot().paper.pattern,papyrus_theme::Pattern::Dots);}
+                                if tag=="cancel-ime"{assert!(!e.is_composing());assert_eq!(e.snapshot().paper.pattern,papyrus_theme::Pattern::Ruled);}
+                                eprintln!("SHOT {tag} dpi={} size={:?} pattern={:?}",w.scale_factor(),w.viewport_size(),app.active_theme.paper.pattern);
+                                if matches!(tag,"paper-light"|"paper-dark"|"main-light"|"main-dark"|"back"|"rewind"|"short-dark"|"short-light"|"home"|"foot-back"){
+                                    let (source,y)=e.probe_anchor().unwrap();
+                                    let (expected,top)=*baseline.get_or_insert((source,y));
+                                    assert_eq!(source,expected);
+                                    assert!((y-top).abs()<=1.,"{tag} y={y} top={top}");
+                                }
+                                assert_eq!(e.document.prefix(source.len() as u64+1).unwrap(),source);
+                            })).unwrap().unwrap();
+                        }
+                    }
                     cx.background_executor().timer(Duration::from_millis(250)).await;
                     cx.update(|_,c|{
                         if let Some(peer)=peer{

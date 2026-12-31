@@ -4,6 +4,8 @@ mod ime;
 mod input;
 mod navigation;
 mod paint;
+#[cfg(feature = "native-smoke")]
+mod paper_probe;
 mod parsing;
 use gpui::{prelude::*, *};
 use papyrus_core::{Affinity, Document, EditGroup};
@@ -141,6 +143,8 @@ struct Row {
     font_size: Pixels,
     shape: ShapedLine,
     stops: layout::Stops,
+    highlights: Vec<Range<Pixels>>,
+    rule: bool,
     cell: Option<Bounds<Pixels>>,
     // Display byte boundaries paired with their original document offsets.
     boundaries: Option<Vec<(usize, u64)>>,
@@ -264,6 +268,13 @@ pub struct Editor {
     grid: grid::Grids,
     document_fonts: DocumentFonts,
     pending_fonts: Option<DocumentFonts>,
+    strokes: std::cell::RefCell<paint::strokes::Cache>,
+    #[cfg(feature = "native-smoke")]
+    probe_scale: Option<f32>,
+    reflow_row: Option<(u64, Pixels)>,
+    preview_anchor: Option<(u64, Pixels)>,
+    paper_tile: std::cell::RefCell<paint::paper::TileCache>,
+    paper_origin: paint::paper::ScrollOrigin,
     shapes: layout::ShapeCache,
     pending_rectangle: Option<(u64, u64, u64)>,
     pictures: pictures::Pictures,
@@ -367,6 +378,13 @@ impl Editor {
             grid: Default::default(),
             document_fonts: Default::default(),
             pending_fonts: None,
+            strokes: Default::default(),
+            #[cfg(feature = "native-smoke")]
+            probe_scale: None,
+            reflow_row: None,
+            preview_anchor: None,
+            paper_tile: Default::default(),
+            paper_origin: Default::default(),
             shapes: Default::default(),
             pending_rectangle: None,
             pictures: Default::default(),
@@ -422,6 +440,9 @@ impl Editor {
         self.grid = Default::default();
         self.shapes = Default::default();
         self.pending_rectangle = None;
+        self.preview_anchor = None;
+        self.reflow_row = None;
+        self.paper_origin = Default::default();
         self.pictures.clear(window);
         self.path = None;
         self.skip = 0.;
@@ -451,6 +472,8 @@ impl Editor {
         if self.preview == preview {
             return;
         }
+        self.keep_projection_anchor();
+        self.follow_caret = false;
         self.editing_line = None;
         self.preview = preview;
         self.link_target = None;
@@ -461,6 +484,7 @@ impl Editor {
         cx.notify();
     }
     pub fn suspend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.paper_tile.get_mut().discard(window);
         let was_composing = self.composition.is_some();
         self.cancel();
         self.cancel_parse();
@@ -760,6 +784,7 @@ impl Editor {
 
     pub fn toggle_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let anchor = self.viewport_anchor();
+        self.keep_projection_anchor();
         self.cancel();
         self.preview = !self.preview;
         self.pin = None;
@@ -788,7 +813,20 @@ impl Editor {
         self.install_fonts(fonts, cx);
     }
 
+    fn zoom_ratio(&self) -> f32 {
+        #[cfg(feature = "native-smoke")]
+        if let Some(f) = self.probe_scale {
+            return f;
+        }
+        self.zoom.factor()
+    }
     pub fn effective_font_size_px(&self) -> f32 {
+        #[cfg(feature = "native-smoke")]
+        if let Some(scale) = self.probe_scale {
+            return scale
+                * papyrus_theme::ViewZoom::default()
+                    .effective_font_size_px(self.theme().base_font_size_px, self.custom_font_size);
+        }
         self.zoom
             .effective_font_size_px(self.theme().base_font_size_px, self.custom_font_size)
     }
@@ -804,8 +842,46 @@ impl Editor {
         }
     }
 
+    fn keep_projection_anchor(&mut self) {
+        // Expanding a media block can expose source lines above the first
+        // visible text. Keep the original baseline while that row stays put.
+        let current = self.visible_source().or(self.reflow_row);
+        self.reflow_row = if self.preview {
+            self.preview_anchor = current;
+            current
+        } else {
+            self.preview_anchor
+                .take()
+                .filter(|(at, dy)| {
+                    let top = self.scrollbar.track.top() - px(4.);
+                    self.rows
+                        .iter()
+                        .any(|r| r.start == *at && (r.origin.y - top - *dy).abs() <= px(1.))
+                })
+                .or(current)
+        };
+    }
+    fn visible_source(&self) -> Option<(u64, Pixels)> {
+        let y = self.scrollbar.track.top() - px(4.);
+        if !self.scrollbar.scrollable || self.composition.is_some() {
+            return None;
+        }
+        // A folded display object may cover many source lines. The object
+        // has no editable text baseline. Use the first visible text row.
+        self.rows
+            .iter()
+            .find(|r| {
+                r.cell.is_none()
+                    && !r.shape.text.is_empty()
+                    && r.origin.y + r.height > y
+                    && r.origin.y < y + px(self.viewport)
+            })
+            .map(|r| (r.start, r.origin.y - y))
+    }
+
     pub fn set_zoom(&mut self, zoom: papyrus_theme::ViewZoom, cx: &mut Context<Self>) {
         if self.zoom != zoom {
+            self.reflow_row = self.visible_source().or(self.reflow_row);
             let old_factor = self.zoom.factor();
             let new_factor = zoom.factor();
             let anchor = self.viewport_anchor();
@@ -959,6 +1035,7 @@ impl Editor {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        self.preview_anchor = None;
         self.pin = None;
         if self.is_preview()
             && self.pending_rectangle == Some((self.document.version(), self.anchor, self.caret))
@@ -1042,6 +1119,7 @@ impl Editor {
                 }
                 let old_caret_y = self.row_for(self.caret).map(|i| self.rows[i].origin.y);
                 let next = self.clamp_edit_pos(next);
+                self.preview_anchor = None;
                 self.top = self.clamp_edit_pos(change.map.map(self.top, Affinity::Left));
                 self.caret = next;
                 self.anchor = next;
@@ -1198,6 +1276,7 @@ impl Editor {
         (self.effective_font_size_px() * theme.line_height).max(10.)
     }
     fn scroll_pixels(&mut self, delta_y: f32) {
+        self.preview_anchor = None;
         self.cancel();
         self.pin = None;
         self.link_target = None;
@@ -1447,6 +1526,7 @@ struct PageFrameGeometry {
 
 struct SourceSurface(Entity<Editor>);
 struct SurfacePaint {
+    paper: Option<paint::paper::View>,
     media: Vec<rich_media::Media>,
     floating_media: Vec<rich_media::Media>,
     pictures: Vec<pictures::Picture>,

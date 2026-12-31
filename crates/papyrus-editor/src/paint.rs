@@ -1,5 +1,7 @@
 //! Paint geometry computed by layout.
 use super::*;
+pub(super) mod paper;
+pub(super) mod strokes;
 
 impl Element for SourceSurface {
     type RequestLayoutState = ();
@@ -48,6 +50,9 @@ impl Element for SourceSurface {
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.0.clone()), cx);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             let theme = self.0.read(cx).theme();
+            let snapshot = self.0.read(cx).snapshot.clone();
+            let factor = self.0.read(cx).effective_font_size_px() / snapshot.roles.body.size_px;
+            let ink = &snapshot.strokes;
             let sel_rgba = (u32::from(theme.selection_bg.r) << 24)
                 | (u32::from(theme.selection_bg.g) << 16)
                 | (u32::from(theme.selection_bg.b) << 8)
@@ -66,6 +71,17 @@ impl Element for SourceSurface {
             let clip_bottom = bounds.bottom() + px(8.);
             let visible_y = |b: Bounds<Pixels>| b.bottom() >= clip_top && b.top() <= clip_bottom;
 
+            #[cfg(feature = "native-smoke")]
+            let ink_start = std::time::Instant::now();
+            if state.paper.is_some() {
+                let editor = self.0.read(cx);
+                paper::texture(
+                    &snapshot,
+                    state,
+                    window,
+                    &mut editor.paper_tile.borrow_mut(),
+                );
+            }
             if let (Some(frame), Some(frame_color)) = (state.page_frame, theme.page_frame_border) {
                 let border = rgb(frame_color.to_u32_rgb());
                 let y0 = frame.top.max(bounds.top());
@@ -106,6 +122,25 @@ impl Element for SourceSurface {
 
             for decor in &state.decorations {
                 match decor {
+                    layout::Decoration::NoteMarker { bounds: rect } => {
+                        if visible_y(*rect) && ink.annotation.show_marker {
+                            let width = px(ink.annotation.marker_width_px * factor);
+                            let h = rect.size.height.min(px(12. * factor));
+                            let origin = point(
+                                rect.left() - width - px(4. * factor),
+                                rect.top() + px(3. * factor),
+                            );
+                            if origin.x >= bounds.left() {
+                                window.paint_quad(
+                                    fill(
+                                        Bounds::new(origin, size(width, h)),
+                                        rgb(snapshot.ink.annotation.to_u32_rgb()),
+                                    )
+                                    .corner_radii(width * 0.5),
+                                );
+                            }
+                        }
+                    }
                     layout::Decoration::HeadingUnderline { bounds: rect } => {
                         if !visible_y(*rect) {
                             continue;
@@ -161,11 +196,16 @@ impl Element for SourceSurface {
                         }
                     }
                     layout::Decoration::LeftBar {
+                        depth,
+                        anchor,
                         bounds: rect,
                         color,
                         bar_width,
                         tint_alpha,
                     } => {
+                        if !visible_y(*rect) {
+                            continue;
+                        }
                         let rect = *rect;
                         let color = *color;
                         let bar_width = *bar_width;
@@ -177,12 +217,51 @@ impl Element for SourceSurface {
                                 | u32::from(tint_alpha);
                             window.paint_quad(fill(rect, rgba(tint)));
                         }
+                        if *depth > 0 && ink.quote.amplitude_px > 0. {
+                            let view = state.paper;
+                            let offset = view.map_or(0., |v| {
+                                v.scroll + f64::from(f32::from(rect.top() - v.clip.top()))
+                            });
+                            let mut paths = self.0.read(cx).strokes.borrow_mut();
+                            paths.draw(
+                                window,
+                                strokes::Region {
+                                    bounds: rect,
+                                    offset,
+                                    anchor: *anchor,
+                                    depth: *depth,
+                                },
+                                &snapshot,
+                                factor,
+                            );
+                            continue;
+                        }
                         window.paint_quad(fill(
                             Bounds::new(rect.origin, size(px(bar_width), rect.size.height)),
                             rgb(color.to_u32_rgb()),
                         ));
                     }
-                    layout::Decoration::HorizontalRule { bounds: rect } => {
+                    layout::Decoration::HorizontalRule {
+                        bounds: rect,
+                        anchor,
+                    } => {
+                        if !visible_y(*rect) {
+                            continue;
+                        }
+                        if ink.divider.amplitude_px > 0. {
+                            self.0.read(cx).strokes.borrow_mut().draw(
+                                window,
+                                strokes::Region {
+                                    bounds: *rect,
+                                    offset: 0.,
+                                    anchor: *anchor,
+                                    depth: 0,
+                                },
+                                &snapshot,
+                                factor,
+                            );
+                            continue;
+                        }
                         let rect = *rect;
                         let mid_y = rect.origin.y + rect.size.height * 0.5;
                         window.paint_quad(fill(
@@ -272,6 +351,21 @@ impl Element for SourceSurface {
                 }
             }
 
+            #[cfg(feature = "native-smoke")]
+            if state.paper.is_some()
+                && std::env::var("PAPYRUS_THEME_CASE").as_deref() == Ok("paper")
+            {
+                eprintln!(
+                    "background_and_blocks_us={} viewport_rows={} marker_bytes={}",
+                    ink_start.elapsed().as_micros(),
+                    state.rows.len(),
+                    state
+                        .rows
+                        .iter()
+                        .map(|r| r.highlights.capacity() * std::mem::size_of::<Range<Pixels>>())
+                        .sum::<usize>()
+                );
+            }
             for cell in &state.cells {
                 if !visible_y(cell.bounds) {
                     continue;
@@ -313,7 +407,15 @@ impl Element for SourceSurface {
                     }
                 } else {
                     window.paint_quad(fill(cell.bounds, rgb(theme.border_color.to_u32_rgb())));
-                    window.paint_quad(fill(cell.bounds.inset(px(0.85)), bg));
+                    let half = if ink.table != papyrus_theme::Stroke::default() {
+                        let physical = (ink.table.width_px * factor * window.scale_factor())
+                            .round()
+                            .max(1.);
+                        px(physical / window.scale_factor() * 0.5)
+                    } else {
+                        px(0.85)
+                    };
+                    window.paint_quad(fill(cell.bounds.inset(half), bg));
                 }
             }
             for media in &state.media {
@@ -348,6 +450,20 @@ impl Element for SourceSurface {
                 if row.origin.y + row.height < clip_top || row.origin.y > clip_bottom {
                     continue;
                 }
+                let _ = row.shape.paint_background(
+                    row.origin,
+                    row.height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+                if !row.highlights.is_empty() {
+                    let mask = row.cell.map_or(bounds, |cell| cell.intersect(&bounds));
+                    window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
+                        paper::highlight(&snapshot, row, window)
+                    });
+                }
                 if !(row.cell.is_some() && state.cells.iter().any(|c| c.selected))
                     && !state.selection.is_empty()
                     && state.selection.start < row.next
@@ -358,14 +474,6 @@ impl Element for SourceSurface {
                         rgba(sel_rgba),
                     ));
                 }
-                let _ = row.shape.paint_background(
-                    row.origin,
-                    row.height,
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
                 let _ = row
                     .shape
                     .paint(row.origin, row.height, TextAlign::Left, None, window, cx);

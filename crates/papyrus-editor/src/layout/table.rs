@@ -12,7 +12,7 @@ impl Editor {
         w: &Window,
     ) -> (u64, f32) {
         let theme = self.theme();
-        let zoom_f = self.zoom.factor();
+        let zoom_f = self.zoom_ratio();
         let font_size = self.effective_font_size_px();
         let row_h = self.base_row_height();
         let cell_pad_x = 9. * zoom_f;
@@ -64,6 +64,7 @@ impl Editor {
                         font_size,
                     )
                     .unwrap_or_else(|| plain(text, &run, font_size, row_h));
+                    line.apply_ink(&self.snapshot);
                     self.document_fonts.route(&mut line, &self.snapshot.roles);
                     let shape = line.shape(w);
                     let stops = shaping::Stops::new(&shape, &line.runs);
@@ -207,6 +208,7 @@ impl Editor {
                 .copied()
                 .unwrap_or(papyrus_markdown::table::ColumnAlign::Left);
             let cell_width = (widths[c] - cell_pad_x * 2.).max(24.);
+            line.apply_ink(&self.snapshot);
             self.document_fonts.route(&mut line, &self.snapshot.roles);
             let (mut line, inline, active_cell_math, _cell_diags) =
                 if !row_events.is_empty() && !caret_in_cell {

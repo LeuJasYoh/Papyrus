@@ -1,9 +1,14 @@
 #requires -Version 7.0
 [CmdletBinding()]
-param()
+param([string]$PaperDocument,[switch]$Showcase)
 $ErrorActionPreference='Stop'
 $repo=Split-Path $PSScriptRoot
-$dir=New-Item -ItemType Directory -Path "$repo/target/M2 中文 验收-$([guid]::NewGuid())"
+if ($Showcase) {
+    if ($PaperDocument) { throw "Select one test input" }
+    $PaperDocument=Join-Path $repo 'fixtures/showcase/中文排版综合示范.md'
+}
+$stage=if($PaperDocument){'M3'}else{'M2'}
+$dir=New-Item -ItemType Directory -Path "$repo/target/$stage 中文 验收-$([guid]::NewGuid())"
 Write-Host $dir.FullName
 $install=New-Item -ItemType Directory -Path "$dir/便携 安装"
 $exe=Join-Path $install.FullName papyrus.exe
@@ -34,6 +39,8 @@ function Invoke-Case([string]$case,[string]$id,[int]$expected=0) {
     $config.UseShellExecute=$false
     $config.RedirectStandardError=$true
     $config.StandardErrorEncoding=[Text.Encoding]::UTF8
+    $config.Environment.Remove('PAPYRUS_PAPER_SHOWCASE') | Out-Null
+    if ($Showcase) { $config.Environment['PAPYRUS_PAPER_SHOWCASE']='1' }
     $config.Environment['PAPYRUS_THEME_CASE']=$case
     $config.Environment['PAPYRUS_EXPECT_ID']=$id
     $config.Environment['PAPYRUS_CONFIG_DIR']=$user
@@ -41,6 +48,12 @@ function Invoke-Case([string]$case,[string]$id,[int]$expected=0) {
     $config.Environment.Remove('PAPYRUS_FONT_CASE') | Out-Null
     $proc=[Diagnostics.Process]::Start($config)
     try {
+        if ($case -eq 'paper') {
+            & "$PSScriptRoot/capture_paper.ps1" -Instance $proc -OutputFolder $dir.FullName
+            if ($proc.ExitCode -ne 0 -or !(Select-String -LiteralPath $log -SimpleMatch 'THEME_PASS paper' -Quiet)){throw "failed paper probe $log"}
+            "paper exit=0" | Set-Content "$dir/codes.txt"
+            return
+        }
         $task=$proc.StandardError.ReadToEndAsync()
         if (!$proc.WaitForExit(18000)) {
             if (!$proc.HasExited){$proc.Kill()}
@@ -62,6 +75,19 @@ function Invoke-Case([string]$case,[string]$id,[int]$expected=0) {
     }
 }
 
+if ($PaperDocument) {
+    if (!(Test-Path -LiteralPath $PaperDocument -PathType Leaf)) {throw "no test document"}
+    New-Item -ItemType Directory -Force -Path $local | Out-Null
+    Copy-Item -LiteralPath $PaperDocument -Destination "$local/sample.md"
+    if ($Showcase) {
+        $diagram=Join-Path $repo 'fixtures/showcase/排版管线示意.svg'
+        Copy-Item -LiteralPath $diagram -Destination $local
+        if ((Get-FileHash -LiteralPath $PaperDocument).Hash -ne (Get-FileHash -LiteralPath "$local/sample.md").Hash){throw "test document mismatch"}
+    }
+    Set-Slots Vellum
+    Invoke-Case paper Vellum
+    return
+}
 Set-Slots 'github'
 Invoke-Case matrix github
 Invoke-Case restart Vellum
