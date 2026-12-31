@@ -15,8 +15,12 @@
 //! Callers must pass a frozen document snapshot as `source`; this module does
 //! not read the document itself. PDF export is handled elsewhere.
 
+pub mod assets;
+pub mod css;
+
+use std::collections::HashSet;
 use std::fs;
-use std::io::{self, Cursor, Read};
+use std::io::{self, Cursor, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 #[cfg(test)]
@@ -31,7 +35,9 @@ use std::{fs::OpenOptions, path::PathBuf};
 use image::ImageFormat;
 use pulldown_cmark::{CowStr, Event, Tag, TagEnd, html};
 use resvg::usvg::roxmltree;
+use sha2::{Digest, Sha256};
 
+use crate::render_snapshot::{ExportContext, ExportFormat, HtmlDelivery, OffscreenContext};
 use crate::vector;
 
 /// Maximum size of a single embedded image (4 MiB).
@@ -86,24 +92,199 @@ pub fn html_with_sidebar(
     Ok(document_with_toc(&title, &body, toc.as_deref()))
 }
 
-/// Export using a frozen M5a [`crate::render_snapshot::ExportContext`].
+/// Export using a frozen M5a/M5b [`ExportContext`], returning the rendered HTML string.
 ///
-/// Validates strict font requirements before generating output. In M5a this entry
-/// point preserves existing HTML generation semantics while establishing the stable
-/// frozen contract consumed by M5b's Vellum CSS and offline-directory writer.
-pub fn html_with_context(ctx: &crate::render_snapshot::ExportContext) -> io::Result<String> {
+/// Validates strict font requirements before generating output. For `PlainHtml`,
+/// emits unstyled HTML; for styled `Html`, uses M5b's [`html_with_presentation`].
+pub fn html_with_context(ctx: &ExportContext) -> io::Result<String> {
+    let never = AtomicBool::new(false);
+    html_with_presentation(ctx, &never).map(|(html, _)| html)
+}
+
+/// Export a single-file HTML document using a frozen [`ExportContext`] with
+/// full M5b theme CSS, controlled font aliases, selective/full `@font-face`
+/// embedding, offscreen media reuse, and cancellation support.
+pub fn html_with_presentation(
+    ctx: &ExportContext,
+    cancel: &AtomicBool,
+) -> io::Result<(String, assets::HtmlExportReport)> {
     ctx.validate()?;
-    match ctx.format {
-        crate::render_snapshot::ExportFormat::PlainHtml => {
-            html_without_styles(&ctx.source, ctx.document_path.as_deref(), &ctx.dialect)
-        }
-        _ => html_with_sidebar(
+    if cancel.load(Ordering::Acquire) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "export canceled",
+        ));
+    }
+    let title = ctx
+        .document_path
+        .as_deref()
+        .and_then(|p| p.file_stem())
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Papyrus 导出".to_owned());
+
+    if ctx.format == ExportFormat::PlainHtml {
+        let html = html_without_styles(&ctx.source, ctx.document_path.as_deref(), &ctx.dialect)?;
+        let report = assets::HtmlExportReport {
+            delivery: HtmlDelivery::SingleFile,
+            embed_full_cjk: false,
+            html_bytes: html.len(),
+            assets_dir_name: None,
+            fonts: Vec::new(),
+            licenses: Vec::new(),
+            image_count: 0,
+            code_base64_bytes: 0,
+            cjk_base64_bytes: 0,
+            diagnostics: ctx.diagnostics.clone(),
+        };
+        return Ok((html, report));
+    }
+
+    let offscreen = ctx.offscreen_context(2.0, None);
+    let mut image_sink = ImageSink::InlineDataUrl;
+    let (body, toc, image_count) = render_html_body_with_context(
+        &ctx.source,
+        ctx.document_path.as_deref(),
+        &ctx.dialect,
+        ctx.html_include_sidebar,
+        true,
+        Some(&offscreen),
+        &mut image_sink,
+    );
+    if cancel.load(Ordering::Acquire) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "export canceled",
+        ));
+    }
+
+    let used_code = assets::detect_code_faces_used(&body);
+    let prepared = assets::prepare_single_file_fonts(ctx, used_code, cancel)?;
+    let stylesheet = css::build_stylesheet(ctx, &prepared.faces, CSS);
+    let html = document_with_style_and_licenses(
+        &title,
+        &body,
+        toc.as_deref(),
+        &stylesheet,
+        &prepared.license_comments,
+    );
+    let mut diagnostics = ctx.diagnostics.clone();
+    diagnostics.extend(prepared.diagnostics);
+    let licenses = prepared
+        .records
+        .iter()
+        .filter_map(|r| r.license_relative_path.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let report = assets::HtmlExportReport {
+        delivery: HtmlDelivery::SingleFile,
+        embed_full_cjk: ctx.presentation.embed_full_cjk,
+        html_bytes: html.len(),
+        assets_dir_name: None,
+        fonts: prepared.records,
+        licenses,
+        image_count,
+        code_base64_bytes: prepared.code_base64_bytes,
+        cjk_base64_bytes: prepared.cjk_base64_bytes,
+        diagnostics,
+    };
+    Ok((html, report))
+}
+
+/// Export HTML to `target_html` using the frozen [`ExportContext`], supporting
+/// `PlainHtml`, Lightweight Single-File, Full CJK Single-File, and Offline
+/// Directory (`<stem>.html` + `<stem>.assets/{fonts,licenses,images}`).
+///
+/// Never overwrites an existing `target_html`. On cancel or error, cleans up
+/// only resources newly created by this export job.
+pub fn export_html_to_path(
+    ctx: &ExportContext,
+    target_html: &Path,
+    cancel: &AtomicBool,
+) -> io::Result<assets::HtmlExportReport> {
+    ctx.validate()?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "export canceled",
+        ));
+    }
+    if target_html.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("export target already exists: {}", target_html.display()),
+        ));
+    }
+
+    if ctx.format == ExportFormat::Html && ctx.presentation.html_delivery == HtmlDelivery::Directory
+    {
+        let title = ctx
+            .document_path
+            .as_deref()
+            .and_then(|p| p.file_stem())
+            .or_else(|| target_html.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Papyrus 导出".to_owned());
+        let assets_dir_name = assets::assets_dir_name_for_html(target_html)?;
+        let encoded_prefix = assets::percent_encode_rel_path(&assets_dir_name);
+        let offscreen = ctx.offscreen_context(2.0, None);
+        let mut collected_images = Vec::new();
+        let mut image_sink = ImageSink::Directory {
+            encoded_assets_prefix: &encoded_prefix,
+            assets: &mut collected_images,
+            seen: HashSet::new(),
+        };
+        let (body, toc, _img_count) = render_html_body_with_context(
             &ctx.source,
             ctx.document_path.as_deref(),
             &ctx.dialect,
             ctx.html_include_sidebar,
-        ),
+            true,
+            Some(&offscreen),
+            &mut image_sink,
+        );
+        return assets::write_directory_bundle(
+            ctx,
+            target_html,
+            &collected_images,
+            |font_faces, license_rel_paths, _prefix| {
+                let stylesheet = css::build_stylesheet(ctx, font_faces, CSS);
+                let license_notes: Vec<String> = license_rel_paths
+                    .iter()
+                    .map(|rel| format!("Bundled font license: {rel}"))
+                    .collect();
+                Ok(document_with_style_and_licenses(
+                    &title,
+                    &body,
+                    toc.as_deref(),
+                    &stylesheet,
+                    &license_notes,
+                ))
+            },
+            cancel,
+        );
     }
+
+    let (html, report) = html_with_presentation(ctx, cancel)?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "export canceled",
+        ));
+    }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target_html)?;
+    let write_res = file
+        .write_all(html.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(target_html);
+        return Err(err);
+    }
+    Ok(report)
 }
 
 /// Export `source` as HTML without embedded theme styles (`HTML (without styles)`).
@@ -131,11 +312,34 @@ fn render_html_body_with_toc(
     include_toc: bool,
     styled: bool,
 ) -> (String, Option<String>) {
+    let mut sink = ImageSink::InlineDataUrl;
+    let (body, toc, _) =
+        render_html_body_with_context(source, path, dialect, include_toc, styled, None, &mut sink);
+    (body, toc)
+}
+
+fn render_html_body_with_context(
+    source: &str,
+    path: Option<&Path>,
+    dialect: &papyrus_config::DialectOptions,
+    include_toc: bool,
+    styled: bool,
+    offscreen: Option<&OffscreenContext>,
+    image_sink: &mut ImageSink<'_>,
+) -> (String, Option<String>, usize) {
     let options = papyrus_markdown::options_from_dialect(dialect);
     let mut budget = EmbedBudget::default();
     let norm = papyrus_markdown::math_input::input(source, options, dialect);
     let parser = crate::rich::export_events(source, &norm, options, dialect);
-    let mut events = sanitize(parser, path, &mut budget, dialect, styled);
+    let mut events = sanitize_with_context(
+        parser,
+        path,
+        &mut budget,
+        dialect,
+        styled,
+        offscreen,
+        image_sink,
+    );
     let toc = if include_toc {
         let mut entries: Vec<(u8, String, String)> = Vec::new();
         let mut cur: Option<(u8, String, String)> = None;
@@ -195,7 +399,7 @@ fn render_html_body_with_toc(
     };
     let mut body = String::new();
     html::push_html(&mut body, events.into_iter());
-    (body, toc)
+    (body, toc, budget.count)
 }
 
 fn extract_img_alt_attr(raw: &str) -> Option<String> {
@@ -594,6 +798,46 @@ struct EmbedBudget {
     count: usize,
 }
 
+/// Sink controlling whether exported images/rich-media become inline base64 data
+/// URLs (Single-File) or content-hashed relative files in `<stem>.assets/images/`
+/// (Offline Directory).
+enum ImageSink<'a> {
+    InlineDataUrl,
+    Directory {
+        encoded_assets_prefix: &'a str,
+        assets: &'a mut Vec<assets::HtmlImageAsset>,
+        seen: HashSet<String>,
+    },
+}
+
+impl ImageSink<'_> {
+    fn emit_image(&mut self, bytes: Vec<u8>, mime: &'static str, ext: &'static str) -> String {
+        match self {
+            Self::InlineDataUrl => format!("data:{mime};base64,{}", base64_encode(&bytes)),
+            Self::Directory {
+                encoded_assets_prefix,
+                assets,
+                seen,
+            } => {
+                let digest = Sha256::digest(&bytes);
+                let mut hex = String::with_capacity(32);
+                for b in &digest[..16] {
+                    hex.push_str(&format!("{b:02x}"));
+                }
+                let filename = format!("{hex}.{ext}");
+                if seen.insert(filename.clone()) {
+                    assets.push(assets::HtmlImageAsset {
+                        hash_filename: filename.clone(),
+                        mime,
+                        bytes,
+                    });
+                }
+                format!("{encoded_assets_prefix}/images/{filename}")
+            }
+        }
+    }
+}
+
 /// What to do with an image reference found in the source.
 enum ImageAction {
     /// Inline as a bounded base64 data URL.
@@ -872,11 +1116,46 @@ fn embedded_rich(
     source: &str,
     budget: &mut EmbedBudget,
     styled: bool,
+    offscreen: Option<&OffscreenContext>,
+    image_sink: &mut ImageSink<'_>,
 ) -> Option<Event<'static>> {
     if budget.count >= MAX_EMBED_COUNT || budget.total >= MAX_EMBED_TOTAL {
         return None;
     }
-    let pixels = crate::rich::render(kind, source, [25; 3])?;
+    let (pixels, width) = if let Some(ctx) = offscreen {
+        match kind {
+            crate::rich::Kind::Mermaid => {
+                let (img, logical) = crate::rich::diagram_preview_with_context(source, ctx)?;
+                let w = logical.0.ceil().max(1.0) as u32;
+                (img, w)
+            }
+            crate::rich::Kind::Display => {
+                let img = crate::rich::math_preview_with_context(source, true, ctx)?;
+                let w = (img.width() as f32 * kind.export_scale()).ceil().max(1.0) as u32;
+                (img, w)
+            }
+            crate::rich::Kind::Inline => {
+                let img = crate::rich::math_preview_with_context(source, false, ctx)?;
+                let w = (img.width() as f32 * kind.export_scale()).ceil().max(1.0) as u32;
+                (img, w)
+            }
+            crate::rich::Kind::Svg | crate::rich::Kind::InlineSvg => {
+                let (img, logical) = crate::rich::standalone_svg_with_context(
+                    source,
+                    MAX_SVG_EXPORT_SIDE,
+                    MAX_SVG_EXPORT_SIDE,
+                    ctx,
+                )
+                .ok()?;
+                let w = logical.0.ceil().max(1.0) as u32;
+                (img, w)
+            }
+        }
+    } else {
+        let img = crate::rich::render(kind, source, [25; 3])?;
+        let w = (img.width() as f32 * kind.export_scale()).ceil().max(1.0) as u32;
+        (img, w)
+    };
     let png = encode_png(&pixels).ok()?;
     let bytes = png.len() as u64;
     if bytes > MAX_EMBED_BYTES || budget.total + bytes > MAX_EMBED_TOTAL {
@@ -884,8 +1163,7 @@ fn embedded_rich(
     }
     budget.count += 1;
     budget.total += bytes;
-    let factor = kind.export_scale();
-    let width = (pixels.width() as f32 * factor).ceil() as u32;
+    let src = image_sink.emit_image(png, "image/png", "png");
     let alt = if matches!(kind, crate::rich::Kind::Svg | crate::rich::Kind::InlineSvg) {
         "SVG"
     } else {
@@ -896,6 +1174,11 @@ fn embedded_rich(
         .replace('"', "&quot;")
         .replace('<', "&lt;")
         .replace('>', "&gt;");
+    let class_attr = match kind {
+        crate::rich::Kind::Inline | crate::rich::Kind::Display => " class=\"papyrus-math\"",
+        crate::rich::Kind::Mermaid => " class=\"papyrus-diagram\"",
+        crate::rich::Kind::Svg | crate::rich::Kind::InlineSvg => "",
+    };
     let tag = if styled {
         let style = if matches!(
             kind,
@@ -906,14 +1189,10 @@ fn embedded_rich(
             "display:block;margin:auto"
         };
         format!(
-            r#"<img alt="{alt}" width="{width}" style="max-width:100%;{style}" src="data:image/png;base64,{}">"#,
-            base64_encode(&png)
+            r#"<img{class_attr} alt="{alt}" width="{width}" style="max-width:100%;{style}" src="{src}">"#
         )
     } else {
-        format!(
-            r#"<img alt="{alt}" width="{width}" src="data:image/png;base64,{}">"#,
-            base64_encode(&png)
-        )
+        format!(r#"<img alt="{alt}" width="{width}" src="{src}">"#)
     };
     Some(Event::InlineHtml(CowStr::from(tag)))
 }
@@ -1020,12 +1299,14 @@ fn alert_title(kind: pulldown_cmark::BlockQuoteKind) -> &'static str {
 /// Rewrite the event stream so untrusted content cannot become active HTML,
 /// while permitting whitelisted inline formatting tags (`<u>`, `<mark>`, `<sub>`,
 /// `<sup>`, `<br>`) and dialect extensions (`==highlight==`, `~sub~`, `~~del~~`).
-fn sanitize<'a>(
+fn sanitize_with_context<'a>(
     parser: impl Iterator<Item = Event<'a>>,
     document: Option<&Path>,
     budget: &mut EmbedBudget,
     dialect: &papyrus_config::DialectOptions,
     styled: bool,
+    offscreen: Option<&OffscreenContext>,
+    image_sink: &mut ImageSink<'_>,
 ) -> Vec<Event<'static>> {
     let mut parser = parser.peekable();
     let mut out = Vec::new();
@@ -1047,7 +1328,16 @@ fn sanitize<'a>(
                 out.push(
                     dialect
                         .enable_inline_math
-                        .then(|| embedded_rich(crate::rich::Kind::Inline, &src, budget, styled))
+                        .then(|| {
+                            embedded_rich(
+                                crate::rich::Kind::Inline,
+                                &src,
+                                budget,
+                                styled,
+                                offscreen,
+                                image_sink,
+                            )
+                        })
                         .flatten()
                         .unwrap_or_else(|| Event::Text(format!("${src}$").into())),
                 );
@@ -1057,8 +1347,15 @@ fn sanitize<'a>(
                     continue;
                 }
                 out.push(
-                    embedded_rich(crate::rich::Kind::Display, &src, budget, styled)
-                        .unwrap_or_else(|| Event::Text(format!("$${src}$$").into())),
+                    embedded_rich(
+                        crate::rich::Kind::Display,
+                        &src,
+                        budget,
+                        styled,
+                        offscreen,
+                        image_sink,
+                    )
+                    .unwrap_or_else(|| Event::Text(format!("$${src}$$").into())),
                 );
             }
             Event::Start(Tag::CodeBlock(pulldown_cmark::CodeBlockKind::Fenced(info)))
@@ -1073,7 +1370,9 @@ fn sanitize<'a>(
                         _ => {}
                     }
                 }
-                if let Some(image) = embedded_rich(kind, &source, budget, styled) {
+                if let Some(image) =
+                    embedded_rich(kind, &source, budget, styled, offscreen, image_sink)
+                {
                     out.push(image)
                 } else {
                     out.push(Event::Start(Tag::CodeBlock(
@@ -1112,7 +1411,14 @@ fn sanitize<'a>(
                     }
                 }
                 if crate::rich::is_standalone_svg(&raw)
-                    && let Some(image) = embedded_rich(crate::rich::Kind::Svg, &raw, budget, styled)
+                    && let Some(image) = embedded_rich(
+                        crate::rich::Kind::Svg,
+                        &raw,
+                        budget,
+                        styled,
+                        offscreen,
+                        image_sink,
+                    )
                 {
                     out.push(image);
                     continue;
@@ -1142,8 +1448,14 @@ fn sanitize<'a>(
                     let (svg_buf, closed) = crate::rich::collect_inline_svg(&raw, &mut parser);
                     if closed
                         && crate::rich::is_standalone_svg(&svg_buf)
-                        && let Some(image) =
-                            embedded_rich(crate::rich::Kind::InlineSvg, &svg_buf, budget, styled)
+                        && let Some(image) = embedded_rich(
+                            crate::rich::Kind::InlineSvg,
+                            &svg_buf,
+                            budget,
+                            styled,
+                            offscreen,
+                            image_sink,
+                        )
                     {
                         out.push(image);
                     } else {
@@ -1312,11 +1624,12 @@ fn sanitize<'a>(
                 id,
             }) => {
                 let alt = collect_alt(&mut parser);
-                let (dest, keep_tag) = match resolve_image(&dest_url, document, budget) {
-                    ImageAction::Embed(data_url) => (CowStr::from(data_url), true),
-                    ImageAction::Keep => (dest_url.into_static(), true),
-                    ImageAction::Placeholder => (CowStr::from(String::new()), false),
-                };
+                let (dest, keep_tag) =
+                    match resolve_image(&dest_url, document, budget, offscreen, image_sink) {
+                        ImageAction::Embed(data_url) => (CowStr::from(data_url), true),
+                        ImageAction::Keep => (dest_url.into_static(), true),
+                        ImageAction::Placeholder => (CowStr::from(String::new()), false),
+                    };
                 if keep_tag {
                     out.push(Event::Start(Tag::Image {
                         link_type,
@@ -1504,7 +1817,13 @@ fn is_absolute_or_parent_escape(cleaned: &str) -> bool {
 /// images strictly contained within the document's directory are embedded;
 /// absolute paths and parent-directory escapes become placeholders so neither
 /// arbitrary host files nor local machine paths/usernames can ever leak.
-fn resolve_image(dest: &str, document: Option<&Path>, budget: &mut EmbedBudget) -> ImageAction {
+fn resolve_image(
+    dest: &str,
+    document: Option<&Path>,
+    budget: &mut EmbedBudget,
+    offscreen: Option<&OffscreenContext>,
+    image_sink: &mut ImageSink<'_>,
+) -> ImageAction {
     if !matches!(classify(dest), UrlKind::Local) {
         return ImageAction::Placeholder;
     }
@@ -1560,21 +1879,26 @@ fn resolve_image(dest: &str, document: Option<&Path>, budget: &mut EmbedBudget) 
         if bytes.is_empty() || bytes.len() as u64 > MAX_EMBED_BYTES {
             return ImageAction::Keep;
         }
-        let mime = match image::guess_format(&bytes) {
-            Ok(ImageFormat::Png) => Some("image/png"),
-            Ok(ImageFormat::Jpeg) => Some("image/jpeg"),
-            Ok(ImageFormat::Bmp) => Some("image/bmp"),
+        let raster_meta = match image::guess_format(&bytes) {
+            Ok(ImageFormat::Png) => Some(("image/png", "png")),
+            Ok(ImageFormat::Jpeg) => Some(("image/jpeg", "jpg")),
+            Ok(ImageFormat::Bmp) => Some(("image/bmp", "bmp")),
             _ => None,
         };
-        if let Some(mime) = mime {
+        if let Some((mime, ext)) = raster_meta {
             budget.total += bytes.len() as u64;
             budget.count += 1;
-            return ImageAction::Embed(format!("data:{mime};base64,{}", base64_encode(&bytes)));
+            return ImageAction::Embed(image_sink.emit_image(bytes, mime, ext));
         }
         if !looks_like_svg(candidate, &bytes) {
             return ImageAction::Keep;
         }
-        let Ok(rgba) = rasterize_svg(&bytes, MAX_SVG_EXPORT_SIDE, MAX_SVG_EXPORT_PIXELS) else {
+        let Ok(rgba) = rasterize_svg_with_context(
+            &bytes,
+            MAX_SVG_EXPORT_SIDE,
+            MAX_SVG_EXPORT_PIXELS,
+            offscreen,
+        ) else {
             return ImageAction::Keep;
         };
         let Ok(png) = encode_png(&rgba) else {
@@ -1586,7 +1910,7 @@ fn resolve_image(dest: &str, document: Option<&Path>, budget: &mut EmbedBudget) 
         }
         budget.total += png_len;
         budget.count += 1;
-        return ImageAction::Embed(format!("data:image/png;base64,{}", base64_encode(&png)));
+        return ImageAction::Embed(image_sink.emit_image(png, "image/png", "png"));
     }
     ImageAction::Keep
 }
@@ -1619,6 +1943,15 @@ pub(crate) fn rasterize_svg(
     max_side: u32,
     max_pixels: u64,
 ) -> io::Result<image::RgbaImage> {
+    rasterize_svg_with_context(bytes, max_side, max_pixels, None)
+}
+
+fn rasterize_svg_with_context(
+    bytes: &[u8],
+    max_side: u32,
+    max_pixels: u64,
+    offscreen: Option<&OffscreenContext>,
+) -> io::Result<image::RgbaImage> {
     if max_side == 0 || max_pixels == 0 {
         return Err(invalid_input("SVG export limits must be positive"));
     }
@@ -1647,13 +1980,17 @@ pub(crate) fn rasterize_svg(
         target_h = ((f64::from(target_h) * factor).floor() as u32).max(1);
     }
 
-    let raster = vector::rasterize(bytes, target_w, target_h)?;
+    let raster = if let Some(ctx) = offscreen {
+        vector::rasterize_with_context(bytes, target_w, target_h, ctx)?
+    } else {
+        vector::rasterize(bytes, target_w, target_h)?
+    };
     let (width, height) = raster.dimensions();
     if width == 0 || height == 0 || u64::from(width).saturating_mul(u64::from(height)) > max_pixels
     {
         return Err(invalid_input("rendered SVG exceeds the resource limit"));
     }
-    // `vector::rasterize` returns straight-alpha BGRA for GPUI; restore RGBA.
+    // `vector::rasterize*` returns straight-alpha BGRA for GPUI; restore RGBA.
     let mut data = raster.into_raw();
     for pixel in data.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
@@ -1950,12 +2287,32 @@ aside.papyrus-toc li { margin: 4px 0; }
 
 /// Assemble the final single-file document with optional outline sidebar.
 fn document_with_toc(title: &str, body: &str, toc: Option<&str>) -> String {
+    document_with_style_and_licenses(title, body, toc, CSS, &[])
+}
+
+fn document_with_style_and_licenses(
+    title: &str,
+    body: &str,
+    toc: Option<&str>,
+    stylesheet: &str,
+    license_comments: &[String],
+) -> String {
     let inner = if let Some(toc_html) = toc {
         format!(
             "<div class=\"papyrus-layout\">\n{toc_html}<main class=\"markdown-body\">\n{body}\n</main>\n</div>"
         )
     } else {
         format!("<main class=\"markdown-body\">\n{body}\n</main>")
+    };
+    let license_block = if license_comments.is_empty() {
+        String::new()
+    } else {
+        let joined = license_comments
+            .iter()
+            .map(|c| c.replace("--", "- -"))
+            .collect::<Vec<_>>()
+            .join("\n---\n");
+        format!("<!--\n{joined}\n-->\n")
     };
     format!(
         "<!DOCTYPE html>\n\
@@ -1965,7 +2322,8 @@ fn document_with_toc(title: &str, body: &str, toc: Option<&str>) -> String {
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
          <meta name=\"generator\" content=\"Papyrus\">\n\
          <title>{}</title>\n\
-         <style>\n{CSS}</style>\n\
+         {license_block}\
+         <style>\n{stylesheet}</style>\n\
          </head>\n\
          <body>\n\
          {inner}\n\

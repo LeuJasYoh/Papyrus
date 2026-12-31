@@ -142,25 +142,23 @@ impl Render for Papyrus {
             .on_action(cx.listener(|this, _: &ActualSize, w, c| {
                 this.apply_zoom(ViewZoom::reset(), w, c);
             }))
-            .on_action(cx.listener(|this, _: &ExportHtml, w, c| {
-                this.last_export = Some(export_ui::Format::Html);
-                this.export_to(export_ui::Format::Html, w, c)
+            .on_action(cx.listener(|this, _: &ExportHtml, _, c| {
+                this.open_export_dialog(export_ui::Format::Html, c);
             }))
             .on_action(cx.listener(|this, _: &ExportHtmlPlain, w, c| {
-                this.last_export = Some(export_ui::Format::PlainHtml);
+                this.last_export = Some(export_ui::LastExport::plain(export_ui::Format::PlainHtml));
                 this.export_to(export_ui::Format::PlainHtml, w, c);
             }))
-            .on_action(cx.listener(|this, _: &ExportPdf, w, c| {
-                this.last_export = Some(export_ui::Format::Pdf);
-                this.export_to(export_ui::Format::Pdf, w, c)
+            .on_action(cx.listener(|this, _: &ExportPdf, _, c| {
+                this.open_export_dialog(export_ui::Format::Pdf, c);
             }))
             .on_action(cx.listener(|this, _: &ExportDocx, w, c| {
-                this.last_export = Some(export_ui::Format::Pandoc);
+                this.last_export = Some(export_ui::LastExport::plain(export_ui::Format::Pandoc));
                 this.export_to(export_ui::Format::Pandoc, w, c)
             }))
             .on_action(cx.listener(|this, _: &ExportWithPrevious, w, c| {
-                if let Some(fmt) = this.last_export {
-                    this.export_to(fmt, w, c);
+                if let Some(last) = this.last_export.clone() {
+                    this.export_to_with_overrides(last.format, last.options, w, c);
                 } else {
                     this.status = "尚无上一次导出记录".into();
                     c.notify();
@@ -473,6 +471,9 @@ impl Render for Papyrus {
             })
             .when_some(self.shortcuts_overlay(cx), |d, overlay| d.child(overlay))
             .when_some(self.about_overlay(cx), |d, overlay| d.child(overlay))
+            .when_some(self.export_dialog_overlay(cx), |d, overlay| {
+                d.child(overlay)
+            })
             .when_some(self.menu_dropdown_overlay(window, cx), |d, overlay| {
                 d.child(overlay)
             })

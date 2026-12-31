@@ -1400,8 +1400,8 @@ impl Papyrus {
                     ExportStyleSetting::ExistingPreset { .. } => "沿用旧 HTML 样式",
                 };
                 let html_delivery_label = match self.settings.export.html_delivery {
-                    HtmlDeliveryMode::SingleFile => "单文件（轻量内联）",
-                    HtmlDeliveryMode::Directory => "离线目录（HTML + 资源文件夹）",
+                    HtmlDeliveryMode::SingleFile => "轻量单文件（默认，不内嵌完整文楷）",
+                    HtmlDeliveryMode::Directory => "离线目录（doc.html + doc.assets/ 含完整字体与许可）",
                 };
                 [
                     make_section(
@@ -1683,7 +1683,7 @@ impl Papyrus {
                                     html_delivery_label,
                                     vec![
                                         (
-                                            "单文件（轻量内联）",
+                                            "轻量单文件（默认，不内嵌完整文楷）",
                                             self.settings.export.html_delivery == HtmlDeliveryMode::SingleFile,
                                             Box::new(|this, _, c| {
                                                 this.settings.export.html_delivery =
@@ -1693,7 +1693,7 @@ impl Papyrus {
                                             }),
                                         ),
                                         (
-                                            "离线目录（HTML + 资源文件夹）",
+                                            "离线目录（doc.html + doc.assets/ 含完整字体与许可）",
                                             self.settings.export.html_delivery == HtmlDeliveryMode::Directory,
                                             Box::new(|this, _, c| {
                                                 this.settings.export.html_delivery =
@@ -1707,7 +1707,7 @@ impl Papyrus {
                                 .into_any_element(),
                             check_row(
                                 "pref-export-html-full-cjk",
-                                "单文件 HTML 嵌入完整中文字体（体积较大）",
+                                "单文件 HTML 内嵌完整离线中文字体（默认关闭；约增加 36 MB，字体 Base64 增量 34,582,860 字节，其他资源另计）",
                                 self.settings.export.html_embed_full_cjk,
                                 false,
                                 Box::new(|this, _, c| {
@@ -1717,6 +1717,11 @@ impl Papyrus {
                                     c.notify();
                                 }),
                             ),
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("以上为默认导出偏好；每次导出 HTML / PDF 时可在导出选项弹窗中临时覆盖，不会修改此处偏好。单文件 HTML 完整中文字体需在每次导出时显式勾选。")
+                                .into_any_element(),
                             check_row(
                                 "pref-export-strict-fonts",
                                 "严格字体模式（缺失所需字体资产时中止导出）",

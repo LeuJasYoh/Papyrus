@@ -168,8 +168,9 @@ struct Papyrus {
     prefs_panel: PreferencesPanelState,
     about_open: bool,
     shortcuts_open: bool,
+    export_dialog: Option<export_ui::ExportDialogState>,
     safe_mode: bool,
-    last_export: Option<export_ui::Format>,
+    last_export: Option<export_ui::LastExport>,
     sidebar_before_source: Option<bool>,
     pending_close_after_save: Option<Navigation>,
 }
@@ -306,6 +307,7 @@ impl Papyrus {
             prefs_panel,
             about_open: false,
             shortcuts_open: false,
+            export_dialog: None,
             safe_mode,
             last_export: None,
             sidebar_before_source: None,
@@ -990,6 +992,8 @@ impl Papyrus {
             cx.notify();
         } else if self.knowledge.completion.open {
             self.dismiss_wikilink_completion(cx);
+        } else if self.export_dialog.is_some() {
+            self.close_export_dialog(w, cx);
         } else if self.shortcuts_open {
             self.shortcuts_open = false;
             self.editor.read(cx).focus_handle(cx).focus(w, cx);
@@ -1305,6 +1309,7 @@ pub(crate) fn bind_all_keybindings(
         KeyBinding::new("down", QuickOpenDown, Some("QuickOpen")),
         KeyBinding::new("escape", DismissOverlay, Some("Preferences")),
         KeyBinding::new("escape", DismissOverlay, Some("AboutModal")),
+        KeyBinding::new("escape", DismissOverlay, Some("ExportModal")),
     ]);
     let mut extra_bindings: Vec<KeyBinding> = [
         ("ctrl-\\", ClearFormat.boxed_clone(), Some("PapyrusEditor")),
