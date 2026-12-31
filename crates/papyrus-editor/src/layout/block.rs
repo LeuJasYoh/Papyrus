@@ -448,7 +448,8 @@ impl Editor {
                 })
             }
             rich_media::BlockMedia::Mermaid(source) => {
-                let diag_style = rich_media::diagram_render_style(&self.snapshot);
+                let diag_style =
+                    rich_media::diagram_render_style(&self.snapshot, &self.document_fonts);
                 self.pictures
                     .diagram(&source, &diag_style, density_q)
                     .map(|(image, dims)| {

@@ -183,7 +183,7 @@ fn role_fonts_cache() -> &'static Mutex<HashMap<[u8; 32], SystemFonts>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn with_font_spec<R>(
+pub(crate) fn with_font_spec<R>(
     spec: &crate::render_style::DiagramFontSpec,
     f: impl FnOnce(&mut dyn FontMetrics) -> R,
 ) -> R {
@@ -214,6 +214,17 @@ fn with_font_spec<R>(
     }
     let mut fallback = DeterministicMetrics;
     f(&mut fallback)
+}
+
+/// Measure a single line using the same cached OpenType font role as native
+/// `papyrus-diagram` layout (reused by Merman's host line measurer).
+pub(crate) fn measure_line_with_spec(
+    spec: &crate::render_style::DiagramFontSpec,
+    text: &str,
+    size_px: f64,
+    weight: u16,
+) -> papyrus_diagram::Measurement {
+    with_font_spec(spec, |fonts| fonts.measure(text, size_px, weight))
 }
 
 fn layout_with_font_spec(

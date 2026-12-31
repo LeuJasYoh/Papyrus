@@ -7,6 +7,59 @@
 
 use crate::diagram::{DEFAULT_WIDTH, DiagramTheme};
 use crate::render_style::{DiagramDiagnostic, DiagramPipeline, DiagramRenderOutput, RenderStyle};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static MERMAN_MEASURE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of host OpenType line-measurement calls performed by Merman layouts.
+pub(crate) fn merman_measure_calls() -> usize {
+    MERMAN_MEASURE_CALLS.load(Ordering::Relaxed)
+}
+
+/// Host text measurer bridging Merman layout to Papyrus's cached OpenType
+/// `SystemFonts` role so measurement matches SVG/bitmap font selection.
+struct PapyrusLineMeasurer {
+    font: crate::render_style::DiagramFontSpec,
+}
+
+impl merman::svg::LineTextMeasurer for PapyrusLineMeasurer {
+    fn measure_line(
+        &self,
+        text: &str,
+        style: &merman::svg::TextStyle,
+    ) -> Option<merman::svg::LineTextMetrics> {
+        MERMAN_MEASURE_CALLS.fetch_add(1, Ordering::Relaxed);
+        let size = style.font_size;
+        if !(size.is_finite() && size > 0.0) {
+            return None;
+        }
+        let weight = style
+            .font_weight
+            .as_deref()
+            .and_then(|w| match w.trim() {
+                "bold" | "bolder" => Some(700u16),
+                "normal" | "lighter" => Some(self.font.weight.max(400)),
+                other => other.parse::<u16>().ok(),
+            })
+            .unwrap_or(self.font.weight.max(400));
+        let measured = crate::diagram::measure_line_with_spec(&self.font, text, size, weight);
+        if !(measured.width.is_finite()
+            && measured.width >= 0.0
+            && measured.ascent.is_finite()
+            && measured.ascent >= 0.0
+            && measured.descent.is_finite()
+            && measured.descent >= 0.0)
+        {
+            return None;
+        }
+        let line_height = (size * f64::from(self.font.line_height.max(1.1)))
+            .max(measured.ascent + measured.descent);
+        Some(
+            merman::svg::LineTextMetrics::new(measured.width, measured.ascent, measured.descent)
+                .with_line_height(line_height),
+        )
+    }
+}
 
 #[cfg(test)]
 pub(super) fn svg(source: &str, dark: bool) -> Option<String> {
@@ -236,67 +289,81 @@ fn render_with_merman(
     // Always force pure SVG labels (`htmlLabels = false`) for `default`/`dark`/math
     // so `resvg` can rasterize them; only inject document `themeVariables` when the
     // author did NOT declare an explicit chart theme.
-    let renderer =
-        if follow_document || source.contains("$$") || matches!(theme, "default" | "dark") {
-            let mut config = merman::MermaidConfig::default();
-            config.set_value("htmlLabels", false.into());
-            config.set_value("flowchart.curve", "linear".into());
-            config.set_value("look", "classic".into());
-            config.set_value("theme", theme.into());
-            config.set_value("flowchart.htmlLabels", false.into());
-            if follow_document {
-                if style.dark {
-                    config.set_value("themeVariables.darkMode", true.into());
-                }
-                config.set_value(
-                    "themeVariables.fontFamily",
-                    style.font.css_font_family().into(),
-                );
-                config.set_value(
-                    "themeVariables.fontSize",
-                    format!("{}px", style.font.size_px.round().clamp(10.0, 48.0) as u32).into(),
-                );
-                for (name, color) in [
-                    ("background", palette.canvas_bg),
-                    ("primaryColor", palette.card_fill),
-                    ("mainBkg", palette.card_fill),
-                    ("nodeBkg", palette.card_fill),
-                    ("primaryBorderColor", palette.card_stroke),
-                    ("nodeBorder", palette.card_stroke),
-                    ("primaryTextColor", palette.text),
-                    ("textColor", palette.text),
-                    ("nodeTextColor", palette.text),
-                    ("lineColor", palette.edge),
-                    ("defaultLinkColor", palette.edge),
-                    ("edgeLabelBackground", palette.edge_label_bg),
-                    ("clusterBkg", palette.container_fill),
-                    ("clusterBorder", palette.container_stroke),
-                    ("actorBkg", palette.card_fill),
-                    ("actorBorder", palette.card_stroke),
-                    ("actorTextColor", palette.text),
-                    ("signalColor", palette.edge),
-                    ("signalTextColor", palette.text),
-                    ("noteBkgColor", palette.note_fill),
-                    ("noteTextColor", palette.note_text),
-                    ("noteBorderColor", palette.note_stroke),
-                    ("pie1", palette.chart_series_color(0)),
-                    ("pie2", palette.chart_series_color(1)),
-                    ("pie3", palette.chart_series_color(2)),
-                    ("pie4", palette.chart_series_color(3)),
-                    ("pie5", palette.chart_series_color(4)),
-                    ("pie6", palette.chart_series_color(5)),
-                ] {
-                    config.set_value(&format!("themeVariables.{name}"), color.svg().into());
-                }
+    let renderer = if follow_document
+        || source.contains("$$")
+        || matches!(theme, "default" | "dark")
+    {
+        let mut config = merman::MermaidConfig::default();
+        config.set_value("htmlLabels", false.into());
+        config.set_value("flowchart.curve", "linear".into());
+        config.set_value("look", "classic".into());
+        config.set_value("theme", theme.into());
+        config.set_value("flowchart.htmlLabels", false.into());
+        if follow_document {
+            if style.dark {
+                config.set_value("themeVariables.darkMode", true.into());
             }
-            merman::Renderer::builder()
-                .with_site_config(config)
-                .with_output_profile(merman::svg::SvgOutputProfile::NativeCompact)
-                .build()
-                .ok()?
-        } else {
-            merman::Renderer::new()
-        };
+            config.set_value(
+                "themeVariables.fontFamily",
+                style.font.css_font_family().into(),
+            );
+            config.set_value(
+                "themeVariables.fontSize",
+                format!("{}px", style.font.size_px.round().clamp(10.0, 48.0) as u32).into(),
+            );
+            for (name, color) in [
+                ("background", palette.canvas_bg),
+                ("primaryColor", palette.card_fill),
+                ("mainBkg", palette.card_fill),
+                ("nodeBkg", palette.card_fill),
+                ("primaryBorderColor", palette.card_stroke),
+                ("nodeBorder", palette.card_stroke),
+                ("primaryTextColor", palette.text),
+                ("textColor", palette.text),
+                ("nodeTextColor", palette.text),
+                ("lineColor", palette.edge),
+                ("defaultLinkColor", palette.edge),
+                ("edgeLabelBackground", palette.edge_label_bg),
+                ("clusterBkg", palette.container_fill),
+                ("clusterBorder", palette.container_stroke),
+                ("actorBkg", palette.card_fill),
+                ("actorBorder", palette.card_stroke),
+                ("actorTextColor", palette.text),
+                ("signalColor", palette.edge),
+                ("signalTextColor", palette.text),
+                ("noteBkgColor", palette.note_fill),
+                ("noteTextColor", palette.note_text),
+                ("noteBorderColor", palette.note_stroke),
+                ("pie1", palette.chart_series_color(0)),
+                ("pie2", palette.chart_series_color(1)),
+                ("pie3", palette.chart_series_color(2)),
+                ("pie4", palette.chart_series_color(3)),
+                ("pie5", palette.chart_series_color(4)),
+                ("pie6", palette.chart_series_color(5)),
+            ] {
+                config.set_value(&format!("themeVariables.{name}"), color.svg().into());
+            }
+        }
+        let environment =
+            merman::SvgEnvironment::deterministic().with_line_text_measurer(PapyrusLineMeasurer {
+                font: style.font.clone(),
+            });
+        merman::Renderer::builder()
+            .with_site_config(config)
+            .with_svg_environment(environment)
+            .with_output_profile(merman::svg::SvgOutputProfile::NativeCompact)
+            .build()
+            .ok()?
+    } else {
+        let environment =
+            merman::SvgEnvironment::deterministic().with_line_text_measurer(PapyrusLineMeasurer {
+                font: style.font.clone(),
+            });
+        merman::Renderer::builder()
+            .with_svg_environment(environment)
+            .build()
+            .ok()?
+    };
     let rendered = renderer.render_svg(&source).ok()?;
     let svg = rendered.svg();
 

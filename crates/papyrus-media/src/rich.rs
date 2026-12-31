@@ -320,6 +320,11 @@ pub fn diagram_svg_with_style(
     mermaid::render_with_style(source, style)
 }
 
+/// Number of OpenType line-measurement calls performed by Merman's host measurer.
+pub fn merman_measure_calls() -> usize {
+    mermaid::merman_measure_calls()
+}
+
 /// Preview follows the paper colour unless the author selected a theme.
 pub fn diagram_preview(source: &str, dark: bool) -> Option<RgbaImage> {
     diagram_preview_at_density(source, dark, 2.0).map(|(img, _)| img)

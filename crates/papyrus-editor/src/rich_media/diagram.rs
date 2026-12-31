@@ -51,17 +51,24 @@ fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-type StyleCacheKey = ([u8; 32], [u8; 32], u64);
+type StyleCacheKey = ([u8; 32], [u8; 32], u64, bool, bool);
 type StyleCacheMap = HashMap<StyleCacheKey, Arc<RenderStyle>>;
 
-/// Build (and cache) the unified [`RenderStyle`] from the active document snapshot.
-pub(crate) fn render_style(snapshot: &papyrus_theme::ResolvedTheme) -> Arc<RenderStyle> {
+/// Build (and cache) the unified [`RenderStyle`] from the active document snapshot
+/// and currently published [`DocumentFonts`], avoiding unregistered GPUI font requests
+/// before async font registration completes.
+pub(crate) fn render_style(
+    snapshot: &papyrus_theme::ResolvedTheme,
+    fonts: &DocumentFonts,
+) -> Arc<RenderStyle> {
     static STYLES: OnceLock<Mutex<StyleCacheMap>> = OnceLock::new();
     let cache = STYLES.get_or_init(|| Mutex::new(HashMap::new()));
     let key = (
         snapshot.paint_key,
         snapshot.layout_key,
         snapshot.font_generation,
+        fonts.body,
+        fonts.code,
     );
     if let Ok(guard) = cache.lock()
         && let Some(hit) = guard.get(&key)
@@ -87,13 +94,21 @@ pub(crate) fn render_style(snapshot: &papyrus_theme::ResolvedTheme) -> Arc<Rende
     let mut families = Vec::new();
     let mut extra_fonts = Vec::new();
     for id in &role.faces {
-        if let Some(family) = papyrus_theme::family(id)
+        // Gate bundled faces on `fonts.body` / `fonts.code` so pre-publish frames
+        // use safe installed fallbacks instead of emitting GPUI missing-font warnings.
+        let ready = match id.as_str() {
+            "wenkai.regular" => fonts.body,
+            "jb.regular" => fonts.code,
+            _ => true,
+        };
+        if ready
+            && let Some(family) = papyrus_theme::family(id)
             && !families.iter().any(|existing: &String| existing == family)
         {
             families.push(family.to_owned());
         }
-        // Only read bundled TTF bytes when the active theme explicitly requests them.
-        if matches!(id.as_str(), "wenkai.regular" | "jb.regular")
+        if ready
+            && matches!(id.as_str(), "wenkai.regular" | "jb.regular")
             && let Some(blob) = bundled_diagram_font_blob(id)
         {
             extra_fonts.push(blob);
@@ -410,7 +425,11 @@ fn shape_diagram_text(
     if !fallbacks.is_empty() {
         font.fallbacks = Some(FontFallbacks::from_fonts(fallbacks.to_vec()));
     }
-    if weight >= 600 {
+    if primary_family == "LXGW WenKai" {
+        // Vellum ships LXGW WenKai Regular only; never request fake Bold/Medium faces.
+        font.weight = FontWeight::NORMAL;
+        font.style = FontStyle::Normal;
+    } else if weight >= 600 {
         font.weight = FontWeight::SEMIBOLD;
     } else if weight >= 500 {
         font.weight = FontWeight::MEDIUM;

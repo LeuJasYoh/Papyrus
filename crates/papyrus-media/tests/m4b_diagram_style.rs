@@ -392,6 +392,65 @@ fn sequence_and_pie_follow_document_palette_on_dark_and_light() {
 }
 
 #[test]
+fn merman_invokes_host_opentype_measurer_on_multilingual_and_math_labels() {
+    // Use an explicit preset header so ALL labels genuinely flow through Merman (never Native).
+    let src = concat!(
+        "---\nconfig:\n  theme: default\n---\n",
+        "flowchart TB\n",
+        "  A[中文实验] --> B[ภาษาไทยดี]\n",
+        "  A --> C[測定結果]\n",
+        "  B --> D[LongEnglishIdentifierForWrapping]\n",
+        "  C --> D\n",
+        "  style D fill:#e8f1fb,stroke:#2b6cb0,color:#1a365d\n",
+    );
+    let math_src = concat!(
+        "flowchart LR\n",
+        "  M1[\"$$a + \\textcolor{red}{b} + \\textcolor{black}{c}$$\"] --> M2[日本語ไทย]\n",
+    );
+    let vd = vellum_dark_style();
+    let vl = vellum_light_style();
+
+    let before = rich::merman_measure_calls();
+    let out = rich::diagram_svg_with_style(src, &vd).expect("merman multilingual default");
+    let after = rich::merman_measure_calls();
+    assert_eq!(out.pipeline, DiagramPipeline::Merman);
+    assert_eq!(out.explicit_theme.as_deref(), Some("default"));
+    assert!(
+        after > before,
+        "Merman MUST call PapyrusLineMeasurer (before={before}, after={after})"
+    );
+    assert!(
+        out.svg.to_ascii_lowercase().contains("#e8f1fb"),
+        "author explicit node fill must survive Merman rendering"
+    );
+
+    let before_m = rich::merman_measure_calls();
+    let math_dark = rich::diagram_svg_with_style(math_src, &vd).expect("merman math dark");
+    let math_light = rich::diagram_svg_with_style(math_src, &vl).expect("merman math light");
+    let after_m = rich::merman_measure_calls();
+    assert_eq!(math_dark.pipeline, DiagramPipeline::Merman);
+    assert_eq!(math_light.pipeline, DiagramPipeline::Merman);
+    assert!(
+        after_m > before_m,
+        "Merman math+multilingual MUST call PapyrusLineMeasurer"
+    );
+    assert_ne!(math_dark.svg, math_light.svg);
+    assert!(math_dark.svg.to_ascii_lowercase().contains("#202626"));
+    assert!(math_light.svg.to_ascii_lowercase().contains("#f8f6f0"));
+
+    // Verify font-role / generation change alters rendered style hash & invokes measurer again.
+    let mut vd_gen2 = vd.clone();
+    vd_gen2.font.primary_family = "Microsoft YaHei".into();
+    vd_gen2.font.font_generation = 42;
+    vd_gen2.font_hash = vd_gen2.font.hash();
+    assert_ne!(vd_gen2.font_hash, vd.font_hash);
+    let before_g = rich::merman_measure_calls();
+    let out_g2 = rich::diagram_svg_with_style(math_src, &vd_gen2).expect("merman font gen 42");
+    assert_eq!(out_g2.pipeline, DiagramPipeline::Merman);
+    assert!(rich::merman_measure_calls() > before_g);
+}
+
+#[test]
 #[ignore = "writes M4b SVG/PNG/HTML/PDF acceptance bundle when PAPYRUS_M4B_EXPORT_DIR is set"]
 fn export_m4b_acceptance_bundle() {
     let out_dir = std::path::PathBuf::from(
@@ -462,6 +521,10 @@ fn export_m4b_acceptance_bundle() {
         (
             "multilingual",
             "flowchart TB\n  A[中文实验] --> B[ภาษาไทยดี]\n  A --> C[測定結果]\n  B --> D[LongEnglishIdentifierForWrapping]\n  C --> D\n",
+        ),
+        (
+            "merman_multilingual_math",
+            "flowchart TB\n  A[\"$$x^2 + \\textcolor{red}{y}$$ 中文实验\"] --> B[ภาษาไทยดี]\n  A --> C[測定結果]\n  B --> D[LongEnglishIdentifierForWrapping]\n  C --> D\n  style D fill:#e8f1fb,stroke:#2b6cb0,color:#1a365d\n",
         ),
         ("zenuml_fixed", "zenuml\n  Writer->Editor.save()\n"),
     ];

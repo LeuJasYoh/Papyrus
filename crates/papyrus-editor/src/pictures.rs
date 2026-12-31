@@ -482,9 +482,11 @@ impl Pictures {
                         // while the background raster job was in flight.
                         let is_stale_diagram = match key.as_ref() {
                             ImageKey::Diagram { style_key, .. } => {
-                                let active_key =
-                                    crate::rich_media::diagram_render_style(&e.snapshot)
-                                        .cache_key();
+                                let active_key = crate::rich_media::diagram_render_style(
+                                    &e.snapshot,
+                                    &e.document_fonts,
+                                )
+                                .cache_key();
                                 *style_key != active_key
                             }
                             _ => false,
