@@ -491,6 +491,9 @@ fn theme_case(case: String, index: papyrus_theme::Catalog, safe: bool) {
     if case == "math" {
         return math_case(index, safe);
     }
+    if case == "mermaid" {
+        return mermaid_case(index, safe);
+    }
     let prefs = if safe {
         Default::default()
     } else {
@@ -875,6 +878,158 @@ fn math_case(index: papyrus_theme::Catalog, safe: bool) {
                         }
                     }
                     eprintln!("THEME_PASS math");
+                    cx.update(|_, c| c.quit()).unwrap();
+                })
+                .detach();
+            });
+            view
+        })
+        .unwrap();
+        cx.activate(true);
+    });
+}
+
+fn mermaid_case(index: papyrus_theme::Catalog, safe: bool) {
+    assert!(
+        std::env::var_os("PAPYRUS_CONFIG_DIR").is_some()
+            && std::env::var_os("PAPYRUS_DATA_DIR").is_some()
+    );
+    let shot_dir = std::env::var_os("PAPYRUS_SHOT_DIR").map(std::path::PathBuf::from);
+    let doc_primary = concat!(
+        "# 编辑与保存（基准流程图）\n\n",
+        "```mermaid\n",
+        "flowchart TD\n",
+        "    A[开始] --> B[编辑]\n",
+        "    B --> C[保存]\n",
+        "```\n\n",
+        "### 横向与树状分支\n\n",
+        "```mermaid\n",
+        "flowchart LR\n",
+        "    R[根节点] --> A[分支一]\n",
+        "    R --> B[分支二]\n",
+        "    A --> C[合流]\n",
+        "    B --> C\n",
+        "```\n",
+    );
+    let doc_matrix = concat!(
+        "# 流程图综合矩阵（子图 / 样式 / 特殊形状 / 公式 / 导图）\n\n",
+        "```mermaid\n",
+        "flowchart LR\n",
+        "    subgraph 编辑区\n",
+        "        A([开始输入中文长标签]) -->|解析| B{校验是否合法}\n",
+        "    end\n",
+        "    B -->|是| C[(原子保存)]\n",
+        "    B -->|否| D[[保留草稿]]\n",
+        "    classDef accent fill:#e8f1fb,stroke:#2b6cb0,color:#1a365d\n",
+        "    class C accent\n",
+        "```\n\n",
+        "```mermaid\n",
+        "flowchart LR\n",
+        "    M1[\"$$x^2$$\"] --> M2[\"$$\\frac{a+b}{c}$$\"]\n",
+        "```\n\n",
+        "```mermaid\n",
+        "mindmap\n",
+        "  核心\n",
+        "    编辑\n",
+        "      撤销\n",
+        "    导出\n",
+        "```\n",
+    );
+    let prefs = AppSettings::default();
+    gpui_platform::application().run(move |cx| {
+        papyrus_editor::bind_keys(cx);
+        theme_catalog::install(index, &prefs, cx);
+        let opts = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                gpui::point(px(40.), px(40.)),
+                gpui::size(px(1180.), px(820.)),
+            ))),
+            ..WindowOptions::default()
+        };
+        cx.open_window(opts, move |w, cx| {
+            let view = cx.new(|c| Papyrus::new(w, c, None, safe));
+            view.update(cx, |app, c| {
+                app.editor.update(c, |e, c| {
+                    e.replace_document(Document::new(doc_primary), w, c);
+                    e.set_preview(true, c);
+                    e.set_zoom(papyrus_theme::ViewZoom::new(0), c);
+                    e.probe_adjust("clear", c);
+                });
+                app.preview_snapshot_variant("github", false, c);
+                app.request_fonts(true, c);
+                c.spawn_in(w, async move |weak, cx| {
+                    for _ in 0..300 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(30))
+                            .await;
+                        let ready = cx
+                            .update(|_, c| {
+                                weak.update(c, |app, _| !app.font_request.pending)
+                                    .unwrap_or(true)
+                            })
+                            .unwrap_or(true);
+                        if ready {
+                            break;
+                        }
+                    }
+                    let stages: [(&str, &str, bool, i8, bool); 7] = [
+                        ("mermaid-github-light", "github", false, 0, false),
+                        ("mermaid-tex-light", "papyrus-tex-nl", false, 0, false),
+                        ("mermaid-tex-dark", "papyrus-tex-nd", true, 0, false),
+                        ("mermaid-vellum-light", "Vellum", false, 0, false),
+                        ("mermaid-vellum-dark", "Vellum", true, 0, false),
+                        ("mermaid-vellum-light-zoom144", "Vellum", false, 2, false),
+                        ("mermaid-matrix-vellum-light", "Vellum", false, 0, true),
+                    ];
+                    for (tag, theme_id, dark, zoom_level, use_matrix) in stages {
+                        let doc_text = if use_matrix { doc_matrix } else { doc_primary };
+                        cx.update(|w, c| {
+                            weak.update(c, |app, c| {
+                                app.preview_snapshot_variant(theme_id, dark, c);
+                                app.editor.update(c, |e, c| {
+                                    if use_matrix {
+                                        e.replace_document(Document::new(doc_text), w, c);
+                                    }
+                                    e.set_preview(true, c);
+                                    e.set_zoom(papyrus_theme::ViewZoom::new(zoom_level), c);
+                                    e.probe_adjust("clear", c);
+                                });
+                            })
+                            .unwrap();
+                        })
+                        .unwrap();
+                        cx.background_executor()
+                            .timer(Duration::from_millis(900))
+                            .await;
+                        cx.update(|w, c| {
+                            let snap = weak.update(c, |app, _| app.active_theme.clone()).unwrap();
+                            assert_eq!(snap.id, theme_id);
+                            assert_eq!(snap.is_dark, dark);
+                            eprintln!(
+                                "MERMAID_SHOT {tag} theme={}/{} zoom={} scale={}",
+                                snap.id,
+                                if snap.is_dark { "dark" } else { "light" },
+                                papyrus_theme::ViewZoom::new(zoom_level).percent(),
+                                w.scale_factor()
+                            );
+                            if let Some(dir) = &shot_dir {
+                                let _ = fs::write(dir.join(format!("{tag}.ready")), "1");
+                            }
+                        })
+                        .unwrap();
+                        if let Some(dir) = &shot_dir {
+                            let done = dir.join(format!("{tag}.done"));
+                            for _ in 0..80 {
+                                if done.exists() {
+                                    break;
+                                }
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(50))
+                                    .await;
+                            }
+                        }
+                    }
+                    eprintln!("THEME_PASS mermaid");
                     cx.update(|_, c| c.quit()).unwrap();
                 })
                 .detach();

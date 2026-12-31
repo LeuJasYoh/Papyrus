@@ -310,6 +310,7 @@ pub(super) fn assemble_scene(
         let y_nudge = match boxed.shape {
             Shape::Document => -3.0,
             Shape::ManualInput => 3.5,
+            Shape::Cylinder => (boxed.rect.height * 0.18).min(10.0) * 0.65,
             _ => 0.0,
         };
         let x_nudge = match boxed.shape {

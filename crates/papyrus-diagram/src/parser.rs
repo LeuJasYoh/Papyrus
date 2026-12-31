@@ -1,4 +1,4 @@
-use crate::graph::{Diagram, EdgeLine, Marker, Shape};
+use crate::graph::Diagram;
 use crate::syntax::{
     TREE_STATEMENTS, connector_start, is_id_char, scan_shape_body, skip_space, split_style_items,
     starts_word, unquote,
@@ -558,48 +558,9 @@ fn parse_diagram_body(source: &str) -> Result<Diagram, DiagramError> {
     if first.split_whitespace().next() == Some("mindmap") {
         return parse_tree_body(source).map(Diagram::Tree);
     }
-    // 先用宽松探测确定是否只是普通树，避免树解析、探测、严格解析各扫一遍。
-    // 探测成功但不像普通树时，严格解析是唯一的错误来源；探测失败则回到
-    // 旧树入口，保持旧入口能接受而一般图解析器拒绝的语法。
-    match crate::graph_parser::tree_probe(source) {
-        Ok(graph) => {
-            if ordinary_tree(&graph) {
-                match parse_tree_body(source) {
-                    Ok(tree) => Ok(Diagram::Tree(tree)),
-                    Err(_) => crate::graph_parser::parse(source).map(Diagram::Graph),
-                }
-            } else {
-                crate::graph_parser::parse(source).map(Diagram::Graph)
-            }
-        }
-        Err(_) => match parse_tree_body(source) {
-            Ok(tree) => Ok(Diagram::Tree(tree)),
-            Err(_) => crate::graph_parser::parse(source).map(Diagram::Graph),
-        },
-    }
-}
-
-fn ordinary_tree(graph: &crate::Graph) -> bool {
-    graph.direction == crate::Direction::TopToBottom
-        && graph.containers.is_empty()
-        && !graph.uses_v11_syntax
-        && graph
-            .nodes
-            .iter()
-            .all(|node| node.shape == Shape::Rectangle)
-        && graph.edges.iter().all(|edge| {
-            edge.label.is_none()
-                && edge.connector.line == EdgeLine::Solid
-                && edge.connector.start == Marker::None
-                && edge.connector.end == Marker::Arrow
-        })
-        && graph
-            .edges
-            .iter()
-            .map(|edge| (edge.from, edge.to))
-            .collect::<HashSet<_>>()
-            .len()
-            == graph.edges.len()
+    // 普通 flowchart / graph 一律进入有向图解析与布局管线，保留独立节点、连线、箭头与声明方向；
+    // 仅显式 mindmap 使用树形布局。
+    crate::graph_parser::parse(source).map(Diagram::Graph)
 }
 
 impl Diagram {

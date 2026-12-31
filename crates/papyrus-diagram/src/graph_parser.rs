@@ -15,14 +15,6 @@ use std::ops::Range;
 const MAX_SUBGRAPH_DEPTH: usize = 8;
 
 pub(crate) fn parse(source: &str) -> Result<Graph, DiagramError> {
-    parse_mode(source, false)
-}
-
-pub(crate) fn tree_probe(source: &str) -> Result<Graph, DiagramError> {
-    parse_mode(source, true)
-}
-
-fn parse_mode(source: &str, tree_probe: bool) -> Result<Graph, DiagramError> {
     let statements = crate::syntax::statements(source, GRAPH_STATEMENTS);
     let Some((header_at, header)) = statements.first().copied() else {
         return Err(syntax(0..0, "missing_type"));
@@ -48,7 +40,6 @@ fn parse_mode(source: &str, tree_probe: bool) -> Result<Graph, DiagramError> {
 
     let mut builder = Builder {
         direction,
-        tree_probe,
         ..Builder::default()
     };
     let mut open_stack: Vec<usize> = Vec::new();
@@ -100,7 +91,6 @@ fn parse_mode(source: &str, tree_probe: bool) -> Result<Graph, DiagramError> {
 #[derive(Default)]
 struct Builder {
     direction: Direction,
-    tree_probe: bool,
     warnings: Vec<(Range<usize>, String)>,
     nodes: Vec<GraphNode>,
     ids: HashMap<String, usize>,
@@ -485,13 +475,6 @@ fn parse_statement(
     container: Option<usize>,
     builder: &mut Builder,
 ) -> Result<(), DiagramError> {
-    if builder.tree_probe
-        && ["classDef", "style", "linkStyle"]
-            .iter()
-            .any(|word| starts_word(text, word))
-    {
-        return Ok(());
-    }
     if starts_word(text, "linkStyle") {
         return Err(unsupported(at..at + text.len(), "linkStyle"));
     }

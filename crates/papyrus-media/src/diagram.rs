@@ -15,6 +15,9 @@ pub use papyrus_diagram::{
 const MAX_SOURCE_BYTES: usize = 65_536;
 /// Default canvas width (in CSS pixels) used for inline diagram layout.
 pub const DEFAULT_WIDTH: f64 = 700.0;
+/// Minimum adaptive canvas width (in CSS pixels) for compact containerless flowcharts.
+/// Chosen above `272px` so `visible_width = width - outer_margin * 2 >= 240px` (never triggers narrow mode).
+pub const MIN_FLOWCHART_WIDTH: f64 = 280.0;
 /// Maximum adaptive canvas width (in CSS pixels) for wide multi-branch flowcharts.
 pub const MAX_AUTO_WIDTH: f64 = 1800.0;
 
@@ -53,18 +56,22 @@ pub fn layout_scene(source: &str, width: f64, theme: Theme) -> Option<Scene> {
     papyrus_diagram::layout_diagram(&parsed, &options, &mut fallback).ok()
 }
 
-/// Parse and lay out `source` at an adaptive canvas width in `[DEFAULT_WIDTH, MAX_AUTO_WIDTH]`
-/// so wide DAG flowcharts spread naturally instead of collapsing into narrow vertical columns.
+/// Parse and lay out `source` at an adaptive canvas width so compact flowcharts avoid
+/// excessive dead margins and wide DAG flowcharts spread naturally instead of collapsing.
 pub fn layout_scene_auto(source: &str, theme: Theme) -> Option<Scene> {
     let trimmed = source.trim().trim_start_matches('\u{feff}').trim_start();
     if trimmed.is_empty() || trimmed.len() > MAX_SOURCE_BYTES {
         return None;
     }
     let parsed = papyrus_diagram::parse_diagram(trimmed).ok()?;
+    let min_width = match &parsed {
+        Diagram::Graph(graph) if graph.containers.is_empty() => MIN_FLOWCHART_WIDTH,
+        _ => DEFAULT_WIDTH,
+    };
     if let Ok(mut guard) = shared_fonts().lock()
         && let Some(fonts) = guard.as_mut()
     {
-        let width = papyrus_diagram::natural_width(&parsed, DEFAULT_WIDTH, MAX_AUTO_WIDTH, fonts);
+        let width = papyrus_diagram::natural_width(&parsed, min_width, MAX_AUTO_WIDTH, fonts);
         let options = LayoutOptions {
             width,
             theme,
@@ -73,8 +80,7 @@ pub fn layout_scene_auto(source: &str, theme: Theme) -> Option<Scene> {
         return papyrus_diagram::layout_diagram(&parsed, &options, fonts).ok();
     }
     let mut fallback = DeterministicMetrics;
-    let width =
-        papyrus_diagram::natural_width(&parsed, DEFAULT_WIDTH, MAX_AUTO_WIDTH, &mut fallback);
+    let width = papyrus_diagram::natural_width(&parsed, min_width, MAX_AUTO_WIDTH, &mut fallback);
     let options = LayoutOptions {
         width,
         theme,

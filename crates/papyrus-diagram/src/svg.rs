@@ -17,6 +17,68 @@ fn paint(attribute: &str, color: Color) -> String {
     paint
 }
 
+fn marker_pullback(marker: Marker) -> f64 {
+    match marker {
+        Marker::None => 0.0,
+        Marker::Arrow => 5.5,
+        Marker::Circle => 4.25,
+        Marker::Cross => 5.0,
+    }
+}
+
+fn trim_path_endpoints(
+    points: &[crate::Point],
+    start: Marker,
+    end: Marker,
+) -> std::borrow::Cow<'_, [crate::Point]> {
+    let start_pull = marker_pullback(start);
+    let end_pull = marker_pullback(end);
+    if points.len() < 2 || (start_pull == 0.0 && end_pull == 0.0) {
+        return std::borrow::Cow::Borrowed(points);
+    }
+    let mut trimmed = points.to_vec();
+    if points.len() == 2 {
+        let dx = trimmed[1].x - trimmed[0].x;
+        let dy = trimmed[1].y - trimmed[0].y;
+        let len = dx.hypot(dy);
+        if len > start_pull + end_pull + 1.0 {
+            let ux = dx / len;
+            let uy = dy / len;
+            if start_pull > 0.0 {
+                trimmed[0].x += ux * start_pull;
+                trimmed[0].y += uy * start_pull;
+            }
+            if end_pull > 0.0 {
+                trimmed[1].x -= ux * end_pull;
+                trimmed[1].y -= uy * end_pull;
+            }
+        }
+        return std::borrow::Cow::Owned(trimmed);
+    }
+    if start_pull > 0.0 {
+        let dx = trimmed[1].x - trimmed[0].x;
+        let dy = trimmed[1].y - trimmed[0].y;
+        let len = dx.hypot(dy);
+        let pull = start_pull.min(len * 0.45);
+        if len > 0.001 && pull > 0.0 {
+            trimmed[0].x += dx / len * pull;
+            trimmed[0].y += dy / len * pull;
+        }
+    }
+    if end_pull > 0.0 {
+        let n = trimmed.len();
+        let dx = trimmed[n - 1].x - trimmed[n - 2].x;
+        let dy = trimmed[n - 1].y - trimmed[n - 2].y;
+        let len = dx.hypot(dy);
+        let pull = end_pull.min(len * 0.45);
+        if len > 0.001 && pull > 0.0 {
+            trimmed[n - 1].x -= dx / len * pull;
+            trimmed[n - 1].y -= dy / len * pull;
+        }
+    }
+    std::borrow::Cow::Owned(trimmed)
+}
+
 fn marker_svg(marker: Marker, points: &[crate::Point], at_start: bool, color: Color) -> String {
     let (Some(point), Some(next)) = (if at_start {
         (points.first(), points.get(1))
@@ -38,14 +100,18 @@ fn marker_svg(marker: Marker, points: &[crate::Point], at_start: bool, color: Co
         Marker::Arrow => {
             let bx = point.x - ux * 9.0;
             let by = point.y - uy * 9.0;
+            let nx = point.x - ux * 7.2;
+            let ny = point.y - uy * 7.2;
             let px = -uy * 4.0;
             let py = ux * 4.0;
             format!(
-                "<polygon points=\"{:.3},{:.3} {:.3},{:.3} {:.3},{:.3}\" {}/>",
+                "<polygon points=\"{:.3},{:.3} {:.3},{:.3} {:.3},{:.3} {:.3},{:.3}\" {}/>",
                 point.x,
                 point.y,
                 bx + px,
                 by + py,
+                nx,
+                ny,
                 bx - px,
                 by - py,
                 paint("fill", color),
@@ -140,10 +206,11 @@ impl Scene {
                         ""
                     };
                     let line_width = *width;
+                    let draw_points = trim_path_endpoints(points, *start, *end);
                     let mut d = String::new();
-                    if let Some(first) = points.first() {
+                    if let Some(first) = draw_points.first() {
                         write!(d, "M {:.3} {:.3}", first.x, first.y).unwrap();
-                        for triple in points.windows(3) {
+                        for triple in draw_points.windows(3) {
                             let (a, b, c) = (triple[0], triple[1], triple[2]);
                             let incoming = (b.x - a.x).hypot(b.y - a.y);
                             let outgoing = (c.x - b.x).hypot(c.y - b.y);
@@ -167,7 +234,7 @@ impl Scene {
                                 write!(d, " L {:.3} {:.3}", b.x, b.y).unwrap();
                             }
                         }
-                        if let Some(last) = points.last() {
+                        if let Some(last) = draw_points.last() {
                             write!(d, " L {:.3} {:.3}", last.x, last.y).unwrap();
                         }
                     }

@@ -396,7 +396,7 @@ pub(crate) fn natural_graph_width(
     max_width: f64,
     fonts: &mut dyn FontMetrics,
 ) -> f64 {
-    if graph.nodes.len() < 4
+    if graph.nodes.is_empty()
         || graph
             .nodes
             .iter()
@@ -409,7 +409,10 @@ pub(crate) fn natural_graph_width(
         return min_width;
     }
     let theme = DiagramTheme::new(crate::Theme::Light);
-    let outer = outer_margin(min_width);
+    // 测量盒宽时至少按常规阅读宽（700px）展开，避免较小的 min_width 把节点压进窄列模式。
+    let max_w = max_width.max(min_width);
+    let probe_width = min_width.max(700.0).min(max_w);
+    let probe_outer = outer_margin(probe_width);
     let (_, rank_count, _) = assign_ranks(graph);
     let boxes = build_boxes(
         graph,
@@ -417,7 +420,7 @@ pub(crate) fn natural_graph_width(
         &theme,
         false,
         rank_count,
-        min_width - outer * 2.0,
+        probe_width - probe_outer * 2.0,
         true,
     );
     let nodes: Vec<elk::ElkNode> = boxes
@@ -446,8 +449,13 @@ pub(crate) fn natural_graph_width(
     let Some(visible_needed) = elk::estimate_natural_width(&nodes, &edges, graph.direction) else {
         return min_width;
     };
-    let needed = visible_needed + outer * 2.0;
-    needed.clamp(min_width, max_width.max(min_width))
+    let margin = if visible_needed + 32.0 < 320.0 {
+        32.0
+    } else {
+        OUTER * 2.0
+    };
+    let needed = visible_needed + margin;
+    needed.clamp(min_width, max_w)
 }
 
 fn layout_graph_layered(

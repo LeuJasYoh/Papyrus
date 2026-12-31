@@ -1801,31 +1801,40 @@ fn long_dotted_edges_and_multiple_sources() {
 }
 
 #[test]
-fn tree_dispatch_preserves_legacy_styles_before_graph_validation() {
-    for style in [
-        "linkStyle 0 stroke:#f00",
-        "style A fill:rgba(255,0,0,0.5),stroke:hsl(120,50%,50%)",
-        "classDef vivid fill:#f008,stroke:#1234,stroke-width:2px\nclass A vivid",
-    ] {
-        let source = format!("flowchart TB\nA[Root] --> B[Leaf]\n{style}\n");
-        let legacy = parse(&source).unwrap();
-        let Diagram::Tree(tree) = parse_diagram(&source).unwrap() else {
-            panic!("ordinary tree")
-        };
-        assert_eq!(tree.nodes, legacy.nodes);
-        assert_eq!(tree.class_defs, legacy.class_defs);
-        assert_eq!(tree.inline_styles, legacy.inline_styles);
-        let mut fonts = DeterministicMetrics;
-        let mut actual = layout(&tree, &LayoutOptions::default(), &mut fonts).unwrap();
-        let mut expected = layout(&legacy, &LayoutOptions::default(), &mut fonts).unwrap();
-        actual.metrics.layout_ms = 0.0;
-        expected.metrics.layout_ms = 0.0;
-        assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
-    }
+fn flowchart_dispatch_parses_as_graph_and_validates_styles() {
+    let inline = "flowchart TB\nA[Root] --> B[Leaf]\nstyle A fill:rgba(255,0,0,0.5),stroke:hsl(120,50%,50%)\n";
+    let Diagram::Graph(graph) = parse_diagram(inline).unwrap() else {
+        panic!("ordinary flowchart TB must parse as Graph")
+    };
+    assert_eq!(graph.edges.len(), 1);
+    assert!(graph.inline_styles.contains_key("A"));
+
+    let classdef = "flowchart TB\nA[Root] --> B[Leaf]\nclassDef vivid fill:#f008,stroke:#1234,stroke-width:2px\nclass A vivid\n";
+    let Diagram::Graph(graph) = parse_diagram(classdef).unwrap() else {
+        panic!("ordinary flowchart TB with classDef must parse as Graph")
+    };
+    assert_eq!(graph.class_defs["vivid"].stroke_width, Some(2.0));
+    assert!(graph.class_defs["vivid"].fill.is_some());
+    assert!(graph.class_defs["vivid"].stroke.is_some());
+
+    let link_style = "flowchart TB\nA[Root] --> B[Leaf]\nlinkStyle 0 stroke:#f00\n";
+    let DiagramError::UnsupportedConstruct { range, kind } = parse_diagram(link_style).unwrap_err()
+    else {
+        panic!("linkStyle in flowchart TB must report UnsupportedConstruct")
+    };
+    assert_eq!(kind, "linkStyle");
+    assert_eq!(&link_style[range], "linkStyle 0 stroke:#f00");
+
+    let mindmap = "mindmap\n  Root\n    Leaf\n";
+    let legacy = parse(mindmap).unwrap();
+    let Diagram::Tree(tree) = parse_diagram(mindmap).unwrap() else {
+        panic!("explicit mindmap must parse as Tree")
+    };
+    assert_eq!(tree.nodes, legacy.nodes);
 }
 
 #[test]
-fn diagram_dispatch_keeps_error_ranges_and_ordinary_tree_fallback() {
+fn diagram_dispatch_keeps_error_ranges_and_explicit_mindmap() {
     let source = "flowchart TB\nA[甲] --> B\nB --> C\nA --> C\nlinkStyle 0 stroke:red\n";
     let DiagramError::UnsupportedConstruct { range, .. } =
         parse_diagram_at(source, 31).unwrap_err()
@@ -1837,11 +1846,22 @@ fn diagram_dispatch_keeps_error_ranges_and_ordinary_tree_fallback() {
         "linkStyle 0 stroke:red"
     );
 
-    // 普通树仍走旧入口：样式校验只在一般图路径执行。
+    // 普通流程图不再绕过一般图校验：非法样式由图解析器产出带精确范围的诊断 warning。
     let source = "flowchart TB\nA --> B\nclassDef x fill:not-a-color\n";
-    assert!(matches!(parse_diagram(source), Ok(Diagram::Tree(_))));
+    let Diagram::Graph(graph) = parse_diagram(source).unwrap() else {
+        panic!("ordinary flowchart must parse as Graph, not Tree")
+    };
+    assert_eq!(graph.warnings.len(), 1);
+    assert_eq!(&source[graph.warnings[0].0.clone()], "fill:not-a-color");
+    assert_eq!(graph.warnings[0].1, "ignored_style_property:fill");
 
-    // 树入口失败但图入口成功时仍返回 Graph。
+    // 显式 mindmap 仍走树形布局。
+    assert!(matches!(
+        parse_diagram("mindmap\n  Root\n    Leaf\n"),
+        Ok(Diagram::Tree(_))
+    ));
+
+    // 合流图仍返回 Graph。
     let source = "flowchart TB\nA --> B\nC --> B\n";
     assert!(matches!(parse_diagram(source), Ok(Diagram::Graph(_))));
 }

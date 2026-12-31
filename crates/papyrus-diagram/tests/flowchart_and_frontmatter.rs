@@ -732,14 +732,25 @@ fn yaml_frontmatter_works_across_all_22_diagram_types_with_exact_offsets_and_tit
         "根节点"
     );
 
-    // 源码范围精确切片回溯（含中文前置 frontmatter 偏移，覆盖 Tree 与 Graph 两条链路）。
-    let fm_flow_tree = "---\ntitle: 偏移测试\n---\nflowchart TB\n  A[甲节点] --> B[乙节点]\n";
-    let Diagram::Tree(t) = parse_diagram(fm_flow_tree).unwrap() else {
-        panic!("expected Tree for ordinary TB flowchart");
+    // 源码范围精确切片回溯（含中文前置 frontmatter 偏移，覆盖显式 mindmap Tree 与 flowchart TB/LR Graph）。
+    let fm_mindmap = "---\ntitle: 偏移测试\n---\nmindmap\n  甲节点\n    乙节点\n";
+    let Diagram::Tree(t) = parse_diagram(fm_mindmap).unwrap() else {
+        panic!("expected Tree for explicit mindmap");
     };
     assert_eq!(
-        fm_flow_tree[t.nodes[t.root].source_range.clone()].trim(),
-        "A[甲节点]"
+        fm_mindmap[t.nodes[t.root].source_range.clone()].trim(),
+        "甲节点"
+    );
+
+    let fm_flow_tb = "---\ntitle: 偏移测试\n---\nflowchart TB\n  A[甲节点] --> B[乙节点]\n";
+    let Diagram::Graph(g_tb) = parse_diagram(fm_flow_tb).unwrap() else {
+        panic!("expected Graph for ordinary TB flowchart");
+    };
+    let a_tb = g_tb.nodes.iter().find(|n| n.id == "A").unwrap();
+    assert_eq!(&fm_flow_tb[a_tb.source_range.clone()], "A[甲节点]");
+    assert_eq!(
+        &fm_flow_tb[g_tb.edges[0].source_range.clone()],
+        "A[甲节点] --> B[乙节点]"
     );
 
     let fm_flow = "---\ntitle: 偏移测试\n---\nflowchart LR\n  A[甲节点] --> B[乙节点]\n";

@@ -125,9 +125,10 @@ fn diagram_rgba(color: diagram::Color) -> Rgba {
 }
 
 fn push_arrowhead(
-    path: &mut PathBuilder,
+    shapes: &mut Vec<Draw>,
     from: (f32, f32),
     to: (f32, f32),
+    color: Rgba,
     p: &impl Fn(f32, f32) -> Point<Pixels>,
 ) {
     let dx = to.0 - from.0;
@@ -136,10 +137,21 @@ fn push_arrowhead(
     if length > 1e-3 {
         let ux = dx / length;
         let uy = dy / length;
-        let tip = p(to.0, to.1);
-        path.move_to(p(to.0 - 8. * ux + 3.5 * uy, to.1 - 8. * uy - 3.5 * ux));
-        path.line_to(tip);
-        path.line_to(p(to.0 - 8. * ux - 3.5 * uy, to.1 - 8. * uy + 3.5 * ux));
+        let bx = to.0 - 9.0 * ux;
+        let by = to.1 - 9.0 * uy;
+        let nx = to.0 - 7.2 * ux;
+        let ny = to.1 - 7.2 * uy;
+        let px_off = -uy * 4.0;
+        let py_off = ux * 4.0;
+        let mut path = PathBuilder::fill();
+        path.move_to(p(to.0, to.1));
+        path.line_to(p(bx + px_off, by + py_off));
+        path.line_to(p(nx, ny));
+        path.line_to(p(bx - px_off, by - py_off));
+        path.close();
+        if let Ok(built) = path.build() {
+            shapes.push(Draw::Path(built, color));
+        }
     }
 }
 
@@ -270,18 +282,68 @@ pub(crate) fn mermaid(
             } => {
                 if color.a > 0.001 && points.len() >= 2 {
                     let sw = ((*stroke_width as f32) * factor).max(0.75);
+                    let rgba = diagram_rgba(*color);
+                    let mut draw_pts: Vec<(f32, f32)> =
+                        points.iter().map(|pt| (pt.x as f32, pt.y as f32)).collect();
+                    let start_pull = if *start == Marker::Arrow { 5.5 } else { 0.0 };
+                    let end_pull = if *end == Marker::Arrow { 5.5 } else { 0.0 };
+                    if draw_pts.len() == 2 && (start_pull > 0.0 || end_pull > 0.0) {
+                        let dx = draw_pts[1].0 - draw_pts[0].0;
+                        let dy = draw_pts[1].1 - draw_pts[0].1;
+                        let len = (dx * dx + dy * dy).sqrt();
+                        if len > start_pull + end_pull + 1.0 {
+                            let ux = dx / len;
+                            let uy = dy / len;
+                            draw_pts[0] = (
+                                draw_pts[0].0 + ux * start_pull,
+                                draw_pts[0].1 + uy * start_pull,
+                            );
+                            draw_pts[1] =
+                                (draw_pts[1].0 - ux * end_pull, draw_pts[1].1 - uy * end_pull);
+                        }
+                    } else {
+                        if start_pull > 0.0 {
+                            let dx = draw_pts[1].0 - draw_pts[0].0;
+                            let dy = draw_pts[1].1 - draw_pts[0].1;
+                            let len = (dx * dx + dy * dy).sqrt();
+                            let pull = start_pull.min(len * 0.45);
+                            if len > 1e-3 && pull > 0.0 {
+                                draw_pts[0] = (
+                                    draw_pts[0].0 + dx / len * pull,
+                                    draw_pts[0].1 + dy / len * pull,
+                                );
+                            }
+                        }
+                        if end_pull > 0.0 {
+                            let n = draw_pts.len();
+                            let dx = draw_pts[n - 1].0 - draw_pts[n - 2].0;
+                            let dy = draw_pts[n - 1].1 - draw_pts[n - 2].1;
+                            let len = (dx * dx + dy * dy).sqrt();
+                            let pull = end_pull.min(len * 0.45);
+                            if len > 1e-3 && pull > 0.0 {
+                                draw_pts[n - 1] = (
+                                    draw_pts[n - 1].0 - dx / len * pull,
+                                    draw_pts[n - 1].1 - dy / len * pull,
+                                );
+                            }
+                        }
+                    }
                     let mut path = PathBuilder::stroke(px(sw));
-                    path.move_to(p(points[0].x as f32, points[0].y as f32));
-                    for pt in &points[1..] {
-                        path.line_to(p(pt.x as f32, pt.y as f32));
+                    path.move_to(p(draw_pts[0].0, draw_pts[0].1));
+                    for pt in &draw_pts[1..] {
+                        path.line_to(p(pt.0, pt.1));
+                    }
+                    if let Ok(built) = path.build() {
+                        shapes.push(Draw::Path(built, rgba));
                     }
                     if *end != Marker::None {
                         let prev = points[points.len() - 2];
                         let last = points[points.len() - 1];
                         push_arrowhead(
-                            &mut path,
+                            &mut shapes,
                             (prev.x as f32, prev.y as f32),
                             (last.x as f32, last.y as f32),
+                            rgba,
                             &p,
                         );
                     }
@@ -289,14 +351,12 @@ pub(crate) fn mermaid(
                         let next = points[1];
                         let first = points[0];
                         push_arrowhead(
-                            &mut path,
+                            &mut shapes,
                             (next.x as f32, next.y as f32),
                             (first.x as f32, first.y as f32),
+                            rgba,
                             &p,
                         );
-                    }
-                    if let Ok(built) = path.build() {
-                        shapes.push(Draw::Path(built, diagram_rgba(*color)));
                     }
                 }
             }

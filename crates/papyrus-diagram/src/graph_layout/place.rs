@@ -1196,6 +1196,12 @@ pub(super) fn build_boxes(
                 width += if narrow { 4.0 } else { 8.0 };
                 height += if narrow { 8.0 } else { 14.0 };
             }
+            Shape::Cylinder => {
+                height += if narrow { 10.0 } else { 18.0 };
+            }
+            Shape::Subroutine => {
+                width += if narrow { 14.0 } else { 24.0 };
+            }
             Shape::Cloud => {
                 width += if narrow { 16.0 } else { 36.0 };
                 height += if narrow { 14.0 } else { 24.0 };
