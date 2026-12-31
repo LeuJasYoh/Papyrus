@@ -4,6 +4,7 @@ use super::*;
 impl Editor {
     // Bounding interval in the latest document across pending transactions.
     pub(super) fn note_change(&mut self, change: &papyrus_core::Change) {
+        self.remap_footnote_returns(change);
         if let Some((_, mut dirty)) = change.changed_ranges() {
             if let Some(prev) = self.pending_edits.take() {
                 dirty.start = dirty.start.min(change.map.map(prev.start, Affinity::Left));

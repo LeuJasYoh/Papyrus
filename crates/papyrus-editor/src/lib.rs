@@ -1,5 +1,6 @@
 //! Native source editing surface. The document owns all durable text; composition is a view projection.
 mod commands;
+mod footnotes;
 mod ime;
 mod input;
 mod navigation;
@@ -7,6 +8,7 @@ mod paint;
 #[cfg(feature = "native-smoke")]
 mod paper_probe;
 mod parsing;
+pub use footnotes::{FootnoteDef, FootnoteHit, FootnoteRef};
 use gpui::{prelude::*, *};
 use papyrus_core::{Affinity, Document, EditGroup};
 use papyrus_markdown::{ParsedDocument, projection::Projection};
@@ -308,6 +310,7 @@ pub struct Editor {
     activation: Option<Subscription>,
     follow_caret: bool,
     link_undo_selection: std::collections::VecDeque<(u64, u64, u64, u64)>,
+    footnote_returns: Vec<footnotes::FootnoteReturnEntry>,
     preview: bool,
     parsed: Option<(papyrus_core::Snapshot, Arc<ParsedDocument>, Arc<Projection>)>,
     parsed_window: Option<Range<u64>>,
@@ -418,6 +421,7 @@ impl Editor {
             activation: None,
             follow_caret: true,
             link_undo_selection: Default::default(),
+            footnote_returns: Vec::new(),
             preview: true,
             parsed: None,
             parsed_window: None,
@@ -445,6 +449,7 @@ impl Editor {
         self.paper_origin = Default::default();
         self.pictures.clear(window);
         self.path = None;
+        self.footnote_returns.clear();
         self.skip = 0.;
         self.pin = None;
         self.table_scroll = None;
@@ -770,6 +775,7 @@ impl Editor {
         self.skip = 0.;
         self.pin = None;
         self.link_target = None;
+        self.footnote_returns.clear();
         self.follow_caret = true;
         self.changed(window, cx);
         Ok(())

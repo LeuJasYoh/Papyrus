@@ -222,8 +222,11 @@ impl Render for Editor {
                     c.propagate();
                 }
             }))
-            .on_action(cx.listener(|e: &mut Self, _: &FollowLink, _, c| {
+            .on_action(cx.listener(|e: &mut Self, _: &FollowLink, w, c| {
                 if !e.single_line {
+                    if e.follow_footnote_at(e.caret, w, c) {
+                        return;
+                    }
                     c.emit(LinkFollowRequested { offset: e.caret });
                 }
             }))
@@ -272,11 +275,22 @@ impl Render for Editor {
                             return;
                         }
                     }
+                    if e.is_preview()
+                        && !e.single_line
+                        && !m.modifiers.shift
+                        && m.click_count == 1
+                        && e.click_footnote_at_position(m.position, w, c)
+                    {
+                        return;
+                    }
                     if !e.single_line
                         && m.modifiers.control
                         && let Some(at) = e.hit(m.position)
                     {
                         let offset = e.source_offset(at);
+                        if e.follow_footnote_at(offset, w, c) {
+                            return;
+                        }
                         e.move_to(offset, false, w, c);
                         c.emit(LinkFollowRequested { offset });
                         return;
