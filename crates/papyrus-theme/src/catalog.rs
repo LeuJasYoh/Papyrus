@@ -483,4 +483,356 @@ mod tests {
         assert_eq!(held.id, "User-1");
         assert!(next.diagnostics.iter().any(|e| e.contains("schemaVersion")));
     }
+
+    #[test]
+    fn t01_boundary_validation_and_directory_discovery_cap() {
+        let base = sample();
+
+        // Valid lower & upper boundary values must all parse cleanly.
+        for (path, valid_vals) in [
+            (
+                "/fontRoles/columnWidthPx",
+                [serde_json::json!(360.0), serde_json::json!(1600.0)],
+            ),
+            (
+                "/fontRoles/paragraphGapEm",
+                [serde_json::json!(0.0), serde_json::json!(3.0)],
+            ),
+            (
+                "/modes/Light/paper/dots/spacingPx",
+                [serde_json::json!(12.0), serde_json::json!(96.0)],
+            ),
+            (
+                "/modes/Light/paper/dots/diameterPx",
+                [serde_json::json!(0.5), serde_json::json!(3.0)],
+            ),
+            (
+                "/modes/Light/paper/ruled/offsetEm",
+                [serde_json::json!(0.0), serde_json::json!(0.4)],
+            ),
+            (
+                "/strokes/highlight/heightEm",
+                [serde_json::json!(0.3), serde_json::json!(1.1)],
+            ),
+            (
+                "/strokes/highlight/overhangPx",
+                [serde_json::json!(0.0), serde_json::json!(4.0)],
+            ),
+        ] {
+            for val in valid_vals {
+                let mut v = base.clone();
+                *v.pointer_mut(path).unwrap_or_else(|| panic!("{path}")) = val.clone();
+                assert!(
+                    parse(&v).is_ok(),
+                    "expected valid boundary {path}={val}: {:?}",
+                    parse(&v)
+                );
+            }
+        }
+
+        // Just-out-of-range values must all be rejected.
+        for (path, bad_vals) in [
+            (
+                "/fontRoles/columnWidthPx",
+                [serde_json::json!(359.9), serde_json::json!(1600.1)],
+            ),
+            (
+                "/fontRoles/paragraphGapEm",
+                [serde_json::json!(-0.01), serde_json::json!(3.01)],
+            ),
+            (
+                "/modes/Light/paper/dots/spacingPx",
+                [serde_json::json!(11.9), serde_json::json!(96.1)],
+            ),
+            (
+                "/modes/Light/paper/dots/diameterPx",
+                [serde_json::json!(0.49), serde_json::json!(3.01)],
+            ),
+            (
+                "/modes/Light/paper/ruled/offsetEm",
+                [serde_json::json!(-0.01), serde_json::json!(0.41)],
+            ),
+            (
+                "/strokes/highlight/heightEm",
+                [serde_json::json!(0.29), serde_json::json!(1.11)],
+            ),
+            (
+                "/strokes/highlight/overhangPx",
+                [serde_json::json!(-0.01), serde_json::json!(4.01)],
+            ),
+        ] {
+            for val in bad_vals {
+                let mut v = base.clone();
+                *v.pointer_mut(path).unwrap_or_else(|| panic!("{path}")) = val.clone();
+                let err = parse(&v).unwrap_err();
+                assert!(
+                    err.contains("outside"),
+                    "expected range error for {path}={val}, got: {err}"
+                );
+            }
+        }
+
+        // faces count: 0 rejected, 1 accepted, 8 accepted, 9 (>8) rejected.
+        let eight_faces = serde_json::json!([
+            "system.cjk",
+            "system.mono",
+            "system.serif",
+            "system.sans",
+            "system.symbol",
+            "system.emoji",
+            "system.yaheiUI",
+            "system.han"
+        ]);
+        let nine_faces = serde_json::json!([
+            "system.cjk",
+            "system.mono",
+            "system.serif",
+            "system.sans",
+            "system.symbol",
+            "system.emoji",
+            "system.yaheiUI",
+            "system.han",
+            "system.pingfang"
+        ]);
+        for (faces, expect_ok) in [
+            (serde_json::json!([]), false),
+            (serde_json::json!(["system.cjk"]), true),
+            (eight_faces, true),
+            (nine_faces, false),
+        ] {
+            let mut v = base.clone();
+            v["fontRoles"]["body"]["faces"] = faces.clone();
+            let res = parse(&v);
+            assert_eq!(res.is_ok(), expect_ok, "faces={faces}: {res:?}");
+            if !expect_ok {
+                assert!(res.unwrap_err().contains("fontRoles.body.faces"));
+            }
+        }
+
+        // >128 directory discovery cap in user themes directory produces a diagnostic
+        // while keeping built-in themes intact.
+        let tmp = tempfile::tempdir().unwrap();
+        let builtin = tmp.path().join("builtin");
+        let user = tmp.path().join("user");
+        put(&builtin, BUILTINS[5], &base);
+        fs::create_dir_all(&user).unwrap();
+        for i in 0..129 {
+            fs::create_dir_all(user.join(format!("extra_{i:03}"))).unwrap();
+        }
+        let cat = Catalog::scan(&builtin, Some(&user), open).unwrap();
+        assert!(cat.get(BUILTINS[5]).is_some());
+        assert!(
+            cat.diagnostics
+                .iter()
+                .any(|d| d.contains("theme directory limit 128")),
+            "expected directory cap diagnostic, got: {:?}",
+            cat.diagnostics
+        );
+    }
+
+    #[test]
+    fn t01_invalid_schema_version_and_duplicate_keys_preserve_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let builtin = tmp.path().join("builtin");
+        let user = tmp.path().join("user");
+        let base = sample();
+        put(&builtin, BUILTINS[5], &base);
+        put(&user, "Custom-Fallback", &base);
+
+        let initial = Catalog::scan(&builtin, Some(&user), open).unwrap();
+        assert!(initial.get("Custom-Fallback").is_some());
+
+        // 1. Invalid schemaVersion is rejected; raw catalog falls back to built-in,
+        // and retain_live preserves the previously valid package.
+        let mut bad_ver = base.clone();
+        bad_ver["id"] = "Custom-Fallback".into();
+        bad_ver["schemaVersion"] = 2.into();
+        fs::write(
+            user.join("Custom-Fallback/theme.json"),
+            serde_json::to_vec(&bad_ver).unwrap(),
+        )
+        .unwrap();
+
+        let mut after_bad_ver = Catalog::scan(&builtin, Some(&user), open).unwrap();
+        assert!(after_bad_ver.get("Custom-Fallback").is_none());
+        assert!(
+            after_bad_ver
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("schemaVersion")),
+            "{:?}",
+            after_bad_ver.diagnostics
+        );
+        assert_eq!(
+            after_bad_ver
+                .choose("Custom-Fallback", Preference::default())
+                .id,
+            BUILTINS[5]
+        );
+        assert!(after_bad_ver.retain_live(&initial, "Custom-Fallback"));
+        assert_eq!(
+            after_bad_ver
+                .choose("Custom-Fallback", Preference::default())
+                .id,
+            "Custom-Fallback"
+        );
+
+        // 2. Duplicate JSON keys are rejected; raw catalog falls back to built-in,
+        // and retain_live preserves the previously valid package.
+        let mut valid_custom = base.clone();
+        valid_custom["id"] = "Custom-Fallback".into();
+        let raw_json = serde_json::to_string(&valid_custom).unwrap();
+        let dup_json = raw_json.replacen("\"name\":", "\"name\":\"Dup\",\"name\":", 1);
+        fs::write(user.join("Custom-Fallback/theme.json"), dup_json).unwrap();
+
+        let mut after_dup = Catalog::scan(&builtin, Some(&user), open).unwrap();
+        assert!(after_dup.get("Custom-Fallback").is_none());
+        assert!(
+            after_dup
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("duplicate")),
+            "{:?}",
+            after_dup.diagnostics
+        );
+        assert_eq!(
+            after_dup
+                .choose("Custom-Fallback", Preference::default())
+                .id,
+            BUILTINS[5]
+        );
+        assert!(after_dup.retain_live(&initial, "Custom-Fallback"));
+        assert_eq!(
+            after_dup
+                .choose("Custom-Fallback", Preference::default())
+                .id,
+            "Custom-Fallback"
+        );
+    }
+
+    #[test]
+    fn t01_runtime_id_preservation_vellum_roundtrip_and_section3_contrast() {
+        let cat = test_catalog();
+
+        // Runtime ID preservation for built-in Vellum (both Light and Dark) and custom themes.
+        for dark in [false, true] {
+            let vellum = cat.choose(
+                "Vellum",
+                Preference {
+                    dark,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(vellum.id, "Vellum");
+            assert_eq!(vellum.document.id, "Vellum");
+            assert!(ThemeId::from_id(&vellum.id).is_none());
+        }
+
+        let mut custom = sample();
+        custom["id"] = "Custom_Ink_Runtime".into();
+        let custom_file = parse(&custom).unwrap();
+        let custom_resolved = custom_file.resolve(Preference::default(), [1; 32], 1);
+        assert_eq!(custom_resolved.id, "Custom_Ink_Runtime");
+        assert_eq!(custom_resolved.document.id, "Custom_Ink_Runtime");
+
+        // codeLigatures & italicComments JSON round-trip on built-in Vellum theme.
+        let vellum_file = &cat.get("Vellum").unwrap().file;
+        assert_eq!(vellum_file.font_roles.code_ligatures, Some(true));
+        assert!(vellum_file.font_roles.italic_comments);
+        let roundtripped = ThemeFile::parse(&serde_json::to_vec(vellum_file).unwrap()).unwrap();
+        assert_eq!(roundtripped.font_roles.code_ligatures, Some(true));
+        assert!(roundtripped.font_roles.italic_comments);
+        assert_eq!(&roundtripped, vellum_file);
+
+        let mut toggled = vellum_file.clone();
+        toggled.font_roles.code_ligatures = Some(false);
+        toggled.font_roles.italic_comments = false;
+        let toggled_rt = ThemeFile::parse(&serde_json::to_vec(&toggled).unwrap()).unwrap();
+        assert_eq!(toggled_rt.font_roles.code_ligatures, Some(false));
+        assert!(!toggled_rt.font_roles.italic_comments);
+
+        let mut omitted = vellum_file.clone();
+        omitted.font_roles.code_ligatures = None;
+        let omitted_json = serde_json::to_string(&omitted).unwrap();
+        assert!(!omitted_json.contains("codeLigatures"));
+        let omitted_rt = ThemeFile::parse(omitted_json.as_bytes()).unwrap();
+        assert_eq!(omitted_rt.font_roles.code_ligatures, None);
+
+        // Section 3 contrast thresholds for Vellum Light & Vellum Dark:
+        // >= 7:1 body, >= 4.5:1 muted / code / comments / highlight-composited.
+        for dark in [false, true] {
+            let resolved = cat.choose(
+                "Vellum",
+                Preference {
+                    dark,
+                    ..Default::default()
+                },
+            );
+            let paper = resolved.paper.background;
+            let code_bg = resolved.paper.code;
+            let ink = &resolved.ink;
+            let hl_bg = composite(ink.highlight, paper, resolved.strokes.highlight.opacity);
+
+            assert!(
+                contrast(ink.body, paper) >= 7.0,
+                "dark={dark} body contrast {:.2} < 7.0",
+                contrast(ink.body, paper)
+            );
+            assert!(
+                contrast(ink.secondary, paper) >= 4.5,
+                "dark={dark} muted contrast {:.2} < 4.5",
+                contrast(ink.secondary, paper)
+            );
+            assert!(
+                contrast(ink.syntax_comment, paper) >= 4.5,
+                "dark={dark} comment-on-paper contrast {:.2} < 4.5",
+                contrast(ink.syntax_comment, paper)
+            );
+            for (label, c) in [
+                ("code body", ink.body),
+                ("code comment", ink.syntax_comment),
+                ("code keyword", ink.syntax_keyword),
+                ("code string", ink.syntax_string),
+            ] {
+                assert!(
+                    contrast(c, code_bg) >= 4.5,
+                    "dark={dark} {label} contrast {:.2} < 4.5",
+                    contrast(c, code_bg)
+                );
+            }
+            for (label, c) in [
+                ("highlight body", ink.body),
+                (
+                    "highlight link",
+                    if resolved.highlight_uses_body {
+                        ink.body
+                    } else {
+                        ink.link
+                    },
+                ),
+                (
+                    "highlight heading",
+                    if resolved.highlight_uses_body {
+                        ink.body
+                    } else {
+                        ink.heading
+                    },
+                ),
+                (
+                    "highlight annotation",
+                    if resolved.highlight_uses_body {
+                        ink.body
+                    } else {
+                        ink.annotation
+                    },
+                ),
+            ] {
+                assert!(
+                    contrast(c, hl_bg) >= 4.5,
+                    "dark={dark} {label} contrast {:.2} < 4.5",
+                    contrast(c, hl_bg)
+                );
+            }
+        }
+    }
 }

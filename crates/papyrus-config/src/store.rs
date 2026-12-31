@@ -592,4 +592,134 @@ mod appearance_tests {
         assert_eq!(reloaded2.export.pdf_theme, "classic");
         assert_eq!(reloaded2.export.pdf_style, ExportStyleSetting::ThemeDefault);
     }
+
+    #[test]
+    fn t02_simultaneous_corruption_of_settings_and_backup_recovers_safely() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths =
+            StoragePaths::from_roots(temp.path().join("roaming"), temp.path().join("local"));
+        let store = SettingsStore::new(paths.clone());
+        fs::create_dir_all(&paths.roaming_dir).unwrap();
+
+        let bad_main = "{ invalid main settings json";
+        let bad_bak = "<<< invalid backup json >>>";
+        fs::write(paths.settings_file(), bad_main).unwrap();
+        fs::write(paths.settings_backup_file(), bad_bak).unwrap();
+
+        let outcome = store.load().unwrap();
+        assert_eq!(outcome.settings, AppSettings::default());
+        assert!(
+            !outcome.warnings.is_empty(),
+            "expected diagnostic warning on simultaneous corruption"
+        );
+        let corrupt_backup = outcome
+            .corrupt_backup
+            .expect("corrupt settings.json must be preserved as backup");
+        assert!(corrupt_backup.is_file());
+        assert_eq!(fs::read_to_string(&corrupt_backup).unwrap(), bad_main);
+        assert!(!paths.settings_file().exists());
+        // Existing .bak is untouched during load.
+        assert_eq!(
+            fs::read_to_string(paths.settings_backup_file()).unwrap(),
+            bad_bak
+        );
+
+        // Subsequent save writes cleanly and reloads without error.
+        let mut next = outcome.settings;
+        SettingsReducer::apply(&mut next, SettingsMutation::SetLightTheme("Vellum".into()));
+        SettingsReducer::apply(
+            &mut next,
+            SettingsMutation::SetDocumentMode(DocumentMode::Dark),
+        );
+        SettingsReducer::apply(
+            &mut next,
+            SettingsMutation::SetPaperOverride("Vellum".into(), PatternSetting::Ruled),
+        );
+        store.save(&next).unwrap();
+
+        let reloaded = store.load().unwrap();
+        assert!(reloaded.warnings.is_empty());
+        assert!(reloaded.corrupt_backup.is_none());
+        assert_eq!(reloaded.settings, next);
+        // The preserved corrupt backup from the earlier recovery remains intact.
+        assert_eq!(fs::read_to_string(&corrupt_backup).unwrap(), bad_main);
+    }
+
+    #[test]
+    fn t02_legacy_pre_vellum_config_migrates_and_roundtrips_mode_and_pattern() {
+        use crate::ExportStyleSetting;
+
+        let temp = tempfile::tempdir().unwrap();
+        let paths =
+            StoragePaths::from_roots(temp.path().join("roaming"), temp.path().join("local"));
+        let store = SettingsStore::new(paths.clone());
+        fs::create_dir_all(&paths.roaming_dir).unwrap();
+
+        // Pre-Vellum config JSON without document_mode, paper_overrides, or pdf_style/html_style.
+        let pre_vellum_json = serde_json::json!({
+            "schema_version": 1,
+            "indent_size": 4,
+            "custom_font_size": 19,
+            "auto_save_enabled": true,
+            "save_on_switch": false,
+            "light_theme_id": "papyrus-tex-nl",
+            "use_separate_dark_theme": true,
+            "dark_theme_id": "papyrus-tex-nd",
+            "export": {
+                "pdf_paper": "Letter",
+                "pdf_theme": "classic"
+            }
+        });
+        fs::write(paths.settings_file(), pre_vellum_json.to_string()).unwrap();
+
+        let outcome = store.load().unwrap();
+        assert!(outcome.warnings.is_empty());
+        assert!(outcome.corrupt_backup.is_none());
+        let mut settings = outcome.settings;
+        assert_eq!(settings.indent_size, 4);
+        assert_eq!(settings.custom_font_size, 19);
+        assert!(settings.auto_save_enabled);
+        assert!(settings.save_on_switch); // normalized invariant
+        assert_eq!(settings.light_theme_id, "papyrus-tex-nl");
+        assert!(settings.use_separate_dark_theme);
+        assert_eq!(settings.dark_theme_id, "papyrus-tex-nd");
+        assert_eq!(settings.document_mode, DocumentMode::FollowShell);
+        assert!(settings.paper_overrides.is_empty());
+        assert_eq!(
+            settings.export.pdf_style,
+            ExportStyleSetting::ExistingPreset {
+                preset: "classic".into()
+            }
+        );
+
+        // Mutate mode and paper pattern, save, and verify clean round-trip while preserving
+        // all explicit user choices.
+        SettingsReducer::apply(
+            &mut settings,
+            SettingsMutation::SetDocumentMode(DocumentMode::Dark),
+        );
+        SettingsReducer::apply(
+            &mut settings,
+            SettingsMutation::SetPaperOverride("papyrus-tex-nd".into(), PatternSetting::Dots),
+        );
+        store.save(&settings).unwrap();
+
+        let reloaded = store.load().unwrap().settings;
+        assert_eq!(reloaded, settings);
+        assert_eq!(reloaded.document_mode, DocumentMode::Dark);
+        assert_eq!(
+            reloaded.paper_overrides.get("papyrus-tex-nd"),
+            Some(&PatternSetting::Dots)
+        );
+        assert_eq!(reloaded.light_theme_id, "papyrus-tex-nl");
+        assert_eq!(reloaded.dark_theme_id, "papyrus-tex-nd");
+        assert_eq!(reloaded.indent_size, 4);
+        assert_eq!(reloaded.custom_font_size, 19);
+        assert_eq!(
+            reloaded.export.pdf_style,
+            ExportStyleSetting::ExistingPreset {
+                preset: "classic".into()
+            }
+        );
+    }
 }

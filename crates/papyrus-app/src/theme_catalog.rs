@@ -734,4 +734,456 @@ mod tests {
             })
         });
     }
+
+    #[gpui::test]
+    fn t03_manual_rescan_gating_and_zero_font_io(cx: &mut gpui::TestAppContext) {
+        use std::path::{Path, PathBuf};
+        use std::sync::Mutex;
+
+        static OPENED_PATHS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+        fn recording_open(path: &Path) -> std::io::Result<fs::File> {
+            OPENED_PATHS.lock().unwrap().push(path.to_path_buf());
+            verified(path)
+        }
+
+        let (app, wcx) = cx.add_window_view(|w, c| Papyrus::new(w, c, None, true));
+        wcx.update(|w, cx| {
+            app.update(cx, |app, c| {
+                let temp = tempfile::tempdir().unwrap();
+                let root = temp.path().canonicalize().unwrap();
+                let user_dir = root.join("themes");
+                let pack = user_dir.join("Gate_Theme");
+                fs::create_dir_all(&pack).unwrap();
+                // Place an unused font file next to the theme to ensure scanning never opens it.
+                fs::write(pack.join("unused.ttf"), b"not-opened-during-scan").unwrap();
+
+                let mut file = app.themes.get("github").unwrap().file.clone();
+                file.id = "Gate_Theme".into();
+                file.name = "Version 1".into();
+                fs::write(pack.join("theme.json"), serde_json::to_vec(&file).unwrap()).unwrap();
+
+                let builtin = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../themes")
+                    .canonicalize()
+                    .unwrap();
+
+                OPENED_PATHS.lock().unwrap().clear();
+                let initial =
+                    papyrus_theme::Catalog::scan(&builtin, Some(&user_dir), recording_open)
+                        .unwrap();
+                let ticket = c.global::<Themes>().ticket.get();
+                app.accept_scan(ticket, Ok(initial), c);
+                app.dispatch_theme(ThemeAction::SelectTheme("Gate_Theme".into()), w, c);
+                assert_eq!(app.active_theme.name, "Version 1");
+
+                // Atomically replace theme.json on disk with "Version 2".
+                file.name = "Version 2".into();
+                let tmp_json = pack.join("theme.json.tmp");
+                fs::write(&tmp_json, serde_json::to_vec(&file).unwrap()).unwrap();
+                fs::rename(&tmp_json, pack.join("theme.json")).unwrap();
+
+                // Active snapshot and catalog MUST NOT change until manual rescan is called.
+                assert_eq!(app.active_theme.name, "Version 1");
+                assert_eq!(app.themes.get("Gate_Theme").unwrap().file.name, "Version 1");
+
+                // Explicit manual rescan picks up the atomically replaced theme.
+                let rescanned =
+                    papyrus_theme::Catalog::scan(&builtin, Some(&user_dir), recording_open)
+                        .unwrap();
+                let next_ticket = c.global::<Themes>().ticket.get();
+                app.accept_scan(next_ticket, Ok(rescanned), c);
+                assert_eq!(app.active_theme.name, "Version 2");
+
+                // Verify scanning only opened theme.json files and 0 font files.
+                let opened = OPENED_PATHS.lock().unwrap();
+                assert!(!opened.is_empty());
+                assert!(
+                    opened
+                        .iter()
+                        .all(|p| p.file_name().and_then(|n| n.to_str()) == Some("theme.json")),
+                    "scan opened non-theme file: {:?}",
+                    *opened
+                );
+                assert!(
+                    !c.has_global::<crate::font_loader::Service>(),
+                    "scanning must not trigger bundled font loading"
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn t03_font_authorization_rejection_keeps_safe_fallback(cx: &mut gpui::TestAppContext) {
+        let (app, wcx) = cx.add_window_view(|w, c| Papyrus::new(w, c, None, true));
+        let digest_id = format!("user.{}", "b".repeat(64));
+
+        wcx.update(|w, cx| {
+            app.update(cx, |app, c| {
+                let temp = tempfile::tempdir().unwrap();
+                let user_dir = temp.path().canonicalize().unwrap().join("themes");
+                let pack = user_dir.join("Auth_Reject");
+                fs::create_dir_all(&pack).unwrap();
+
+                let mut file = app.themes.get("github").unwrap().file.clone();
+                file.id = "Auth_Reject".into();
+                file.name = "Auth Reject Test".into();
+                file.font_roles.body.faces = vec![digest_id.clone(), "system.cjk".into()];
+                fs::write(pack.join("theme.json"), serde_json::to_vec(&file).unwrap()).unwrap();
+
+                let builtin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../themes")
+                    .canonicalize()
+                    .unwrap();
+                let catalog =
+                    papyrus_theme::Catalog::scan(&builtin, Some(&user_dir), verified).unwrap();
+                let ticket = c.global::<Themes>().ticket.get();
+                app.accept_scan(ticket, Ok(catalog), c);
+                app.safe_mode = false;
+                app.dispatch_theme(ThemeAction::SelectTheme("Auth_Reject".into()), w, c);
+
+                assert_eq!(app.active_theme.id, "Auth_Reject");
+                assert_eq!(app.active_theme.body_font_family, "Microsoft YaHei");
+                assert_eq!(app.requested_font(c).as_deref(), Some(digest_id.as_str()));
+
+                // Trigger authorization prompt, then reject it ("使用回退字体" = button index 1).
+                app.dispatch_theme(ThemeAction::ImportThemeFont, w, c);
+            });
+        });
+
+        wcx.simulate_prompt_answer("使用回退字体");
+        wcx.run_until_parked();
+
+        wcx.update(|_, cx| {
+            assert!(
+                cx.global::<Themes>().imported.is_empty(),
+                "rejected authorization must not import any font"
+            );
+            let app = app.read(cx);
+            assert_eq!(app.active_theme.body_font_family, "Microsoft YaHei");
+            assert_eq!(app.requested_font(cx).as_deref(), Some(digest_id.as_str()));
+        });
+    }
+
+    #[gpui::test]
+    fn t02_missing_user_themes_dir_fallback_and_zero_dirty_side_effects(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (app, wcx) = cx.add_window_view(|w, c| Papyrus::new(w, c, None, true));
+
+        // 1. Missing/renamed user themes directory falls back to built-in while preserving
+        //    the saved custom theme ID in AppSettings.
+        let temp = tempfile::tempdir().unwrap();
+        let renamed_missing_dir = temp.path().join("renamed_user_themes");
+        let builtin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes")
+            .canonicalize()
+            .unwrap();
+        let scanned =
+            papyrus_theme::Catalog::scan(&builtin, Some(&renamed_missing_dir), verified).unwrap();
+        assert!(scanned.diagnostics.is_empty());
+
+        let saved = papyrus_config::AppSettings {
+            light_theme_id: "Missing_User_Theme".into(),
+            use_separate_dark_theme: false,
+            ..Default::default()
+        };
+
+        let fallback = scanned.choose(&saved.light_theme_id, Default::default());
+        assert_ne!(fallback.id, "Missing_User_Theme");
+        assert!(scanned.get(&fallback.id).unwrap().builtin);
+        let diag = super::diagnostic(&scanned, &saved, false, &fallback)
+            .expect("missing user theme must produce fallback diagnostic");
+        assert!(diag.contains("Missing_User_Theme"));
+        assert_eq!(saved.light_theme_id, "Missing_User_Theme");
+
+        // 2. Switching themes, modes, and paper patterns leaves Document content_id,
+        //    is_dirty(), and can_undo() completely untouched.
+        wcx.update(|w, cx| {
+            app.update(cx, |app, c| {
+                app.editor.update(c, |e, c| {
+                    e.replace_document(Document::new("# 洁净文档\n\n主题切换不改脏状态"), w, c);
+                });
+                let clean_id = app.editor.read(c).document.content_id();
+                assert!(!app.editor.read(c).document.is_dirty());
+                assert!(!app.editor.read(c).document.can_undo());
+
+                for action in [
+                    ThemeAction::SelectTheme("github".into()),
+                    ThemeAction::SelectTheme("papyrus-tex-nl".into()),
+                    ThemeAction::DocumentMode(DocumentMode::Dark),
+                    ThemeAction::Paper(PatternSetting::Dots),
+                    ThemeAction::Paper(PatternSetting::Ruled),
+                    ThemeAction::DocumentMode(DocumentMode::Light),
+                    ThemeAction::ResetPaper,
+                    ThemeAction::DocumentMode(DocumentMode::FollowShell),
+                ] {
+                    app.dispatch_theme(action, w, c);
+                    let doc = &app.editor.read(c).document;
+                    assert_eq!(doc.content_id(), clean_id);
+                    assert!(!doc.is_dirty());
+                    assert!(!doc.can_undo());
+                }
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn x02_delete_user_theme_and_rescan_mid_export_preserves_frozen_snapshot(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use papyrus_media::render_snapshot::{
+            ExportColor, ExportContext, ExportContextParams, ExportFontRoleSpec, ExportFormat,
+            ExportInkSpec, ExportOverrides, ExportPaperPattern, ExportPaperSpec,
+            ExportPresentation, ExportThemeSnapshot, ExportTypographySpec, FrozenFontBundle,
+            diagram_font_spec_from_frozen,
+        };
+        use std::sync::atomic::AtomicBool;
+
+        let (app, wcx) = cx.add_window_view(|w, c| Papyrus::new(w, c, None, true));
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let user_dir = root.join("themes");
+        let pack = user_dir.join("Custom_X02");
+        fs::create_dir_all(&pack).unwrap();
+
+        let builtin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes")
+            .canonicalize()
+            .unwrap();
+
+        // Freeze ExportThemeSnapshot from Custom_X02 while it is active.
+        let (frozen_theme, frozen_fonts, initial_fp) = wcx.update(|w, cx| {
+            app.update(cx, |app, c| {
+                let mut file = app.themes.get("github").unwrap().file.clone();
+                file.id = "Custom_X02".into();
+                file.name = "Custom X02 Theme".into();
+                let light = file.modes.light.as_mut().unwrap();
+                light.paper.background = papyrus_theme::Color::rgb(0xFB, 0xF7, 0xEE);
+                light.ink.body = papyrus_theme::Color::rgb(0x24, 0x30, 0x28);
+                light.paper.pattern = papyrus_theme::Pattern::Dots;
+                fs::write(pack.join("theme.json"), serde_json::to_vec(&file).unwrap()).unwrap();
+
+                let catalog =
+                    papyrus_theme::Catalog::scan(&builtin, Some(&user_dir), verified).unwrap();
+                let ticket = c.global::<Themes>().ticket.get();
+                app.accept_scan(ticket, Ok(catalog), c);
+                app.dispatch_theme(ThemeAction::SelectTheme("Custom_X02".into()), w, c);
+                assert_eq!(app.active_theme.id, "Custom_X02");
+
+                let resolved = app.active_theme.clone();
+                let fonts = Arc::new(FrozenFontBundle::system_only(resolved.font_generation));
+                let ec = |col: papyrus_theme::Color| ExportColor::rgba(col.r, col.g, col.b, col.a);
+                let role_spec = |role: &'static str, r: &papyrus_theme::FaceRole, stack: String| {
+                    ExportFontRoleSpec {
+                        role,
+                        face_ids: r.faces.clone(),
+                        families: r
+                            .faces
+                            .iter()
+                            .filter_map(|id| papyrus_theme::family(id).map(str::to_owned))
+                            .collect(),
+                        size_px: r.size_px,
+                        weight: r.weight,
+                        line_height: r.line_height,
+                        css_stack: stack,
+                    }
+                };
+                let body_role = role_spec(
+                    "body",
+                    &resolved.roles.body,
+                    resolved.body_font_stack.clone(),
+                );
+                let code_role = role_spec(
+                    "code",
+                    &resolved.roles.code,
+                    resolved.mono_font_stack.clone(),
+                );
+                let diagram_role = role_spec(
+                    "diagram",
+                    &resolved.roles.diagram,
+                    resolved.body_font_stack.clone(),
+                );
+                let to_diag_rgb = |col: papyrus_theme::Color| {
+                    papyrus_media::render_style::color_from_rgb_u8(col.r, col.g, col.b, col.a)
+                };
+                let palette = papyrus_media::diagram::DiagramPalette {
+                    dark: resolved.is_dark,
+                    paper: to_diag_rgb(resolved.paper.background),
+                    surface: to_diag_rgb(resolved.paper.surface),
+                    canvas_border: to_diag_rgb(resolved.document.border_color),
+                    diagram_fill: to_diag_rgb(resolved.ink.diagram_fill),
+                    diagram_line: to_diag_rgb(resolved.ink.diagram_line),
+                    diagram_text: to_diag_rgb(resolved.ink.diagram_text),
+                    text_secondary: to_diag_rgb(resolved.ink.secondary),
+                    text_muted: to_diag_rgb(resolved.ink.secondary),
+                    accent: to_diag_rgb(resolved.ink.heading),
+                    annotation: to_diag_rgb(resolved.ink.annotation),
+                    stroke_version: resolved.strokes.version,
+                };
+                let diagram_font = diagram_font_spec_from_frozen(&diagram_role, &fonts);
+                let diagram_style = papyrus_media::render_style::RenderStyle::new(
+                    resolved.is_dark,
+                    &resolved.id,
+                    palette,
+                    diagram_font,
+                );
+                let snap = Arc::new(ExportThemeSnapshot {
+                    id: resolved.id.clone(),
+                    name: resolved.name.clone(),
+                    is_dark: resolved.is_dark,
+                    is_legacy_preset: false,
+                    paper: ExportPaperSpec {
+                        background: ec(resolved.paper.background),
+                        code: ec(resolved.paper.code),
+                        surface: ec(resolved.paper.surface),
+                        pattern: ExportPaperPattern::Dots,
+                        pattern_color: ec(resolved.ink.rule),
+                        pattern_opacity: resolved.paper.dots.opacity,
+                        spacing_px: resolved.paper.dots.spacing_px,
+                        dot_radius_px: resolved.paper.dots.diameter_px * 0.5,
+                        rule_width_px: 0.0,
+                        margin_line_x_px: None,
+                        margin_line_color: None,
+                        margin_line_opacity: 0.0,
+                    },
+                    ink: ExportInkSpec {
+                        body: ec(resolved.ink.body),
+                        secondary: ec(resolved.ink.secondary),
+                        heading: ec(resolved.ink.heading),
+                        link: ec(resolved.ink.link),
+                        rule: ec(resolved.ink.rule),
+                        highlight: ec(resolved.ink.highlight),
+                        highlight_opacity: resolved.strokes.highlight.opacity,
+                        selection: ec(resolved.ink.selection),
+                        selection_text: ec(resolved.ink.selection_text),
+                        annotation: ec(resolved.ink.annotation),
+                        math: ec(resolved.ink.math),
+                        diagram_fill: ec(resolved.ink.diagram_fill),
+                        diagram_line: ec(resolved.ink.diagram_line),
+                        diagram_text: ec(resolved.ink.diagram_text),
+                        syntax_comment: ec(resolved.ink.syntax_comment),
+                        syntax_keyword: ec(resolved.ink.syntax_keyword),
+                        syntax_string: ec(resolved.ink.syntax_string),
+                    },
+                    typography: ExportTypographySpec {
+                        column_width_px: resolved.roles.column_width_px,
+                        paragraph_gap_em: resolved.roles.paragraph_gap_em,
+                        heading_scales: resolved.roles.heading_scales,
+                        h1_centered: resolved.h1_centered,
+                        heading_underline_h1_h2: resolved.heading_underline_h1_h2,
+                        blockquote_always_bar: resolved.blockquote_always_bar,
+                        table_three_line: resolved.table_three_line,
+                        code_block_radius_px: resolved.code_block_radius_px,
+                        page_frame_border: resolved.page_frame_border.map(ec),
+                        highlight_uses_body: resolved.highlight_uses_body,
+                    },
+                    body_role,
+                    code_role,
+                    diagram_role,
+                    layout_key: resolved.layout_key,
+                    paint_key: resolved.paint_key,
+                    theme_digest: resolved.digest,
+                    theme_generation: resolved.generation,
+                    font_generation: resolved.font_generation,
+                    diagram_style,
+                    math_default_ink: ec(resolved.ink.math).to_rgba_f32(),
+                    inline_math_default_ink: ec(resolved.ink.body).to_rgba_f32(),
+                });
+                let fp = snap.fingerprint();
+                (snap, fonts, fp)
+            })
+        });
+
+        // Delete the user theme directory on disk, switch away, and run manual rescan mid-export.
+        fs::remove_dir_all(&pack).unwrap();
+        assert!(!pack.exists());
+        wcx.update(|w, cx| {
+            app.update(cx, |app, c| {
+                app.dispatch_theme(ThemeAction::SelectTheme("github".into()), w, c);
+                let rescanned =
+                    papyrus_theme::Catalog::scan(&builtin, Some(&user_dir), verified).unwrap();
+                assert!(rescanned.get("Custom_X02").is_none());
+                let ticket = c.global::<Themes>().ticket.get();
+                app.accept_scan(ticket, Ok(rescanned), c);
+                assert!(app.themes.get("Custom_X02").is_none());
+                assert_eq!(app.active_theme.id, "github");
+            });
+        });
+
+        // Frozen snapshot still resolves its exact deleted theme colors/fonts and exports succeed.
+        assert_eq!(frozen_theme.id, "Custom_X02");
+        assert_eq!(
+            frozen_theme.paper.background,
+            ExportColor::rgb(0xFB, 0xF7, 0xEE)
+        );
+        assert_eq!(frozen_theme.ink.body, ExportColor::rgb(0x24, 0x30, 0x28));
+        assert_eq!(frozen_theme.fingerprint(), initial_fp);
+
+        let cancel = AtomicBool::new(false);
+        let export_settings = papyrus_config::ExportSettings::default();
+        let source: Arc<str> = Arc::from("# X02 Mid-Export\n\n正文内容与 `code` 片段。");
+
+        let html_presentation = ExportPresentation::resolve(
+            ExportFormat::Html,
+            &ExportOverrides::default(),
+            &export_settings,
+            &frozen_theme.id,
+        );
+        let html_ctx = ExportContext::new(ExportContextParams {
+            document_version: 1,
+            content_id: 1,
+            source: source.clone(),
+            document_path: None,
+            dialect: papyrus_config::DialectOptions::default(),
+            format: ExportFormat::Html,
+            presentation: html_presentation,
+            export_settings: export_settings.clone(),
+            theme: frozen_theme.clone(),
+            fonts: frozen_fonts.clone(),
+            extra_diagnostics: Vec::new(),
+        });
+        let out_html = root.join("x02_out.html");
+        papyrus_media::export::export_html_to_path(&html_ctx, &out_html, &cancel).unwrap();
+        let html_text = fs::read_to_string(&out_html).unwrap();
+        assert!(html_text.contains("X02 Mid-Export"));
+        assert!(
+            html_text.to_ascii_lowercase().contains("#fbf7ee"),
+            "exported HTML must preserve frozen custom theme background color"
+        );
+        assert!(
+            html_text.to_ascii_lowercase().contains("#243028"),
+            "exported HTML must preserve frozen custom theme ink color"
+        );
+
+        let pdf_presentation = ExportPresentation::resolve(
+            ExportFormat::Pdf,
+            &ExportOverrides::default(),
+            &export_settings,
+            &frozen_theme.id,
+        );
+        let pdf_ctx = ExportContext::new(ExportContextParams {
+            document_version: 1,
+            content_id: 1,
+            source,
+            document_path: None,
+            dialect: papyrus_config::DialectOptions::default(),
+            format: ExportFormat::Pdf,
+            presentation: pdf_presentation,
+            export_settings,
+            theme: frozen_theme,
+            fonts: frozen_fonts,
+            extra_diagnostics: Vec::new(),
+        });
+        let out_pdf = root.join("x02_out.pdf");
+        papyrus_media::pdf::export_with_context_report_cancellable(
+            &pdf_ctx,
+            &out_pdf,
+            &cancel,
+            |_, _| {},
+        )
+        .unwrap();
+        let pdf_bytes = fs::read(&out_pdf).unwrap();
+        assert!(pdf_bytes.starts_with(b"%PDF-"));
+        assert!(pdf_bytes.len() > 512);
+    }
 }

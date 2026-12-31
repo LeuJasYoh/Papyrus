@@ -888,6 +888,26 @@ impl Papyrus {
         self.export_to_with_overrides(format, ExportRunOptions::default(), w, cx);
     }
 
+    #[cfg(feature = "native-smoke")]
+    pub(super) fn export_dialog_confirm_to_path(
+        &mut self,
+        path: PathBuf,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(dlg) = self.export_dialog.take() else {
+            return false;
+        };
+        let fmt = dlg.format;
+        let opts = dlg.to_run_options();
+        self.last_export = Some(LastExport {
+            format: fmt,
+            options: opts.clone(),
+        });
+        self.editor.read(cx).focus_handle(cx).focus(w, cx);
+        self.start_export_to_path(fmt, opts, path, false, w, cx)
+    }
+
     pub(super) fn export_to_with_overrides(
         &mut self,
         format: Format,
@@ -924,26 +944,8 @@ impl Papyrus {
             Format::PlainHtml => format!("{stem}-plain.html"),
             _ => format!("{stem}.{}", format.extension()),
         };
-        let dialect = self.settings.dialect.clone();
-        let export_settings =
-            apply_run_options_to_export_settings(&self.settings.export, format, &options);
-        let export_format = format.to_export_format();
-        let presentation = ExportPresentation::resolve(
-            export_format,
-            &options.overrides,
-            &export_settings,
-            &self.active_theme.id,
-        );
-        let theme_catalog = cx
-            .try_global::<theme_catalog::Themes>()
-            .map(|t| t.index.clone());
-        let frozen_resolved_theme =
-            resolve_export_theme(&self.active_theme, theme_catalog.as_deref(), &presentation);
-        let font_catalog = cx.default_global::<font_loader::Service>().catalog.clone();
-        let exe_dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(PathBuf::from));
         let answer = cx.prompt_for_new_path(&folder, Some(&suggestion));
+        let frozen_plan = self.prepare_frozen_export_plan(format, &options, snap, document, cx);
         self.busy = true;
         cx.spawn_in(w, async move |view, cx| {
             let path = answer.await;
@@ -961,32 +963,118 @@ impl Papyrus {
                 });
                 return;
             };
-            let cancel = Arc::new(AtomicBool::new(false));
-            let done_pages = Arc::new(AtomicUsize::new(0));
-            let total_pages = Arc::new(AtomicUsize::new(0));
-            let format_label = format.label_for_path(&path);
-            let installed = cx
-                .update(|_, cx| {
-                    view.update(cx, |this, cx| {
-                        // Release `busy` immediately once the frozen snapshot starts exporting
-                        // in the background so the user can keep editing without interruption.
-                        this.busy = false;
-                        this.export_cancel = Some(cancel.clone());
-                        this.status = format!("正在导出 {format_label}…");
-                        cx.notify();
-                    })
+            let _ = cx.update(|w, cx| {
+                view.update(cx, |this, cx| {
+                    this.busy = false;
+                    this.launch_frozen_export_plan(frozen_plan, path, true, w, cx);
                 })
-                .is_ok();
-            if !installed {
-                return;
-            }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    #[cfg(feature = "native-smoke")]
+    fn start_export_to_path(
+        &mut self,
+        format: Format,
+        options: ExportRunOptions,
+        path: PathBuf,
+        allow_reveal: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.busy || self.export_cancel.is_some() {
+            return false;
+        }
+        let snap = self.editor.read(cx).document.snapshot();
+        if snap.is_large() || snap.len() > 32 * 1024 * 1024 {
+            self.status = "导出仅支持不超过 32 MiB 的内存文档".into();
+            cx.notify();
+            return false;
+        }
+        let document = self.file.path().map(PathBuf::from);
+        let plan = self.prepare_frozen_export_plan(format, &options, snap, document, cx);
+        self.launch_frozen_export_plan(plan, path, allow_reveal, w, cx);
+        true
+    }
+
+    fn prepare_frozen_export_plan(
+        &self,
+        format: Format,
+        options: &ExportRunOptions,
+        snap: papyrus_core::Snapshot,
+        document: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> FrozenExportPlan {
+        let dialect = self.settings.dialect.clone();
+        let export_settings =
+            apply_run_options_to_export_settings(&self.settings.export, format, options);
+        let export_format = format.to_export_format();
+        let presentation = ExportPresentation::resolve(
+            export_format,
+            &options.overrides,
+            &export_settings,
+            &self.active_theme.id,
+        );
+        let theme_catalog = cx
+            .try_global::<theme_catalog::Themes>()
+            .map(|t| t.index.clone());
+        let frozen_resolved_theme =
+            resolve_export_theme(&self.active_theme, theme_catalog.as_deref(), &presentation);
+        let font_catalog = cx.default_global::<font_loader::Service>().catalog.clone();
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(PathBuf::from));
+        FrozenExportPlan {
+            format,
+            export_format,
+            snap,
+            document,
+            dialect,
+            export_settings,
+            presentation,
+            frozen_resolved_theme,
+            font_catalog,
+            exe_dir,
+        }
+    }
+
+    fn launch_frozen_export_plan(
+        &mut self,
+        plan: FrozenExportPlan,
+        path: PathBuf,
+        allow_reveal: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let FrozenExportPlan {
+            format,
+            export_format,
+            snap,
+            document,
+            dialect,
+            export_settings,
+            presentation,
+            frozen_resolved_theme,
+            font_catalog,
+            exe_dir,
+        } = plan;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let done_pages = Arc::new(AtomicUsize::new(0));
+        let total_pages = Arc::new(AtomicUsize::new(0));
+        let format_label = format.label_for_path(&path);
+        self.export_cancel = Some(cancel.clone());
+        self.status = format!("正在导出 {format_label}…");
+        cx.notify();
+        cx.spawn_in(w, async move |view, cx| {
             let version = snap.version();
             let content_id = snap.content_id();
             let worker_cancel = cancel.clone();
             let worker_done = done_pages.clone();
             let worker_total = total_pages.clone();
             let export_path = path.clone();
-            let open_location = export_settings.open_export_location;
+            let open_location = allow_reveal && export_settings.open_export_location;
             let task = cx.background_executor().spawn(async move {
                 if worker_cancel.load(Ordering::Acquire) {
                     return Err(io::Error::new(
@@ -1192,8 +1280,20 @@ impl Papyrus {
             });
         })
         .detach();
-        cx.notify();
     }
+}
+
+struct FrozenExportPlan {
+    format: Format,
+    export_format: ExportFormat,
+    snap: papyrus_core::Snapshot,
+    document: Option<PathBuf>,
+    dialect: papyrus_config::DialectOptions,
+    export_settings: ExportSettings,
+    presentation: ExportPresentation,
+    frozen_resolved_theme: Arc<ResolvedTheme>,
+    font_catalog: Arc<papyrus_media::font_assets::Catalog>,
+    exe_dir: Option<PathBuf>,
 }
 
 fn resolve_export_theme(

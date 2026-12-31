@@ -497,6 +497,15 @@ fn theme_case(case: String, index: papyrus_theme::Catalog, safe: bool) {
     if case == "m4b" {
         return m4b_case(index, safe);
     }
+    if case == "m6-full" {
+        return m6_full_case(index, safe);
+    }
+    if case == "m6-export-modal" {
+        return m6_export_modal_case(index, safe);
+    }
+    if case == "m6-bench" {
+        return m6_bench_case(index, safe);
+    }
     let prefs = if safe {
         Default::default()
     } else {
@@ -1244,6 +1253,963 @@ fn m4b_case(index: papyrus_theme::Catalog, safe: bool) {
                         }
                     }
                     eprintln!("THEME_PASS m4b");
+                    cx.update(|_, c| c.quit()).unwrap();
+                })
+                .detach();
+            });
+            view
+        })
+        .unwrap();
+        cx.activate(true);
+    });
+}
+
+const M6_SHORT_SAMPLE: &str = r#"# Vellum · 光与材料
+
+> 第一页写下“观察、假设与验证”——一段含中文标点、English、数字 3.14159 和省略号……的文字。
+> 续行中有 ==在纸面上跨越多个视觉行的重点，包含 **中英混排 OpenType**、温度 23 ℃、反应 ⇌ 与行内 $x_i^2$，接下来继续写到足以在窄窗口自动换行的位置。==
+
+> [!CAUTION]
+> 注意氧化还原方向，复核样本编号[^1]。
+
+向量 ↦ 与箭头 →，罕见字 𠮷、𰻞、龘，组合音 é，家庭 👨‍👩‍👧‍👦，العربية 123 (ABC)，سلام，بَ。
+[复现实验](#记录) 与 B 站编号、H₂O、Na⁺、SO₄²⁻、μm、αβγ、∇、∞。
+
+---
+
+## 记录
+
+~~~rust
+// 注释中文 A -> B，保留 0O、1lI 与字面 !=
+let sample = ["中文", "0123", "A==B"];
+let relation = 3 <= 5 && 6 != 2;
+~~~
+
+| 项目 | 结果 | 单位 |
+| :--- | ---: | :--- |
+| 长度 | 12.35 | mm |
+| 频率 | $f=1/T$ | Hz |
+
+行内 $a+\color{red}{b}$ 与 $\text{中文说明}+z$。
+
+$$
+\begin{pmatrix}
+\frac{a_{i^2}}{\sqrt{1+\frac{x}{y}}} & \int_0^1 x^2\,dx \\
+\left(\sum_{k=1}^n k\right) & \textcolor{black}{z}
+\end{pmatrix}
+$$
+
+~~~mermaid
+flowchart TB
+A[中文实验] --> B[ภาษาไทยดี]
+A --> C[測定結果]
+B --> D[LongEnglishIdentifierForWrapping]
+C --> D
+~~~
+
+~~~mermaid
+flowchart LR
+A["$$x^2$$"] --> B[Result]
+style B fill:#FFE3C8,stroke:#984B36,color:#303632
+~~~
+
+[^1]: 复核样品后记录 H₂O 和 $\ce{CO2}$。
+"#;
+
+async fn wait_shot_handshake(
+    shot_dir: &Option<std::path::PathBuf>,
+    tag: &str,
+    marker: &str,
+    cx: &mut gpui::AsyncWindowContext,
+) {
+    if let Some(dir) = shot_dir {
+        let _ = fs::write(dir.join(format!("{tag}.ready")), marker);
+        let done = dir.join(format!("{tag}.done"));
+        for _ in 0..160 {
+            if done.exists() {
+                break;
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(50))
+                .await;
+        }
+    }
+}
+
+fn m6_full_case(index: papyrus_theme::Catalog, safe: bool) {
+    use papyrus_commands::ThemeAction;
+    use papyrus_config::{DocumentMode as Mode, PatternSetting as Paper};
+    assert!(
+        std::env::var_os("PAPYRUS_CONFIG_DIR").is_some()
+            && std::env::var_os("PAPYRUS_DATA_DIR").is_some()
+    );
+    let shot_dir = std::env::var_os("PAPYRUS_SHOT_DIR").map(std::path::PathBuf::from);
+    // 1. Footnote native click-and-return document with multiple refs, Chinese label, and folding.
+    let mut footnote_doc = String::from("# M3 脚注原生点击与返回验收\n\n");
+    footnote_doc.push_str("第一处正文引用[^注释一]与编号引用[^2]。\n\n");
+    footnote_doc.push_str(
+        "<details><summary>折叠实验记录</summary>\n\n折叠区内正文记录。\n\n</details>\n\n",
+    );
+    for i in 1..=36 {
+        footnote_doc.push_str(&format!(
+            "第 {i} 段正文：霞、墨、鬱、微、藏——验证滚动视口与脚注远端跳转锚点。\n\n"
+        ));
+    }
+    footnote_doc
+        .push_str("第二处同名引用[^注释一]位于后半段，用于验证返回栈精确回到发起位置。\n\n");
+    for i in 37..=52 {
+        footnote_doc.push_str(&format!("后段第 {i} 段占位文字。\n\n"));
+    }
+    footnote_doc.push_str(
+        "[^注释一]: 中文脚注定义说明，包含 **强调** 与 `code`，点击此处编号返回原引用。\n\n",
+    );
+    footnote_doc.push_str("[^2]: 编号脚注定义。\n");
+
+    let mut visual_doc = String::from(M6_SHORT_SAMPLE);
+    visual_doc.push_str("\n## 字形细查：霞、墨、鬱、微、藏\n\n");
+    visual_doc.push_str("汉字细节「霞、墨、鬱、微、藏」、括号（中文）与 (ASCII)、长破折号——以及上标 x² 与下标 H₂O。\n\n");
+    for i in 1..=40 {
+        visual_doc.push_str(&format!(
+            "长文滚动锚点段落 {i}：验证在主题明暗与纸纹切换期间，首行源锚点纵向漂移不超过 1 逻辑像素，且绝不触发意外脏标。\n\n"
+        ));
+    }
+
+    let prefs = AppSettings::default();
+    gpui_platform::application().run(move |cx| {
+        papyrus_editor::bind_keys(cx);
+        theme_catalog::install(index, &prefs, cx);
+        let peer_opts = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                gpui::point(px(120.), px(60.)),
+                gpui::size(px(960.), px(760.)),
+            ))),
+            ..WindowOptions::default()
+        };
+        let main_opts = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                gpui::point(px(30.), px(30.)),
+                gpui::size(px(1200.), px(840.)),
+            ))),
+            ..WindowOptions::default()
+        };
+        let peer_doc = visual_doc.clone();
+        let peer = cx
+            .open_window(peer_opts, move |w, cx| {
+                let view = cx.new(|c| Papyrus::new(w, c, None, safe));
+                view.update(cx, |app, c| {
+                    app.editor.update(c, |e, c| {
+                        let mut d = e.dialect.clone();
+                        d.enable_highlight = true;
+                        d.enable_alert = true;
+                        e.set_dialect(d, c);
+                        e.replace_document(Document::new(&peer_doc), w, c);
+                        e.set_preview(true, c);
+                    });
+                    app.dispatch_theme(ThemeAction::SelectTheme("Vellum".into()), w, c);
+                    app.dispatch_theme(ThemeAction::DocumentMode(Mode::Dark), w, c);
+                    app.dispatch_theme(ThemeAction::Paper(Paper::Dots), w, c);
+                });
+                view
+            })
+            .unwrap();
+        cx.open_window(main_opts, move |w, cx| {
+            let view = cx.new(|c| Papyrus::new(w, c, None, safe));
+            view.update(cx, |app, c| {
+                app.editor.update(c, |e, c| {
+                    let mut d = e.dialect.clone();
+                    d.enable_highlight = true;
+                    d.enable_alert = true;
+                    e.set_dialect(d, c);
+                    e.replace_document(Document::new(&footnote_doc), w, c);
+                    e.set_preview(true, c);
+                });
+                app.dispatch_theme(ThemeAction::SelectTheme("Vellum".into()), w, c);
+                app.dispatch_theme(ThemeAction::DocumentMode(Mode::Light), w, c);
+                app.dispatch_theme(ThemeAction::Paper(Paper::Ruled), w, c);
+                c.spawn_in(w, async move |weak, cx| {
+                    for _ in 0..300 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(30))
+                            .await;
+                        let ready = cx
+                            .update(|_, c| {
+                                let l = weak
+                                    .update(c, |app, _| !app.font_request.pending)
+                                    .unwrap_or(true);
+                                let r = peer
+                                    .read(c)
+                                    .map(|app| !app.font_request.pending)
+                                    .unwrap_or(true);
+                                l && r
+                            })
+                            .unwrap_or(true);
+                        if ready {
+                            break;
+                        }
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
+
+                    // === PART 1: M3 Native Footnote Click & Return E2E ===
+                    let def_zh = footnote_doc.rfind("[^注释一]:").unwrap() as u64;
+                    let ref_zh_first = footnote_doc.find("[^注释一]").unwrap() as u64;
+                    let ref_zh_second = footnote_doc[..def_zh as usize]
+                        .rfind("[^注释一]")
+                        .unwrap() as u64;
+
+                    // Scroll so 2nd reference is visible in viewport.
+                    cx.update(|w, c| {
+                        weak.update(c, |app, c| {
+                            app.editor.update(c, |e, c| {
+                                e.align_viewport(ref_zh_second.saturating_sub(60) as f64, c);
+                            });
+                            w.refresh();
+                        })
+                        .unwrap();
+                    })
+                    .unwrap();
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
+                    wait_shot_handshake(&shot_dir, "m6-footnote-before", "main", cx).await;
+
+                    // Click exact rendered pixel center of 2nd `[^注释一]` -> jumps to definition.
+                    cx.update(|w, c| {
+                        weak.update(c, |app, c| {
+                            app.editor.update(c, |e, c| {
+                                let center = e
+                                    .footnote_marker_center(ref_zh_second)
+                                    .expect("2nd Chinese footnote ref must be visible");
+                                assert!(
+                                    e.click_footnote_at_position(center, w, c),
+                                    "pixel click on 2nd footnote ref must jump to definition"
+                                );
+                                assert_eq!(e.caret_offset(), def_zh);
+                                assert_eq!(e.footnote_return_depth(), 1);
+                                assert!(!e.document.is_dirty());
+                                eprintln!(
+                                    "M6_FOOTNOTE_JUMP ref={} -> def={} depth={} status={}",
+                                    ref_zh_second,
+                                    def_zh,
+                                    e.footnote_return_depth(),
+                                    e.status
+                                );
+                            });
+                            w.refresh();
+                        })
+                        .unwrap();
+                    })
+                    .unwrap();
+                    cx.background_executor()
+                        .timer(Duration::from_millis(600))
+                        .await;
+                    wait_shot_handshake(&shot_dir, "m6-footnote-at-def", "main", cx).await;
+
+                    // Switch theme to Dark & toggle source/preview (folding), then click `[^注释一]:` to return!
+                    cx.update(|w, c| {
+                        weak.update(c, |app, c| {
+                            app.dispatch_theme(ThemeAction::DocumentMode(Mode::Dark), w, c);
+                            app.editor.update(c, |e, c| {
+                                e.toggle_preview(w, c);
+                                e.toggle_preview(w, c);
+                            });
+                            w.refresh();
+                        })
+                        .unwrap();
+                    })
+                    .unwrap();
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
+                    cx.update(|w, c| {
+                        weak.update(c, |app, c| {
+                            app.editor.update(c, |e, c| {
+                                let def_center = e
+                                    .footnote_marker_center(def_zh)
+                                    .expect("footnote definition marker must be visible");
+                                assert!(
+                                    e.click_footnote_at_position(def_center, w, c),
+                                    "pixel click on footnote definition must return to 2nd ref"
+                                );
+                                assert_eq!(e.caret_offset(), ref_zh_second);
+                                assert_eq!(e.footnote_return_depth(), 0);
+                                // Also verify 1st ref jump & return roundtrip cleanly.
+                                assert!(e.follow_footnote_at(ref_zh_first, w, c));
+                                assert_eq!(e.caret_offset(), def_zh);
+                                assert!(e.follow_footnote_at(def_zh, w, c));
+                                assert_eq!(e.caret_offset(), ref_zh_first);
+                                assert!(!e.document.is_dirty());
+                                assert!(!e.document.can_undo());
+                                assert_eq!(
+                                    e.document.read(0..e.document.len()).unwrap(),
+                                    footnote_doc
+                                );
+                                eprintln!(
+                                    "M6_FOOTNOTE_RETURN_OK ref2={} ref1={} dirty=false",
+                                    ref_zh_second, ref_zh_first
+                                );
+                            });
+                            w.refresh();
+                        })
+                        .unwrap();
+                    })
+                    .unwrap();
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
+                    wait_shot_handshake(&shot_dir, "m6-footnote-returned", "main", cx).await;
+
+                    // === PART 2: M6 Visual Matrix, Scroll Anchor, IME, Find, Max/Restore, Dual Window ===
+                    cx.update(|w, c| {
+                        weak.update(c, |app, c| {
+                            app.editor.update(c, |e, c| {
+                                e.replace_document(Document::new(&visual_doc), w, c);
+                                e.set_preview(true, c);
+                            });
+                            app.dispatch_theme(ThemeAction::SelectTheme("Vellum".into()), w, c);
+                            app.dispatch_theme(ThemeAction::DocumentMode(Mode::Light), w, c);
+                            app.dispatch_theme(ThemeAction::Paper(Paper::Ruled), w, c);
+                            app.apply_zoom(ViewZoom::new(0), w, c);
+                            w.resize(gpui::size(px(1200.), px(840.)));
+                        })
+                        .unwrap();
+                    })
+                    .unwrap();
+                    cx.background_executor()
+                        .timer(Duration::from_millis(900))
+                        .await;
+
+                    // Representative matrix shots at 1200px & 740px and zooms 100/125/150/200%.
+                    type M6VisualStage = (&'static str, &'static str, Mode, Paper, i8, f32, bool);
+                    let stages: [M6VisualStage; 10] = [
+                        ("m6-1200-vellum-light-ruled-100", "Vellum", Mode::Light, Paper::Ruled, 0, 1200., false),
+                        ("m6-1200-vellum-light-ruled-125", "Vellum", Mode::Light, Paper::Ruled, 1, 1200., false),
+                        ("m6-1200-vellum-light-ruled-150", "Vellum", Mode::Light, Paper::Ruled, 4, 1200., false),
+                        ("m6-1200-vellum-light-ruled-200", "Vellum", Mode::Light, Paper::Ruled, 7, 1200., false),
+                        ("m6-1200-vellum-light-dots-100", "Vellum", Mode::Light, Paper::Dots, 0, 1200., false),
+                        ("m6-1200-vellum-dark-dots-100", "Vellum", Mode::Dark, Paper::Dots, 0, 1200., false),
+                        ("m6-740-vellum-light-ruled-100", "Vellum", Mode::Light, Paper::Ruled, 0, 740., false),
+                        ("m6-740-vellum-dark-dots-100", "Vellum", Mode::Dark, Paper::Dots, 0, 740., false),
+                        ("m6-1200-github-light-100", "github", Mode::Light, Paper::Plain, 0, 1200., false),
+                        ("m6-dual-peer-vellum-dark-dots", "Vellum", Mode::Light, Paper::Ruled, 0, 1200., true),
+                    ];
+                    for (tag, theme_id, mode, paper_pat, zoom_lvl, width_px, capture_peer) in stages {
+                        cx.update(|w, c| {
+                            weak.update(c, |app, c| {
+                                w.resize(gpui::size(px(width_px), px(840.)));
+                                app.dispatch_theme(ThemeAction::SelectTheme(theme_id.into()), w, c);
+                                app.dispatch_theme(ThemeAction::DocumentMode(mode), w, c);
+                                app.dispatch_theme(ThemeAction::Paper(paper_pat), w, c);
+                                app.apply_zoom(ViewZoom::new(zoom_lvl), w, c);
+                                w.refresh();
+                            })
+                            .unwrap();
+                            if capture_peer {
+                                peer.update(c, |app, pw, c| {
+                                    app.preview_snapshot_variant("Vellum", true, c);
+                                    pw.refresh();
+                                })
+                                .unwrap();
+                            }
+                        })
+                        .unwrap();
+                        cx.background_executor()
+                            .timer(Duration::from_millis(800))
+                            .await;
+                        cx.update(|w, c| {
+                            let info = weak
+                                .update(c, |app, c| {
+                                    let e = app.editor.read(c);
+                                    (
+                                        app.active_theme.id.clone(),
+                                        app.active_theme.is_dark,
+                                        app.active_theme.paper.pattern,
+                                        e.theme().body_font_family.clone(),
+                                        e.theme().mono_font_family.clone(),
+                                        app.font_request.faces.body,
+                                        app.font_request.faces.code,
+                                        app.font_request.faces.italic,
+                                        app.font_request.faces.bold,
+                                    )
+                                })
+                                .unwrap();
+                            eprintln!(
+                                "M6_SHOT {tag} id={} dark={} pattern={:?} zoom={} scale={} vp={:?} body={} mono={} faces=({},{},{},{})",
+                                info.0,
+                                info.1,
+                                info.2,
+                                ViewZoom::new(zoom_lvl).percent(),
+                                w.scale_factor(),
+                                w.viewport_size(),
+                                info.3,
+                                info.4,
+                                info.5,
+                                info.6,
+                                info.7,
+                                info.8
+                            );
+                        })
+                        .unwrap();
+                        let marker = if capture_peer { "peer" } else { "main" };
+                        wait_shot_handshake(&shot_dir, tag, marker, cx).await;
+                    }
+
+                    // Scroll anchor drift <= 1.0 logical px across GitHub -> Vellum Light -> Vellum Dark -> Vellum Light.
+                    let mid_anchor = (visual_doc.len() / 2) as f64;
+                    cx.update(|w, c| {
+                        weak.update(c, |app, c| {
+                            app.dispatch_theme(ThemeAction::SelectTheme("github".into()), w, c);
+                            w.refresh();
+                        })
+                        .unwrap();
+                    })
+                    .unwrap();
+                    cx.background_executor()
+                        .timer(Duration::from_millis(300))
+                        .await;
+                    cx.update(|w, c| {
+                        weak.update(c, |app, c| {
+                            app.editor.update(c, |e, c| {
+                                e.align_viewport(mid_anchor, c);
+                            });
+                            w.refresh();
+                        })
+                        .unwrap();
+                    })
+                    .unwrap();
+                    cx.background_executor()
+                        .timer(Duration::from_millis(350))
+                        .await;
+                    let (anchor_row_start, anchor_row_y) = cx
+                        .update(|_, c| {
+                            weak.update(c, |app, c| {
+                                app.editor.update(c, |e, _| e.unlink_viewport());
+                                app.editor
+                                    .read(c)
+                                    .visible_row_anchor()
+                                    .expect("mid-document visible row anchor")
+                            })
+                            .unwrap()
+                        })
+                        .unwrap();
+                    assert!(
+                        anchor_row_start > 500,
+                        "mid-document scroll anchor must advance past 500 bytes, got {anchor_row_start}"
+                    );
+                    for (tid, mode) in [
+                        ("Vellum", Mode::Light),
+                        ("Vellum", Mode::Dark),
+                        ("Vellum", Mode::Light),
+                    ] {
+                        cx.update(|w, c| {
+                            weak.update(c, |app, c| {
+                                app.dispatch_theme(ThemeAction::SelectTheme(tid.into()), w, c);
+                                app.dispatch_theme(ThemeAction::DocumentMode(mode), w, c);
+                                w.refresh();
+                            })
+                            .unwrap();
+                        })
+                        .unwrap();
+                        cx.background_executor()
+                            .timer(Duration::from_millis(350))
+                            .await;
+                        let (row_start, row_y) = cx
+                            .update(|_, c| {
+                                weak.update(c, |app, c| {
+                                    app.editor
+                                        .read(c)
+                                        .visible_row_anchor()
+                                        .expect("post-switch visible row anchor")
+                                })
+                                .unwrap()
+                            })
+                            .unwrap();
+                        let y_drift = (row_y - anchor_row_y).abs();
+                        eprintln!(
+                            "M6_SCROLL_ANCHOR theme={tid} mode={mode:?} row_start={row_start} (expected={anchor_row_start}) y_before={anchor_row_y:.2} y_after={row_y:.2} y_drift_px={y_drift:.3}"
+                        );
+                        assert_eq!(
+                            row_start, anchor_row_start,
+                            "first visible row anchor drifted on {tid}/{mode:?}"
+                        );
+                        assert!(
+                            y_drift <= 1.0,
+                            "scroll anchor y drift {y_drift:.3}px exceeded 1.0 logical px on {tid}/{mode:?}"
+                        );
+                    }
+
+                    // Window resize roundtrip (wide -> narrow -> wide), IME preedit + candidate rect + commit + undo, Find, multi-tab, source untouched.
+                    for (rw, rh) in [(1440., 900.), (740., 840.), (1200., 840.)] {
+                        cx.update(|w, _| {
+                            w.resize(gpui::size(px(rw), px(rh)));
+                            w.refresh();
+                        })
+                        .unwrap();
+                        cx.background_executor()
+                            .timer(Duration::from_millis(180))
+                            .await;
+                    }
+                    cx.update(|w, c| {
+                        weak.update(c, |app, c| {
+                            app.editor.update(c, |e, c| {
+                                e.align_viewport(0., c);
+                                e.reveal(0..0, w, c);
+                                e.replace_and_mark_text_in_range(None, "xiamo", Some(5..5), w, c);
+                                let marked = e.marked_text_range(w, c).expect("IME preedit active");
+                                let vp = w.viewport_size();
+                                let vp_bounds = Bounds::new(gpui::point(px(0.), px(0.)), vp);
+                                let rect = e.bounds_for_range(marked, vp_bounds, w, c);
+                                if let Some(r) = rect {
+                                    eprintln!(
+                                        "M6_IME_CANDIDATE_RECT x={:.1} y={:.1} w={:.1} h={:.1}",
+                                        f32::from(r.origin.x),
+                                        f32::from(r.origin.y),
+                                        f32::from(r.size.width),
+                                        f32::from(r.size.height)
+                                    );
+                                }
+                                e.replace_text_in_range(None, "霞墨鬱微藏", w, c);
+                                assert!(e.document.prefix(64).unwrap().contains("霞墨鬱微藏"));
+                                e.undo(w, c);
+                                assert!(!e.document.is_dirty());
+                                assert_eq!(
+                                    e.document.read(0..e.document.len()).unwrap(),
+                                    visual_doc
+                                );
+                            });
+                            app.open_search_drawer(true, w, c);
+                            assert!(app.search_drawer.open);
+                            app.close_search_drawer(w, c);
+                            app.new_tab(w, c);
+                            assert_eq!(app.tabs.len(), 1);
+                            app.next_tab(w, c);
+                            app.close_tab(w, c);
+                            // Re-pin peer to Vellum Dark Dots (isolated per-window snapshot) before checking.
+                            peer.update(c, |app, _pw, c| {
+                                app.preview_snapshot_variant("Vellum", true, c);
+                            })
+                            .unwrap();
+                            let peer_snap = peer.read(c).unwrap().active_theme.clone();
+                            assert_eq!(peer_snap.id, "Vellum");
+                            assert!(peer_snap.is_dark);
+                            assert!(!app.active_theme.is_dark);
+                            assert!(!app.editor.read(c).document.is_dirty());
+                            eprintln!(
+                                "M6_NATIVE_INTERACTION_OK ime=ok find=ok tabs=ok dual_window=ok dirty=false"
+                            );
+                        })
+                        .unwrap();
+                    })
+                    .unwrap();
+
+                    eprintln!("THEME_PASS m6-full");
+                    cx.update(|_, c| c.quit()).unwrap();
+                })
+                .detach();
+            });
+            view
+        })
+        .unwrap();
+        cx.activate(true);
+    });
+}
+
+fn m6_export_modal_case(index: papyrus_theme::Catalog, safe: bool) {
+    use papyrus_commands::ThemeAction;
+    use papyrus_config::{DocumentMode as Mode, PatternSetting as Paper};
+    use papyrus_media::render_snapshot::{ExportStyleMode, HtmlDelivery};
+    assert!(
+        std::env::var_os("PAPYRUS_CONFIG_DIR").is_some()
+            && std::env::var_os("PAPYRUS_DATA_DIR").is_some()
+    );
+    let shot_dir = std::env::var_os("PAPYRUS_SHOT_DIR").map(std::path::PathBuf::from);
+    let out_dir = std::env::var_os("PAPYRUS_M6_UI_EXPORT_DIR")
+        .map(std::path::PathBuf::from)
+        .expect("PAPYRUS_M6_UI_EXPORT_DIR must be set for m6-export-modal");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    let prefs = AppSettings::default();
+    gpui_platform::application().run(move |cx| {
+        papyrus_editor::bind_keys(cx);
+        theme_catalog::install(index, &prefs, cx);
+        let opts = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                gpui::point(px(40.), px(40.)),
+                gpui::size(px(1180.), px(840.)),
+            ))),
+            ..WindowOptions::default()
+        };
+        cx.open_window(opts, move |w, cx| {
+            let view = cx.new(|c| Papyrus::new(w, c, None, safe));
+            view.update(cx, |app, c| {
+                app.settings.dialect.enable_highlight = true;
+                app.settings.dialect.enable_alert = true;
+                app.editor.update(c, |e, c| {
+                    let mut d = e.dialect.clone();
+                    d.enable_highlight = true;
+                    d.enable_alert = true;
+                    e.set_dialect(d, c);
+                    e.replace_document(Document::new(M6_SHORT_SAMPLE), w, c);
+                    e.set_preview(true, c);
+                });
+                app.dispatch_theme(ThemeAction::SelectTheme("Vellum".into()), w, c);
+                app.dispatch_theme(ThemeAction::DocumentMode(Mode::Dark), w, c);
+                app.dispatch_theme(ThemeAction::Paper(Paper::Dots), w, c);
+                c.spawn_in(w, async move |weak, cx| {
+                    for _ in 0..300 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(30))
+                            .await;
+                        let ready = cx
+                            .update(|_, c| {
+                                weak.update(c, |app, _| !app.font_request.pending)
+                                    .unwrap_or(true)
+                            })
+                            .unwrap_or(true);
+                        if ready {
+                            break;
+                        }
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(400))
+                        .await;
+
+                    let saved_export_before = cx
+                        .update(|_, c| {
+                            weak.update(c, |app, _| app.settings.export.clone()).unwrap()
+                        })
+                        .unwrap();
+
+                    // 1. Open File menu -> open Export Modal (HTML) -> inspect defaults -> screenshot.
+                    cx.update(|w, c| {
+                        weak.update(c, |app, c| {
+                            app.toggle_menu(MenuGroup::File, c);
+                            assert_eq!(app.open_menu, Some(MenuGroup::File));
+                            app.open_export_dialog(export_ui::Format::Html, c);
+                            assert!(app.open_menu.is_none());
+                            let dlg = app.export_dialog.as_ref().expect("export dialog open");
+                            assert_eq!(dlg.format, export_ui::Format::Html);
+                            assert_eq!(dlg.style, None);
+                            assert_eq!(dlg.html_delivery, HtmlDelivery::SingleFile);
+                            assert!(!dlg.embed_full_cjk, "embed_full_cjk must default OFF");
+                            assert!(dlg.shows_full_cjk_option());
+                            w.refresh();
+                        })
+                        .unwrap();
+                    })
+                    .unwrap();
+                    cx.background_executor()
+                        .timer(Duration::from_millis(400))
+                        .await;
+                    wait_shot_handshake(&shot_dir, "m6-modal-html-lightweight", "main", cx).await;
+
+                    // 2. Opt-in full CJK -> screenshot -> switch to PDF -> assert embed_full_cjk resets OFF!
+                    cx.update(|w, c| {
+                        weak.update(c, |app, c| {
+                            let dlg = app.export_dialog.as_mut().unwrap();
+                            dlg.embed_full_cjk = true;
+                            c.notify();
+                            w.refresh();
+                        })
+                        .unwrap();
+                    })
+                    .unwrap();
+                    cx.background_executor()
+                        .timer(Duration::from_millis(400))
+                        .await;
+                    wait_shot_handshake(&shot_dir, "m6-modal-html-fullcjk", "main", cx).await;
+
+                    cx.update(|w, c| {
+                        weak.update(c, |app, c| {
+                            let saved = app.settings.export.clone();
+                            let dlg = app.export_dialog.as_mut().unwrap();
+                            dlg.set_format(export_ui::Format::Pdf, &saved);
+                            assert_eq!(dlg.format, export_ui::Format::Pdf);
+                            assert!(
+                                !dlg.embed_full_cjk,
+                                "switching format MUST reset embed_full_cjk to false"
+                            );
+                            assert!(!dlg.shows_full_cjk_option());
+                            assert!(!dlg.paper_pattern, "PDF paper pattern must default OFF");
+                            c.notify();
+                            w.refresh();
+                        })
+                        .unwrap();
+                    })
+                    .unwrap();
+                    cx.background_executor()
+                        .timer(Duration::from_millis(400))
+                        .await;
+                    wait_shot_handshake(&shot_dir, "m6-modal-pdf", "main", cx).await;
+
+                    // 3. Test Cancel closes dialog without exporting.
+                    cx.update(|w, c| {
+                        weak.update(c, |app, c| {
+                            app.close_export_dialog(w, c);
+                            assert!(app.export_dialog.is_none());
+                            assert!(app.export_cancel.is_none());
+                        })
+                        .unwrap();
+                    })
+                    .unwrap();
+
+                    // Helper closure to execute a real export through the modal UI and wait for completion.
+                    let exports: [(&str, export_ui::Format, &str); 7] = [
+                        ("ui-html-dir/vellum_ui.html", export_ui::Format::Html, "html-dir"),
+                        ("ui-html-lightweight.html", export_ui::Format::Html, "html-light"),
+                        ("ui-html-full-cjk.html", export_ui::Format::Html, "html-full"),
+                        ("ui-pdf-default-printlight.pdf", export_ui::Format::Pdf, "pdf-default"),
+                        ("ui-pdf-explicit-dark.pdf", export_ui::Format::Pdf, "pdf-dark"),
+                        ("ui-pdf-explicit-ruled.pdf", export_ui::Format::Pdf, "pdf-ruled"),
+                        ("ui-pdf-legacy-technical.pdf", export_ui::Format::Pdf, "pdf-tech"),
+                    ];
+                    for (rel, fmt, kind) in exports {
+                        let target = out_dir.join(rel);
+                        if let Some(parent) = target.parent() {
+                            fs::create_dir_all(parent).unwrap();
+                        }
+                        cx.update(|w, c| {
+                            weak.update(c, |app, c| {
+                                if kind == "pdf-ruled" {
+                                    app.dispatch_theme(ThemeAction::DocumentMode(Mode::Light), w, c);
+                                    app.dispatch_theme(ThemeAction::Paper(Paper::Ruled), w, c);
+                                } else {
+                                    app.dispatch_theme(ThemeAction::DocumentMode(Mode::Dark), w, c);
+                                    app.dispatch_theme(ThemeAction::Paper(Paper::Dots), w, c);
+                                }
+                                app.open_export_dialog(fmt, c);
+                                let dlg = app.export_dialog.as_mut().unwrap();
+                                match kind {
+                                    "html-dir" => {
+                                        dlg.set_style(Some(ExportStyleMode::FollowDocument));
+                                        dlg.set_html_delivery(HtmlDelivery::Directory);
+                                    }
+                                    "html-light" => {
+                                        dlg.set_style(Some(ExportStyleMode::FollowDocument));
+                                        dlg.set_html_delivery(HtmlDelivery::SingleFile);
+                                        dlg.embed_full_cjk = false;
+                                    }
+                                    "html-full" => {
+                                        dlg.set_style(Some(ExportStyleMode::FollowDocument));
+                                        dlg.set_html_delivery(HtmlDelivery::SingleFile);
+                                        dlg.embed_full_cjk = true;
+                                    }
+                                    "pdf-default" => {
+                                        dlg.set_style(None);
+                                        dlg.paper_pattern = false;
+                                    }
+                                    "pdf-dark" => {
+                                        dlg.set_style(Some(ExportStyleMode::FollowDocument));
+                                        dlg.paper_pattern = false;
+                                    }
+                                    "pdf-ruled" => {
+                                        dlg.set_style(Some(ExportStyleMode::PrintLight));
+                                        dlg.paper_pattern = true;
+                                    }
+                                    "pdf-tech" => {
+                                        dlg.set_style(Some(ExportStyleMode::ExistingPreset {
+                                            preset: "technical".into(),
+                                        }));
+                                        dlg.paper_pattern = false;
+                                    }
+                                    _ => unreachable!(),
+                                }
+                                assert!(
+                                    app.export_dialog_confirm_to_path(target.clone(), w, c),
+                                    "export_dialog_confirm_to_path failed for {kind}"
+                                );
+                            })
+                            .unwrap();
+                        })
+                        .unwrap();
+                        // Wait for background export task to complete (up to 60s for 36MB full CJK).
+                        for _ in 0..1200 {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(50))
+                                .await;
+                            let done = cx
+                                .update(|_, c| {
+                                    weak.update(c, |app, _| app.export_cancel.is_none())
+                                        .unwrap_or(true)
+                                })
+                                .unwrap_or(true);
+                            if done {
+                                break;
+                            }
+                        }
+                        let status = cx
+                            .update(|_, c| weak.update(c, |app, _| app.status.clone()).unwrap())
+                            .unwrap();
+                        assert!(
+                            status.starts_with("已导出 "),
+                            "UI export {kind} must succeed, got status={status}"
+                        );
+                        let meta = fs::metadata(&target).unwrap_or_else(|e| {
+                            panic!("expected UI export {target:?} ({kind}) to exist; status={status}; err={e}")
+                        });
+                        assert!(meta.len() > 500, "UI export {kind} unexpectedly tiny");
+                        eprintln!(
+                            "M6_UI_EXPORT kind={kind} bytes={} path={} status={status}",
+                            meta.len(),
+                            target.display()
+                        );
+                    }
+
+                    // Verify saved preferences were NEVER silently overwritten by modal overrides.
+                    cx.update(|_, c| {
+                        weak.update(c, |app, _| {
+                            assert_eq!(
+                                app.settings.export, saved_export_before,
+                                "modal one-off export choices must not mutate saved export prefs"
+                            );
+                        })
+                        .unwrap();
+                    })
+                    .unwrap();
+                    eprintln!("THEME_PASS m6-export-modal");
+                    cx.update(|_, c| c.quit()).unwrap();
+                })
+                .detach();
+            });
+            view
+        })
+        .unwrap();
+        cx.activate(true);
+    });
+}
+
+fn m6_bench_case(index: papyrus_theme::Catalog, safe: bool) {
+    use papyrus_commands::ThemeAction;
+    use papyrus_config::{DocumentMode as Mode, PatternSetting as Paper};
+    assert!(
+        std::env::var_os("PAPYRUS_CONFIG_DIR").is_some()
+            && std::env::var_os("PAPYRUS_DATA_DIR").is_some()
+    );
+    let mut bench_doc = String::from("# M6 纸纹与笔触 120 帧 CPU 绘制基准\n\n");
+    bench_doc.push_str(
+        "> 引文竖线启用手绘微抖动笔触，==这段荧光笔标记会在每帧与底纹共同绘制==。\n\n---\n\n",
+    );
+    for i in 1..=80 {
+        bench_doc.push_str(&format!(
+            "> 引用段落 {i}：验证 ==跨行荧光笔== 与手绘笔触在 120 帧连续绘制中的 CPU 提交开销。\n\n---\n\n"
+        ));
+        bench_doc.push_str(&format!(
+            "正文段落 {i}：中文排版混排 English 3.14159 与 ==局部重点标记==，确保底纹点阵/横线覆盖整页可视区。\n\n"
+        ));
+    }
+
+    let prefs = AppSettings::default();
+    gpui_platform::application().run(move |cx| {
+        papyrus_editor::bind_keys(cx);
+        theme_catalog::install(index, &prefs, cx);
+        let opts = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                gpui::point(px(40.), px(40.)),
+                gpui::size(px(1200.), px(840.)),
+            ))),
+            ..WindowOptions::default()
+        };
+        cx.open_window(opts, move |w, cx| {
+            let view = cx.new(|c| Papyrus::new(w, c, None, safe));
+            view.update(cx, |app, c| {
+                app.editor.update(c, |e, c| {
+                    let mut d = e.dialect.clone();
+                    d.enable_highlight = true;
+                    d.enable_alert = true;
+                    e.set_dialect(d, c);
+                    e.replace_document(Document::new(&bench_doc), w, c);
+                    e.set_preview(true, c);
+                });
+                app.dispatch_theme(ThemeAction::SelectTheme("Vellum".into()), w, c);
+                app.dispatch_theme(ThemeAction::DocumentMode(Mode::Light), w, c);
+                app.dispatch_theme(ThemeAction::Paper(Paper::Plain), w, c);
+                c.spawn_in(w, async move |weak, cx| {
+                    for _ in 0..300 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(30))
+                            .await;
+                        let ready = cx
+                            .update(|_, c| {
+                                weak.update(c, |app, _| !app.font_request.pending)
+                                    .unwrap_or(true)
+                            })
+                            .unwrap_or(true);
+                        if ready {
+                            break;
+                        }
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(400))
+                        .await;
+
+                    let phases: [(&str, Mode, Paper); 4] = [
+                        ("light-plain", Mode::Light, Paper::Plain),
+                        ("light-dots", Mode::Light, Paper::Dots),
+                        ("light-ruled", Mode::Light, Paper::Ruled),
+                        ("dark-dots", Mode::Dark, Paper::Dots),
+                    ];
+                    for (name, mode, pat) in phases {
+                        cx.update(|w, c| {
+                            weak.update(c, |app, c| {
+                                app.dispatch_theme(ThemeAction::DocumentMode(mode), w, c);
+                                app.dispatch_theme(ThemeAction::Paper(pat), w, c);
+                                eprintln!(
+                                    "M6_BENCH_START phase={name} scale={} vp={:?}",
+                                    w.scale_factor(),
+                                    w.viewport_size()
+                                );
+                                w.refresh();
+                            })
+                            .unwrap();
+                        })
+                        .unwrap();
+                        cx.background_executor()
+                            .timer(Duration::from_millis(250))
+                            .await;
+
+                        // Drive 124 frames (discard 4 warmup frames -> 120 measured frames).
+                        let done = Arc::new(AtomicBool::new(false));
+                        let done_flag = done.clone();
+                        let phase_name = name.to_string();
+                        fn drive_bench_frames(
+                            w: &mut Window,
+                            mut samples: Vec<u128>,
+                            phase: String,
+                            done: Arc<AtomicBool>,
+                        ) {
+                            let start = std::time::Instant::now();
+                            w.on_next_frame(move |w, _| {
+                                samples.push(start.elapsed().as_micros());
+                                if samples.len() < 124 {
+                                    drive_bench_frames(w, samples, phase, done);
+                                } else {
+                                    let s = &mut samples[4..];
+                                    s.sort_unstable();
+                                    eprintln!(
+                                        "M6_BENCH_REDRAW phase={} frames=120 p50_us={} p95_us={} p99_us={}",
+                                        phase, s[59], s[113], s[118]
+                                    );
+                                    done.store(true, Ordering::Release);
+                                }
+                            });
+                            w.refresh();
+                        }
+                        cx.update(|w, _| {
+                            drive_bench_frames(w, Vec::with_capacity(124), phase_name, done_flag);
+                        })
+                        .unwrap();
+                        for _ in 0..400 {
+                            if done.load(Ordering::Acquire) {
+                                break;
+                            }
+                            cx.background_executor()
+                                .timer(Duration::from_millis(25))
+                                .await;
+                        }
+                        assert!(done.load(Ordering::Acquire), "bench phase {name} timed out");
+                    }
+                    eprintln!("THEME_PASS m6-bench");
                     cx.update(|_, c| c.quit()).unwrap();
                 })
                 .detach();

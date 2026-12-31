@@ -73,7 +73,15 @@ impl Element for SourceSurface {
 
             #[cfg(feature = "native-smoke")]
             let ink_start = std::time::Instant::now();
+            #[cfg(feature = "native-smoke")]
+            let mut paper_cpu_us: u128 = 0;
+            #[cfg(feature = "native-smoke")]
+            let mut strokes_cpu_us: u128 = 0;
+            #[cfg(feature = "native-smoke")]
+            let mut highlight_cpu_us: u128 = 0;
             if state.paper.is_some() {
+                #[cfg(feature = "native-smoke")]
+                let t_paper = std::time::Instant::now();
                 let editor = self.0.read(cx);
                 paper::texture(
                     &snapshot,
@@ -81,6 +89,10 @@ impl Element for SourceSurface {
                     window,
                     &mut editor.paper_tile.borrow_mut(),
                 );
+                #[cfg(feature = "native-smoke")]
+                {
+                    paper_cpu_us += t_paper.elapsed().as_micros();
+                }
             }
             if let (Some(frame), Some(frame_color)) = (state.page_frame, theme.page_frame_border) {
                 let border = rgb(frame_color.to_u32_rgb());
@@ -218,6 +230,8 @@ impl Element for SourceSurface {
                             window.paint_quad(fill(rect, rgba(tint)));
                         }
                         if *depth > 0 && ink.quote.amplitude_px > 0. {
+                            #[cfg(feature = "native-smoke")]
+                            let t_stroke = std::time::Instant::now();
                             let view = state.paper;
                             let offset = view.map_or(0., |v| {
                                 v.scroll + f64::from(f32::from(rect.top() - v.clip.top()))
@@ -234,6 +248,10 @@ impl Element for SourceSurface {
                                 &snapshot,
                                 factor,
                             );
+                            #[cfg(feature = "native-smoke")]
+                            {
+                                strokes_cpu_us += t_stroke.elapsed().as_micros();
+                            }
                             continue;
                         }
                         window.paint_quad(fill(
@@ -249,6 +267,8 @@ impl Element for SourceSurface {
                             continue;
                         }
                         if ink.divider.amplitude_px > 0. {
+                            #[cfg(feature = "native-smoke")]
+                            let t_stroke = std::time::Instant::now();
                             self.0.read(cx).strokes.borrow_mut().draw(
                                 window,
                                 strokes::Region {
@@ -260,6 +280,10 @@ impl Element for SourceSurface {
                                 &snapshot,
                                 factor,
                             );
+                            #[cfg(feature = "native-smoke")]
+                            {
+                                strokes_cpu_us += t_stroke.elapsed().as_micros();
+                            }
                             continue;
                         }
                         let rect = *rect;
@@ -459,10 +483,16 @@ impl Element for SourceSurface {
                     cx,
                 );
                 if !row.highlights.is_empty() {
+                    #[cfg(feature = "native-smoke")]
+                    let t_hi = std::time::Instant::now();
                     let mask = row.cell.map_or(bounds, |cell| cell.intersect(&bounds));
                     window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
                         paper::highlight(&snapshot, row, window)
                     });
+                    #[cfg(feature = "native-smoke")]
+                    {
+                        highlight_cpu_us += t_hi.elapsed().as_micros();
+                    }
                 }
                 if !(row.cell.is_some() && state.cells.iter().any(|c| c.selected))
                     && !state.selection.is_empty()
@@ -483,6 +513,19 @@ impl Element for SourceSurface {
                 {
                     window.paint_quad(fill(row.caret_rect(state.caret), rgb(caret_rgb)));
                 }
+            }
+            #[cfg(feature = "native-smoke")]
+            if std::env::var("PAPYRUS_THEME_CASE").as_deref() == Ok("m6-bench") {
+                eprintln!(
+                    "m6_paint_cpu paper_us={} strokes_us={} highlight_us={} total_us={} pattern={:?} dark={} rows={}",
+                    paper_cpu_us,
+                    strokes_cpu_us,
+                    highlight_cpu_us,
+                    paper_cpu_us + strokes_cpu_us + highlight_cpu_us,
+                    snapshot.paper.pattern,
+                    snapshot.is_dark,
+                    state.rows.len(),
+                );
             }
             for card in &state.floating_media {
                 card.paint(window, cx);
