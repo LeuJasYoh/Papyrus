@@ -212,31 +212,35 @@ pub(crate) fn export_events<'a>(
     })
 }
 
-pub(crate) fn math_svg_inline(source: &str, rgb: [u8; 3]) -> Option<String> {
-    math_svg(source, false, rgb)
+pub(crate) fn math_svg_inline_rgba(source: &str, default_ink: [f32; 4]) -> Option<String> {
+    math_svg_rgba(source, false, default_ink)
 }
 
-fn math_svg(source: &str, display: bool, rgb: [u8; 3]) -> Option<String> {
+/// Render a LaTeX formula directly to standalone SVG using `resolve_math_color`
+/// so default foreground items inherit `default_ink` (including alpha) while
+/// explicit author colors (including `\textcolor{black}`, nested `\color` scopes,
+/// and alpha hex colors) stay untouched without global post-processing.
+pub fn math_svg_rgba(source: &str, display: bool, default_ink: [f32; 4]) -> Option<String> {
     // Count active groups, environments and prefixes before entering RaTeX.
     // A wide matrix can contain thousands of independent shallow groups.
     crate::math::check_source(source).ok()?;
     let prepared = crate::math::katex_ext::preprocess(source).ok()?;
     let nodes = ratex_parser::parse(&prepared.source).ok()?;
-    let [r, g, b] = rgb.map(|v| f32::from(v) / 255.);
-    let options = ratex_layout::LayoutOptions {
+    let base_options = ratex_layout::LayoutOptions {
         style: if display {
             MathStyle::Display
         } else {
             MathStyle::Text
         },
-        color: Color { r, g, b, a: 1. },
+        color: Color::BLACK,
         ..Default::default()
     };
+    let alt_options = base_options.with_color(crate::math::ALT_PROBE_COLOR);
     let fallback = fallback_metrics_for(source);
     let root = if let Some(ref fb) = fallback {
-        ratex_layout::layout_with_fallback_metrics(&nodes, &options, Arc::clone(fb))
+        ratex_layout::layout_with_fallback_metrics(&nodes, &base_options, Arc::clone(fb))
     } else {
-        ratex_layout::layout(&nodes, &options)
+        ratex_layout::layout(&nodes, &base_options)
     };
     ratex_layout::validate_layout(&root).ok()?;
     let mut list = ratex_layout::to_display_list(&root);
@@ -253,6 +257,17 @@ fn math_svg(source: &str, display: bool, rgb: [u8; 3]) -> Option<String> {
     if (list.items.is_empty() && anchors.is_empty()) || list.items.len() > crate::math::MAX_ITEMS {
         return None;
     }
+    let alt_root = if let Some(ref fb) = fallback {
+        ratex_layout::layout_with_fallback_metrics(&nodes, &alt_options, Arc::clone(fb))
+    } else {
+        ratex_layout::layout(&nodes, &alt_options)
+    };
+    ratex_layout::validate_layout(&alt_root).ok()?;
+    let mut alt_list = ratex_layout::to_display_list(&alt_root);
+    let alt_anchors =
+        crate::math::katex_ext::extract_anchors(&mut alt_list, prepared.reflect_boxes.len());
+    crate::math::resolve_display_list_colors(&mut list, &alt_list, default_ink).ok()?;
+
     let opts = SvgOptions {
         embed_glyphs: true,
         font_size: 48.,
@@ -264,7 +279,9 @@ fn math_svg(source: &str, display: bool, rgb: [u8; 3]) -> Option<String> {
         outer_svg,
         &prepared.reflect_boxes,
         &anchors,
-        &options,
+        &alt_anchors,
+        &base_options,
+        default_ink,
         fallback.as_ref(),
         48.0,
         3.0,
@@ -293,6 +310,12 @@ pub fn diagram_preview_at_density(
 
 /// RGBA at 48 pixels per em for math or twice natural size for diagrams.
 pub fn render(kind: Kind, source: &str, ink: [u8; 3]) -> Option<RgbaImage> {
+    let [r, g, b] = ink.map(|v| f32::from(v) / 255.0);
+    render_rgba(kind, source, [r, g, b, 1.0])
+}
+
+/// RGBA rasterization accepting full floating-point RGBA default ink (`0.0..=1.0`).
+pub fn render_rgba(kind: Kind, source: &str, ink: [f32; 4]) -> Option<RgbaImage> {
     let source = source.trim();
     if source.is_empty() || source.len() > 65536 {
         return None;
@@ -300,7 +323,7 @@ pub fn render(kind: Kind, source: &str, ink: [u8; 3]) -> Option<RgbaImage> {
     let svg = match kind {
         Kind::Svg | Kind::InlineSvg => return standalone_svg(source),
         Kind::Mermaid => return diagram_preview(source, false),
-        _ => math_svg(source, kind == Kind::Display, ink)?,
+        _ => math_svg_rgba(source, kind == Kind::Display, ink)?,
     };
     // RaTeX emits SVG width and height in points. Undo usvg's conversion
     // from 72 pt/in to 96 px/in so the exporters really get 48 px/em.
@@ -328,39 +351,43 @@ pub(crate) fn render_display_math_with_split_tags(
     let prepared = crate::math::katex_ext::preprocess(&stripped).ok()?;
     let nodes = ratex_parser::parse(&prepared.source).ok()?;
     let [r, g, b] = ink.map(|v| f32::from(v) / 255.);
-    let options = ratex_layout::LayoutOptions {
+    let default_ink = [r, g, b, 1.0];
+    let base_options = ratex_layout::LayoutOptions {
         style: MathStyle::Display,
-        color: Color { r, g, b, a: 1. },
+        color: Color::BLACK,
         ..Default::default()
     };
+    let alt_options = base_options.with_color(crate::math::ALT_PROBE_COLOR);
     let fallback = fallback_metrics_for(&stripped);
     let root = if let Some(ref fb) = fallback {
-        ratex_layout::layout_with_fallback_metrics(&nodes, &options, Arc::clone(fb))
+        ratex_layout::layout_with_fallback_metrics(&nodes, &base_options, Arc::clone(fb))
     } else {
-        ratex_layout::layout(&nodes, &options)
+        ratex_layout::layout(&nodes, &base_options)
     };
     ratex_layout::validate_layout(&root).ok()?;
     let mut list = ratex_layout::to_display_list(&root);
-    // Extract our tag sentinel y-coordinates (distinct 0.0017em thickness) before removing them.
-    let mut tag_ys: Vec<f64> = Vec::with_capacity(tag_labels.len());
-    list.items.retain(|item| match item {
+    let is_tag_sentinel = |item: &ratex_types::DisplayItem| match item {
         ratex_types::DisplayItem::Line {
             x,
             y,
             width,
             thickness,
             ..
-        } if *width <= 0.005 && (*thickness - 0.0017).abs() < 0.0005 && x.is_finite() => {
-            tag_ys.push(*y);
-            false
-        }
+        } if *width <= 0.005 && (*thickness - 0.0017).abs() < 0.0005 && x.is_finite() => Some(*y),
         ratex_types::DisplayItem::Rect {
             y, width, height, ..
-        } if *width <= 0.005 && (*height - 0.0017).abs() < 0.0005 => {
-            tag_ys.push(*y);
+        } if *width <= 0.005 && (*height - 0.0017).abs() < 0.0005 => Some(*y),
+        _ => None,
+    };
+    // Extract our tag sentinel y-coordinates (distinct 0.0017em thickness) before removing them.
+    let mut tag_ys: Vec<f64> = Vec::with_capacity(tag_labels.len());
+    list.items.retain(|item| {
+        if let Some(y) = is_tag_sentinel(item) {
+            tag_ys.push(y);
             false
+        } else {
+            true
         }
-        _ => true,
     });
     if tag_ys.len() != tag_labels.len() {
         return None;
@@ -377,6 +404,20 @@ pub(crate) fn render_display_math_with_split_tags(
     {
         return None;
     }
+    let alt_root = if let Some(ref fb) = fallback {
+        ratex_layout::layout_with_fallback_metrics(&nodes, &alt_options, Arc::clone(fb))
+    } else {
+        ratex_layout::layout(&nodes, &alt_options)
+    };
+    ratex_layout::validate_layout(&alt_root).ok()?;
+    let mut alt_list = ratex_layout::to_display_list(&alt_root);
+    alt_list
+        .items
+        .retain(|item| is_tag_sentinel(item).is_none());
+    let alt_anchors =
+        crate::math::katex_ext::extract_anchors(&mut alt_list, prepared.reflect_boxes.len());
+    crate::math::resolve_display_list_colors(&mut list, &alt_list, default_ink).ok()?;
+
     let font_size = 48.0f64;
     let padding = 3.0f64;
     let total_px_h = ((list.height + list.depth) * font_size + 2.0 * padding).max(1.0);
@@ -400,7 +441,9 @@ pub(crate) fn render_display_math_with_split_tags(
         outer_svg,
         &prepared.reflect_boxes,
         &anchors,
-        &options,
+        &alt_anchors,
+        &base_options,
+        default_ink,
         fallback.as_ref(),
         font_size,
         padding,
@@ -524,5 +567,84 @@ mod tests {
         ] {
             assert!(math(a) != math(b), "{a}");
         }
+    }
+
+    #[test]
+    fn math_svg_and_diagram_embedded_math_respect_default_ink_explicit_black_and_alpha() {
+        let dark_vellum = [
+            0xDE as f32 / 255.0,
+            0xDF as f32 / 255.0,
+            0xD5 as f32 / 255.0,
+            1.0,
+        ];
+        let svg = math_svg_rgba(
+            r"a + \textcolor{red}{b} + \textcolor{black}{c} + \textcolor{#0000ff80}{d} + \reflectbox{E}",
+            true,
+            dark_vellum,
+        )
+        .expect("math svg");
+        // Default foreground items (`a`, `+`, `\reflectbox{E}`) receive dark Vellum ink rgb(222,223,213).
+        assert!(
+            svg.contains("rgb(222,223,213)"),
+            "missing default ink in svg: {svg}"
+        );
+        // Explicit red and explicit black remain intact (no global replacement on serialized SVG).
+        assert!(
+            svg.contains("rgb(255,0,0)"),
+            "missing explicit red in svg: {svg}"
+        );
+        assert!(
+            svg.contains("rgb(0,0,0)"),
+            "missing explicit black in svg: {svg}"
+        );
+        // Explicit alpha is preserved via SVG opacity attribute.
+        assert!(
+            svg.contains("rgb(0,0,255)") && svg.contains("fill-opacity=\"0.5"),
+            "missing alpha in svg: {svg}"
+        );
+
+        // Outer explicit color propagates into spliced reflected SVG without mutating explicit black.
+        let refl_svg = math_svg_rgba(
+            r"\textcolor{red}{\mathreflectbox{x + \textcolor{black}{y}}}",
+            true,
+            dark_vellum,
+        )
+        .expect("reflected svg");
+        assert!(refl_svg.contains("rgb(255,0,0)"), "{refl_svg}");
+        assert!(refl_svg.contains("rgb(0,0,0)"), "{refl_svg}");
+        assert!(!refl_svg.contains("rgb(222,223,213)"), "{refl_svg}");
+
+        // Diagram embedded math (`diagram::render_svg_with_math`) passes theme text color cleanly
+        // without clobbering explicit red/black or alpha.
+        let diag_svg = crate::diagram::render_svg_with_math(
+            "flowchart LR\nA[\"$$a + \\textcolor{red}{b} + \\textcolor{black}{c} + \\textcolor{#00ff0080}{d}$$\"] --> B[Done]",
+            crate::diagram::DEFAULT_WIDTH,
+            crate::diagram::Theme::Dark,
+        )
+        .expect("diagram svg with math");
+        assert!(
+            diag_svg.contains("rgb(255,0,0)"),
+            "missing explicit red in diagram math"
+        );
+        assert!(
+            diag_svg.contains("rgb(0,0,0)"),
+            "missing explicit black in diagram math"
+        );
+        assert!(
+            diag_svg.contains("rgb(0,255,0)") && diag_svg.contains("fill-opacity=\"0.5"),
+            "missing alpha in diagram math"
+        );
+        // Dark diagram text color (non-black) must appear on default foreground math glyphs.
+        let dark_palette = papyrus_diagram::DiagramTheme::new(crate::diagram::Theme::Dark);
+        let expected_rgb = format!(
+            "rgb({},{},{})",
+            (dark_palette.text.r * 255.0).round() as u8,
+            (dark_palette.text.g * 255.0).round() as u8,
+            (dark_palette.text.b * 255.0).round() as u8,
+        );
+        assert!(
+            diag_svg.contains(&expected_rgb),
+            "expected dark diagram text ink {expected_rgb} in embedded math SVG"
+        );
     }
 }

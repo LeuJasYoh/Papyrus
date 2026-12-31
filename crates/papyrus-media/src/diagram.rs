@@ -250,15 +250,17 @@ pub fn render_svg_with_math(source: &str, width: f64, theme: Theme) -> Option<St
 
 fn measure_ratex_em(expr: &str) -> Option<(f64, f64, f64)> {
     crate::math::check_source(expr).ok()?;
-    let nodes = ratex_parser::parse(expr).ok()?;
+    let prepared = crate::math::katex_ext::preprocess(expr).ok()?;
+    let nodes = ratex_parser::parse(&prepared.source).ok()?;
     let options = ratex_layout::LayoutOptions {
         style: ratex_types::MathStyle::Text,
         ..Default::default()
     };
     let root = ratex_layout::layout(&nodes, &options);
     ratex_layout::validate_layout(&root).ok()?;
-    let list = ratex_layout::to_display_list(&root);
-    if list.items.is_empty()
+    let mut list = ratex_layout::to_display_list(&root);
+    let _ = crate::math::katex_ext::extract_anchors(&mut list, prepared.reflect_boxes.len());
+    if (list.items.is_empty() && prepared.reflect_boxes.is_empty())
         || list.items.len() > 8192
         || !list.width.is_finite()
         || !list.height.is_finite()
@@ -272,12 +274,13 @@ fn measure_ratex_em(expr: &str) -> Option<(f64, f64, f64)> {
 }
 
 fn ratex_inline_svg_body(expr: &str, color: Color) -> Option<(f64, f64, String)> {
-    let rgb = [
-        (color.r.clamp(0.0, 1.0) * 255.0).round() as u8,
-        (color.g.clamp(0.0, 1.0) * 255.0).round() as u8,
-        (color.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+    let default_ink = [
+        color.r.clamp(0.0, 1.0) as f32,
+        color.g.clamp(0.0, 1.0) as f32,
+        color.b.clamp(0.0, 1.0) as f32,
+        color.a.clamp(0.0, 1.0) as f32,
     ];
-    let svg = crate::rich::math_svg_inline(expr, rgb)?;
+    let svg = crate::rich::math_svg_inline_rgba(expr, default_ink)?;
     let start_body = svg.find('>')? + 1;
     let end_body = svg.rfind("</svg>")?;
     let vb_marker = "viewBox=\"0 0 ";

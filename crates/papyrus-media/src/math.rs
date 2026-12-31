@@ -4,7 +4,9 @@ use ratex_layout::{
     validate_layout,
 };
 use ratex_types::{
-    color::Color as RaColor, display_item::DisplayItem, math_style::MathStyle,
+    color::Color as RaColor,
+    display_item::{DisplayItem, DisplayList},
+    math_style::MathStyle,
     path_command::PathCommand,
 };
 use serde::{Deserialize, Serialize};
@@ -20,6 +22,10 @@ pub(crate) mod katex_ext;
 
 /// 正文公式的统一 em 倍数，供宿主和表格列宽共同使用。
 pub const TYPOGRAPHY_SCALE: f64 = 1.21;
+/// 数学度量与排版引擎契约版本（RaTeX 0.1.16 + Papyrus KaTeX 扩展）。
+pub const MATH_METRICS_VERSION: u32 = 1;
+/// 第二遍颜色来源探测色；显式颜色在两遍中保持不变，默认前景色随探测色变化。
+pub(crate) const ALT_PROBE_COLOR: RaColor = RaColor::rgb(0.25, 0.5, 0.75);
 
 pub const MAX_SOURCE_BYTES: usize = 64 * 1024;
 pub const MAX_ITEMS: usize = 32_768;
@@ -40,10 +46,126 @@ pub struct GlyphMetrics {
     pub depth: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MathColorSpace {
+    Srgb,
+}
+
+/// Color-independent geometry cache key shared across Light/Dark themes when
+/// source, macro environment, display mode, math metrics version, font
+/// generation, fallback text family, and effective size all match.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MathGeometryKey {
+    pub source: String,
+    pub macro_env_hash: u64,
+    pub style: Style,
+    pub metrics_version: u32,
+    pub font_generation: u64,
+    pub text_font_family: String,
+    pub effective_size_tenths: u32,
+}
+
+/// Paint/pre-colored/bitmap cache key layered on top of [`MathGeometryKey`].
+/// Separates themes, ink roles, target backgrounds, color spaces, and HiDPI
+/// pixel ratios so concurrent windows in different themes never contaminate
+/// one another.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MathPaintKey {
+    pub geometry: MathGeometryKey,
+    pub paint_hash: [u8; 32],
+    pub default_ink_rgba: [u8; 4],
+    pub target_bg_rgba: [u8; 4],
+    pub color_space: MathColorSpace,
+    pub pixel_scale_pct: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Color {
     pub foreground: bool,
     pub rgba: [f32; 4],
+}
+
+/// Resolve a math item's color against the theme's default ink RGBA (`0.0..=1.0`).
+///
+/// - When `c.foreground` is true, returns `default_ink` RGB with alpha multiplied
+///   by `c.rgba[3]`.
+/// - When `c.foreground` is false (explicit author color, including explicit
+///   `\textcolor{black}` or `\color{#000000}`), preserves `c.rgba` verbatim.
+pub fn resolve_math_color(c: &Color, default_ink: [f32; 4]) -> [f32; 4] {
+    let clamp01 = |v: f32| {
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    };
+    if c.foreground {
+        [
+            clamp01(default_ink[0]),
+            clamp01(default_ink[1]),
+            clamp01(default_ink[2]),
+            clamp01(default_ink[3]) * clamp01(c.rgba[3]),
+        ]
+    } else {
+        [
+            clamp01(c.rgba[0]),
+            clamp01(c.rgba[1]),
+            clamp01(c.rgba[2]),
+            clamp01(c.rgba[3]),
+        ]
+    }
+}
+
+fn relative_luminance(rgb: [f32; 3]) -> f32 {
+    let lin = |c: f32| {
+        let c = c.clamp(0.0, 1.0);
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2])
+}
+
+/// Count explicit-color items (such as `\textcolor{black}` on dark paper) whose
+/// composited contrast against `bg_rgb` falls below `min_contrast` (e.g. `3.0`).
+/// Foreground items are skipped because they adapt automatically to `default_ink`.
+pub fn explicit_color_low_contrast_count(
+    scene: &Scene,
+    bg_rgb: [u8; 3],
+    min_contrast: f32,
+) -> usize {
+    let bg = bg_rgb.map(|c| f32::from(c) / 255.0);
+    let bg_lum = relative_luminance(bg);
+    scene
+        .items
+        .iter()
+        .filter(|item| {
+            let color = match item {
+                Item::Glyph { color, .. }
+                | Item::Line { color, .. }
+                | Item::Rect { color, .. }
+                | Item::Path { color, .. } => color,
+            };
+            if color.foreground {
+                return false;
+            }
+            let a = color.rgba[3].clamp(0.0, 1.0);
+            let comp = [
+                color.rgba[0].clamp(0.0, 1.0) * a + bg[0] * (1.0 - a),
+                color.rgba[1].clamp(0.0, 1.0) * a + bg[1] * (1.0 - a),
+                color.rgba[2].clamp(0.0, 1.0) * a + bg[2] * (1.0 - a),
+            ];
+            let lum = relative_luminance(comp);
+            let (hi, lo) = if lum >= bg_lum {
+                (lum, bg_lum)
+            } else {
+                (bg_lum, lum)
+            };
+            ((hi + 0.05) / (lo + 0.05)) < min_contrast
+        })
+        .count()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -201,13 +323,58 @@ fn layout_error(error: impl fmt::Display) -> Error {
         Error::InvalidLayout(message)
     }
 }
-fn color(item: &DisplayItem) -> RaColor {
+pub(crate) fn item_color(item: &DisplayItem) -> RaColor {
     match item {
         DisplayItem::GlyphPath { color, .. }
         | DisplayItem::Line { color, .. }
         | DisplayItem::Rect { color, .. }
         | DisplayItem::Path { color, .. } => *color,
     }
+}
+
+pub(crate) fn set_item_color(item: &mut DisplayItem, next: RaColor) {
+    match item {
+        DisplayItem::GlyphPath { color, .. }
+        | DisplayItem::Line { color, .. }
+        | DisplayItem::Rect { color, .. }
+        | DisplayItem::Path { color, .. } => *color = next,
+    }
+}
+
+/// Resolve every `DisplayItem` in `primary` against `default_ink` by comparing
+/// with the alternate-default pass `alternate`. Foreground items follow
+/// `default_ink` (preserving alpha); explicit author colors (including explicit
+/// `\textcolor{black}` and nested `\color` scopes) remain untouched.
+pub(crate) fn resolve_display_list_colors(
+    primary: &mut DisplayList,
+    alternate: &DisplayList,
+    default_ink: [f32; 4],
+) -> Result<(), Error> {
+    if primary.items.len() != alternate.items.len() {
+        return Err(Error::InvalidLayout(
+            "Color changed formula geometry".into(),
+        ));
+    }
+    for (item, other) in primary.items.iter_mut().zip(&alternate.items) {
+        let c = item_color(item);
+        let math_color = Color {
+            foreground: c != item_color(other),
+            rgba: [c.r, c.g, c.b, c.a],
+        };
+        if !math_color
+            .rgba
+            .iter()
+            .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        {
+            return Err(Error::InvalidLayout("Invalid formula color".into()));
+        }
+        let resolved = resolve_math_color(&math_color, default_ink);
+        set_item_color(
+            item,
+            RaColor::new(resolved[0], resolved[1], resolved[2], resolved[3]),
+        );
+    }
+    Ok(())
 }
 fn convert_command(command: PathCommand) -> Result<Command, Error> {
     Ok(match command {
@@ -424,13 +591,16 @@ fn layout_with_fallback(
     // 默认色不同、显式颜色不变：不用猜颜色值，也不误改用户指定的 black。
     let alternate = layout_with_fallback_metrics(
         &ast,
-        &options.with_color(RaColor::rgb(0.25, 0.5, 0.75)),
+        &options.with_color(ALT_PROBE_COLOR),
         Arc::clone(&fallback),
     );
     validate_layout(&alternate).map_err(layout_error)?;
     let mut alternate = to_display_list(&alternate);
-    let _ = katex_ext::extract_anchors(&mut alternate, prepared.reflect_boxes.len());
-    if display.items.len() != alternate.items.len() {
+    let alt_reflect_anchors =
+        katex_ext::extract_anchors(&mut alternate, prepared.reflect_boxes.len());
+    if display.items.len() != alternate.items.len()
+        || reflect_anchors.len() != alt_reflect_anchors.len()
+    {
         return Err(Error::InvalidLayout(
             "Color changed formula geometry".into(),
         ));
@@ -439,9 +609,9 @@ fn layout_with_fallback(
     let mut missing = BTreeSet::new();
     let mut command_count = 0;
     for (item, other) in display.items.into_iter().zip(alternate.items) {
-        let c = color(&item);
+        let c = item_color(&item);
         let color = Color {
-            foreground: c != color(&other),
+            foreground: c != item_color(&other),
             rgba: [c.r, c.g, c.b, c.a],
         };
         if !color
@@ -572,6 +742,7 @@ fn layout_with_fallback(
         let reflected = katex_ext::build_reflected_scene_items(
             &prepared.reflect_boxes,
             &reflect_anchors,
+            &alt_reflect_anchors,
             &options,
             &fallback,
         )?;
@@ -591,7 +762,7 @@ fn layout_with_fallback(
 pub struct Engine {
     metrics: HashMap<char, GlyphMetrics>,
     fallback: Option<Arc<HashMap<char, FallbackGlyphMetrics>>>,
-    cache: VecDeque<(String, Style, Arc<Scene>, usize)>,
+    cache: VecDeque<(String, u64, Style, Arc<Scene>, usize)>,
     cached_bytes: usize,
 }
 impl Engine {
@@ -621,13 +792,21 @@ impl Engine {
         Ok(())
     }
     pub fn render(&mut self, source: &str, style: Style) -> Result<Arc<Scene>, Error> {
+        self.render_with_macro_env(source, 0, style)
+    }
+    pub fn render_with_macro_env(
+        &mut self,
+        source: &str,
+        macro_env_hash: u64,
+        style: Style,
+    ) -> Result<Arc<Scene>, Error> {
         if let Some(index) = self
             .cache
             .iter()
-            .position(|(s, t, _, _)| s == source && *t == style)
+            .position(|(s, env, t, _, _)| s == source && *env == macro_env_hash && *t == style)
         {
             let entry = self.cache.remove(index).unwrap();
-            let scene = Arc::clone(&entry.2);
+            let scene = Arc::clone(&entry.3);
             self.cache.push_back(entry);
             return Ok(scene);
         }
@@ -668,15 +847,20 @@ impl Engine {
             return Ok(scene);
         }
         while self.cache.len() >= 128 || self.cached_bytes + bytes > MAX_CACHE_BYTES {
-            if let Some((_, _, _, old)) = self.cache.pop_front() {
+            if let Some((_, _, _, _, old)) = self.cache.pop_front() {
                 self.cached_bytes -= old;
             } else {
                 break;
             }
         }
         self.cached_bytes += bytes;
-        self.cache
-            .push_back((source.into(), style, Arc::clone(&scene), bytes));
+        self.cache.push_back((
+            source.into(),
+            macro_env_hash,
+            style,
+            Arc::clone(&scene),
+            bytes,
+        ));
         Ok(scene)
     }
 }
@@ -723,5 +907,254 @@ mod error_tests {
         ));
         let sequential = (0..150).map(|_| "\\sqrt{x}").collect::<Vec<_>>().join("+");
         assert!(layout(&sequential, Style::Display, &HashMap::new()).is_ok());
+    }
+
+    #[test]
+    fn resolve_math_color_distinguishes_foreground_explicit_black_and_alpha() {
+        let dark_ink = [0.87, 0.875, 0.835, 0.9];
+        let fg = Color {
+            foreground: true,
+            rgba: [0.0, 0.0, 0.0, 0.5],
+        };
+        let resolved_fg = resolve_math_color(&fg, dark_ink);
+        assert!((resolved_fg[0] - dark_ink[0]).abs() < 1e-6);
+        assert!((resolved_fg[1] - dark_ink[1]).abs() < 1e-6);
+        assert!((resolved_fg[2] - dark_ink[2]).abs() < 1e-6);
+        assert!((resolved_fg[3] - 0.45).abs() < 1e-6);
+
+        let explicit_black = Color {
+            foreground: false,
+            rgba: [0.0, 0.0, 0.0, 1.0],
+        };
+        assert_eq!(
+            resolve_math_color(&explicit_black, dark_ink),
+            [0.0, 0.0, 0.0, 1.0]
+        );
+
+        let semi_red = Color {
+            foreground: false,
+            rgba: [1.0, 0.0, 0.0, 0.5],
+        };
+        assert_eq!(
+            resolve_math_color(&semi_red, dark_ink),
+            [1.0, 0.0, 0.0, 0.5]
+        );
+    }
+
+    #[test]
+    fn color_origin_tracks_all_display_items_nested_scopes_mhchem_and_cjk() {
+        let empty = HashMap::new();
+
+        // 1. Default formula: Glyph + Line (fraction bar & vinculum) all foreground.
+        let nested_rad = layout(r"\sqrt{1+\frac{x}{y}}", Style::Display, &empty).unwrap();
+        assert!(
+            nested_rad
+                .items
+                .iter()
+                .any(|i| matches!(i, Item::Line { .. }))
+        );
+        assert!(nested_rad.items.iter().all(|i| match i {
+            Item::Glyph { color, .. }
+            | Item::Line { color, .. }
+            | Item::Rect { color, .. }
+            | Item::Path { color, .. } => color.foreground,
+        }));
+
+        // 2. Explicit black stays non-foreground and triggers dark-paper low-contrast hint.
+        let explicit_black = layout(r"\textcolor{black}{z}", Style::Display, &empty).unwrap();
+        assert!(!explicit_black.items.is_empty());
+        assert!(explicit_black.items.iter().all(|i| match i {
+            Item::Glyph { color, .. } => !color.foreground && color.rgba == [0.0, 0.0, 0.0, 1.0],
+            _ => false,
+        }));
+        assert!(explicit_color_low_contrast_count(&explicit_black, [0x20, 0x26, 0x26], 3.0) > 0);
+        assert_eq!(
+            explicit_color_low_contrast_count(&explicit_black, [0xF8, 0xF6, 0xF0], 3.0),
+            0
+        );
+        assert_eq!(
+            explicit_color_low_contrast_count(&nested_rad, [0x20, 0x26, 0x26], 3.0),
+            0
+        );
+
+        // 3. Red subexpression + nested blue + default tail.
+        let scoped = layout(
+            r"a + {\color{red} b + {\color{blue} c} + d} + e",
+            Style::Text,
+            &empty,
+        )
+        .unwrap();
+        let glyph_color = |ch: char| {
+            scoped
+                .items
+                .iter()
+                .find_map(|i| match i {
+                    Item::Glyph {
+                        codepoint, color, ..
+                    } if *codepoint == ch as u32 => Some(color.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing glyph {ch}"))
+        };
+        assert!(glyph_color('a').foreground);
+        assert!(!glyph_color('b').foreground && glyph_color('b').rgba[0] > 0.9);
+        assert!(!glyph_color('c').foreground && glyph_color('c').rgba[2] > 0.9);
+        assert!(!glyph_color('d').foreground && glyph_color('d').rgba[0] > 0.9);
+        assert!(glyph_color('e').foreground);
+
+        // 4. Rect items (\fbox default border vs \fcolorbox explicit border/bg + default inner).
+        let fbox = layout(r"\fbox{x}", Style::Display, &empty).unwrap();
+        assert!(
+            fbox.items
+                .iter()
+                .any(|i| matches!(i, Item::Rect { color, .. } if color.foreground)),
+            "\\fbox border Rect must remain foreground"
+        );
+        let fcolorbox = layout(r"\fcolorbox{red}{yellow}{x}", Style::Display, &empty).unwrap();
+        assert!(
+            fcolorbox
+                .items
+                .iter()
+                .any(|i| matches!(i, Item::Rect { color, .. } if !color.foreground && color.rgba[0] > 0.9)),
+            "\\fcolorbox border/bg Rect must remain explicit"
+        );
+        assert!(
+            fcolorbox
+                .items
+                .iter()
+                .any(|i| matches!(i, Item::Glyph { codepoint, color, .. } if *codepoint == 'x' as u32 && color.foreground)),
+            "\\fcolorbox inner text must remain foreground"
+        );
+
+        // 5. Matrix with nested radical, integral, stretchy parens, and explicit black `z`.
+        let matrix = layout(
+            r"\begin{pmatrix}\frac{a_{i^2}}{\sqrt{1+\frac{x}{y}}} & \int_0^1 x^2\,dx \\ \left(\sum_{k=1}^n k\right) & \textcolor{black}{z}\end{pmatrix}",
+            Style::Display,
+            &empty,
+        )
+        .unwrap();
+        assert!(
+            matrix
+                .items
+                .iter()
+                .any(|i| matches!(i, Item::Path { color, .. } if color.foreground)),
+            "matrix stretchy delimiters (Path) must track foreground"
+        );
+        assert!(
+            matrix
+                .items
+                .iter()
+                .any(|i| matches!(i, Item::Line { color, .. } if color.foreground)),
+            "matrix fraction/radical rules (Line) must track foreground"
+        );
+        assert!(
+            matrix.items.iter().any(|i| matches!(
+                i,
+                Item::Glyph { codepoint, color, .. }
+                    if *codepoint == 'z' as u32 && !color.foreground && color.rgba == [0.0, 0.0, 0.0, 1.0]
+            )),
+            "explicit black z inside matrix must remain non-foreground black"
+        );
+
+        // 6. mhchem (\ce) default, equilibrium arrows, and explicit color.
+        let chem = layout(r"\ce{2H2 + O2 -> 2H2O}", Style::Display, &empty).unwrap();
+        assert!(!chem.items.is_empty());
+        assert!(chem.items.iter().all(|i| match i {
+            Item::Glyph { color, .. }
+            | Item::Line { color, .. }
+            | Item::Rect { color, .. }
+            | Item::Path { color, .. } => color.foreground,
+        }));
+        let chem_eq = layout(r"\ce{H2O <=> H+ + OH-}", Style::Display, &empty).unwrap();
+        assert!(!chem_eq.items.is_empty());
+        assert!(chem_eq.items.iter().all(|i| match i {
+            Item::Glyph { color, .. }
+            | Item::Line { color, .. }
+            | Item::Rect { color, .. }
+            | Item::Path { color, .. } => color.foreground,
+        }));
+        let chem_colored =
+            layout(r"\textcolor{red}{\ce{CO2}} + \ce{H2O}", Style::Text, &empty).unwrap();
+        assert!(chem_colored.items.iter().any(|i| matches!(
+            i,
+            Item::Glyph { color, .. } if !color.foreground && color.rgba[0] > 0.9
+        )));
+        assert!(chem_colored.items.iter().any(|i| matches!(
+            i,
+            Item::Glyph { color, .. } if color.foreground
+        )));
+
+        // 7. Chinese fallback text.
+        let cjk = layout(r"\text{中文说明}+z", Style::Text, &empty).unwrap();
+        assert!(cjk.items.iter().any(|i| matches!(
+            i,
+            Item::Glyph { fallback: true, codepoint, color, .. }
+                if *codepoint == '中' as u32 && color.foreground
+        )));
+
+        // 8. Alpha preservation.
+        let alpha = layout(r"\textcolor{#ff000080}{x} + y", Style::Text, &empty).unwrap();
+        assert!(alpha.items.iter().any(|i| matches!(
+            i,
+            Item::Glyph { codepoint, color, .. }
+                if *codepoint == 'x' as u32 && !color.foreground && (color.rgba[3] - 128.0 / 255.0).abs() < 0.02
+        )));
+        assert!(alpha.items.iter().any(|i| matches!(
+            i,
+            Item::Glyph { codepoint, color, .. }
+                if *codepoint == 'y' as u32 && color.foreground
+        )));
+
+        // 9. Reflected boxes never guess foreground from RGB.
+        let refl_default = layout(r"\reflectbox{A}", Style::Display, &empty).unwrap();
+        assert!(
+            refl_default
+                .items
+                .iter()
+                .any(|i| matches!(i, Item::Path { color, .. } if color.foreground))
+        );
+        let refl_black = layout(
+            r"\mathreflectbox{\textcolor{black}{x}}",
+            Style::Display,
+            &empty,
+        )
+        .unwrap();
+        assert!(!refl_black.items.is_empty());
+        assert!(
+            refl_black
+                .items
+                .iter()
+                .all(|i| matches!(i, Item::Path { color, .. } if !color.foreground && color.rgba[0] == 0.0 && color.rgba[1] == 0.0 && color.rgba[2] == 0.0)),
+            "explicit black inside \\mathreflectbox must NOT be guessed as foreground"
+        );
+        let refl_outer_red =
+            layout(r"\textcolor{red}{\reflectbox{A}}", Style::Display, &empty).unwrap();
+        assert!(
+            refl_outer_red
+                .items
+                .iter()
+                .all(|i| matches!(i, Item::Path { color, .. } if !color.foreground && color.rgba[0] > 0.9)),
+            "outer \\textcolor{{red}} must propagate into \\reflectbox"
+        );
+        let refl_mixed = layout(
+            r"\mathreflectbox{\textcolor{black}{x} + y}",
+            Style::Display,
+            &empty,
+        )
+        .unwrap();
+        assert!(
+            refl_mixed
+                .items
+                .iter()
+                .any(|i| matches!(i, Item::Path { color, .. } if !color.foreground)),
+            "mixed \\mathreflectbox must keep explicit black non-foreground"
+        );
+        assert!(
+            refl_mixed
+                .items
+                .iter()
+                .any(|i| matches!(i, Item::Path { color, .. } if color.foreground)),
+            "mixed \\mathreflectbox must keep default tail foreground"
+        );
     }
 }

@@ -261,6 +261,8 @@ impl Editor {
             origin: point(origin.x - self.horizontal, origin.y),
             width: if self.is_preview() { width } else { f32::MAX },
         };
+        let macro_env_hash =
+            rich_media::macro_env_hash(self.parsed.as_ref().map(|(_, p, _)| p.as_ref()));
         let (line, inline, active_inline_preview, inline_math_diags) = if reuse
             && !reveal_media
             && let Some((_, parsed, _)) = &self.parsed
@@ -282,6 +284,8 @@ impl Editor {
                 is_editing_line,
                 width,
                 &theme,
+                &self.snapshot,
+                macro_env_hash,
                 window,
             );
             let density_q = pictures::density_bucket(zoom_f, window.scale_factor());
@@ -306,6 +310,8 @@ impl Editor {
         let mut height = layout.wrap(
             line,
             &theme,
+            &self.snapshot,
+            macro_env_hash,
             window,
             state,
             &inline,
@@ -328,6 +334,7 @@ impl Editor {
             active_math_block_preview,
             active_inline_preview,
             &theme,
+            macro_env_hash,
             state,
             window,
         );
@@ -387,6 +394,8 @@ impl Editor {
             && !state.selection.is_empty()
             && state.selection.start < to_display(span.end)
             && state.selection.end > display;
+        let math_ink = rich_media::theme_rgba(self.snapshot.ink.math);
+        let macro_env_hash = rich_media::macro_env_hash(Some(parsed.as_ref()));
         if caret_in_block || editing_in_block || selecting_svg {
             let mut active_preview = None;
             let mut block_diag = None;
@@ -394,14 +403,13 @@ impl Editor {
                 && !source.trim().is_empty()
             {
                 block_diag = rich_media::diagnose_formula_span(source, body_start, span.clone());
-                active_preview = Some((source.clone(), body_start, span));
+                active_preview = Some((source.clone(), body_start, span, math_ink));
             }
             return BlockMediaOutcome::Reveal {
                 active_preview,
                 block_diag,
             };
         }
-        let ink = rgb(theme.text_primary.to_u32_rgb());
         let math_fs = (font_size * 1.25).max(8.);
         let density_q = pictures::density_bucket(zoom_f, window.scale_factor());
         let mut block_diag = None;
@@ -424,8 +432,8 @@ impl Editor {
                         origin,
                         width,
                         math_fs,
-                        ink,
-                        rich_media::MathContext::new(window, theme),
+                        math_ink,
+                        rich_media::MathContext::new(window, theme, &self.snapshot, macro_env_hash),
                     );
                     if rendered.is_none() {
                         block_diag =
@@ -723,6 +731,7 @@ impl Editor {
         active_math_block_preview: Option<ActiveMathPreview>,
         active_inline_preview: Option<ActiveMathPreview>,
         theme: &papyrus_theme::DocumentTheme,
+        macro_env_hash: u64,
         state: &mut SurfacePaint,
         window: &Window,
     ) {
@@ -778,10 +787,10 @@ impl Editor {
             }
         }
         let active_math = active_math_block_preview
-            .filter(|(_, _, span)| next >= span.end || (at <= caret && caret <= end))
+            .filter(|(_, _, span, _)| next >= span.end || (at <= caret && caret <= end))
             .or(active_inline_preview);
         let mut float_y = height + 4.;
-        if let Some((math_src, body_start, math_span)) = active_math {
+        if let Some((math_src, body_start, math_span, math_ink)) = active_math {
             let syn_diag =
                 rich_media::diagnose_formula_span(&math_src, body_start, math_span.clone());
             if let Some(diag) = syn_diag {
@@ -804,8 +813,8 @@ impl Editor {
                 point(origin.x, origin.y + px(float_y)),
                 width,
                 (font_size * 1.12).max(8.),
-                theme,
-                window,
+                math_ink,
+                rich_media::MathContext::new(window, theme, &self.snapshot, macro_env_hash),
             ) {
                 float_y += f32::from(card.bounds.size.height) + 4.;
                 state.floating_media.push(card);

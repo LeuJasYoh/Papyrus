@@ -1,5 +1,5 @@
 use super::delimiters::{delimiter_path, large_delimiter};
-use super::{Draw, Media, point_at, shape};
+use super::{Draw, Media, shape};
 use crate::*;
 use papyrus_media::diagram;
 use papyrus_media::math as rich_math;
@@ -8,31 +8,212 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 const MAX_MATH_CACHE_ENTRIES: usize = 1024;
+const MAX_MATH_PAINT_CACHE_ENTRIES: usize = 512;
+const MAX_MATH_ENGINE_BUCKETS: usize = 8;
 const MAX_GLYPH_CACHE_ENTRIES: usize = 4096;
-type MathLayoutMap = HashMap<(String, u32, bool), Arc<math::MathLayout>>;
+type MathLayoutMap = HashMap<rich_math::MathGeometryKey, Arc<math::MathLayout>>;
 
-/// Wide fallback metrics live in the engine, so windows with different
-/// document faces must never share a mutable set of advances.
-#[derive(Clone, Copy)]
-pub(crate) struct MathContext<'a> {
-    window: &'a Window,
-    wenkai: bool,
+pub(crate) fn theme_rgba(color: papyrus_theme::Color) -> Rgba {
+    Rgba {
+        r: f32::from(color.r) / 255.0,
+        g: f32::from(color.g) / 255.0,
+        b: f32::from(color.b) / 255.0,
+        a: f32::from(color.a) / 255.0,
+    }
 }
 
-impl<'a> MathContext<'a> {
-    pub(crate) fn new(window: &'a Window, theme: &papyrus_theme::DocumentTheme) -> Self {
+fn rgba_to_u8(color: Rgba) -> [u8; 4] {
+    [
+        (color.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (color.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (color.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (color.a.clamp(0.0, 1.0) * 255.0).round() as u8,
+    ]
+}
+
+/// Deterministic fingerprint of document-scoped LaTeX macro declarations so
+/// math geometry caches distinguish identical formula bodies under different
+/// macro environments.
+pub(crate) fn macro_env_hash(parsed: Option<&papyrus_markdown::ParsedDocument>) -> u64 {
+    let Some(parsed) = parsed else {
+        return 0;
+    };
+    let mut hash = 0xcbf29ce484222325u64;
+    let mut saw_macro = false;
+    for ev in &parsed.events {
+        let (pulldown_cmark::Event::DisplayMath(src) | pulldown_cmark::Event::InlineMath(src)) =
+            &ev.event
+        else {
+            continue;
+        };
+        if src.contains(r"\newcommand")
+            || src.contains(r"\renewcommand")
+            || src.contains(r"\providecommand")
+            || src.contains(r"\def")
+            || src.contains(r"\DeclareMathOperator")
+        {
+            saw_macro = true;
+            for b in src.as_bytes() {
+                hash = (hash ^ u64::from(*b)).wrapping_mul(0x100000001b3);
+            }
+            hash = (hash ^ 0xff).wrapping_mul(0x100000001b3);
+        }
+    }
+    if saw_macro { hash } else { 0 }
+}
+
+/// Font-metric identity for math fallback glyphs (`\text{...}`, CJK, symbols).
+/// Windows sharing a font family and generation safely share color-independent
+/// RaTeX geometry, while windows with different fonts or generations stay isolated.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct MathFontKey {
+    pub(crate) text_font_family: String,
+    pub(crate) font_generation: u64,
+}
+
+impl MathFontKey {
+    pub(crate) fn resolve(
+        theme: &papyrus_theme::DocumentTheme,
+        snapshot: &papyrus_theme::ResolvedTheme,
+    ) -> Self {
+        let primary_math_text = snapshot
+            .roles
+            .math_text
+            .faces
+            .first()
+            .and_then(|id| papyrus_theme::family(id));
+        let text_font_family = if primary_math_text == Some("LXGW WenKai") {
+            if theme.body_font_family == "LXGW WenKai" {
+                "LXGW WenKai".to_owned()
+            } else {
+                "Microsoft YaHei".to_owned()
+            }
+        } else if snapshot.font_generation > 0
+            && snapshot
+                .roles
+                .body
+                .faces
+                .first()
+                .is_some_and(|id| id.starts_with("user."))
+        {
+            theme.body_font_family.clone()
+        } else {
+            "Microsoft YaHei".to_owned()
+        };
         Self {
-            window,
-            wenkai: theme.body_font_family == "LXGW WenKai",
+            text_font_family,
+            font_generation: snapshot.font_generation,
         }
     }
 }
 
-fn native_math_engine(wenkai: bool) -> &'static Mutex<rich_math::Engine> {
-    static ENGINE: OnceLock<Mutex<rich_math::Engine>> = OnceLock::new();
-    static WENKAI: OnceLock<Mutex<rich_math::Engine>> = OnceLock::new();
-    let engine = if wenkai { &WENKAI } else { &ENGINE };
-    engine.get_or_init(|| Mutex::new(rich_math::Engine::default()))
+/// Context passed into math layout/rendering. Carries the window text system,
+/// resolved theme snapshot (for `paint_key`, `font_generation`, `ink.math`,
+/// and `paper.background`), and active macro environment hash.
+#[derive(Clone, Copy)]
+pub(crate) struct MathContext<'a> {
+    pub(crate) window: &'a Window,
+    pub(crate) theme: &'a papyrus_theme::DocumentTheme,
+    pub(crate) snapshot: &'a papyrus_theme::ResolvedTheme,
+    pub(crate) target_bg: papyrus_theme::Color,
+    pub(crate) macro_env_hash: u64,
+}
+
+impl<'a> MathContext<'a> {
+    pub(crate) fn new(
+        window: &'a Window,
+        theme: &'a papyrus_theme::DocumentTheme,
+        snapshot: &'a papyrus_theme::ResolvedTheme,
+        macro_env_hash: u64,
+    ) -> Self {
+        Self {
+            window,
+            theme,
+            snapshot,
+            target_bg: snapshot.paper.background,
+            macro_env_hash,
+        }
+    }
+
+    pub(crate) fn with_target_bg(mut self, target_bg: papyrus_theme::Color) -> Self {
+        self.target_bg = target_bg;
+        self
+    }
+
+    pub(crate) fn font_key(&self) -> MathFontKey {
+        MathFontKey::resolve(self.theme, self.snapshot)
+    }
+
+    pub(crate) fn geometry_key(
+        &self,
+        source: &str,
+        display: bool,
+        effective_size_px: f32,
+    ) -> rich_math::MathGeometryKey {
+        let font_key = self.font_key();
+        let size_tenths = if effective_size_px.is_finite() && effective_size_px > 0.0 {
+            (effective_size_px * 10.0).round() as u32
+        } else {
+            0
+        };
+        rich_math::MathGeometryKey {
+            source: source.to_owned(),
+            macro_env_hash: self.macro_env_hash,
+            style: if display {
+                rich_math::Style::Display
+            } else {
+                rich_math::Style::Text
+            },
+            metrics_version: rich_math::MATH_METRICS_VERSION,
+            font_generation: font_key.font_generation,
+            text_font_family: font_key.text_font_family,
+            effective_size_tenths: size_tenths,
+        }
+    }
+
+    pub(crate) fn paint_key(
+        &self,
+        geometry: rich_math::MathGeometryKey,
+        default_ink: Rgba,
+    ) -> rich_math::MathPaintKey {
+        let scale_pct = (self.window.scale_factor().max(1.0) * 100.0).round() as u32;
+        rich_math::MathPaintKey {
+            geometry,
+            paint_hash: self.snapshot.paint_key,
+            default_ink_rgba: rgba_to_u8(default_ink),
+            target_bg_rgba: [
+                self.target_bg.r,
+                self.target_bg.g,
+                self.target_bg.b,
+                self.target_bg.a,
+            ],
+            color_space: rich_math::MathColorSpace::Srgb,
+            pixel_scale_pct: scale_pct,
+        }
+    }
+}
+
+type MathEngineBucketKey = (String, u64, u32);
+type MathEnginePool = Mutex<HashMap<MathEngineBucketKey, Arc<Mutex<rich_math::Engine>>>>;
+
+fn native_math_engine(font_key: &MathFontKey) -> Arc<Mutex<rich_math::Engine>> {
+    static POOL: OnceLock<MathEnginePool> = OnceLock::new();
+    let pool = POOL.get_or_init(|| Mutex::new(HashMap::new()));
+    let bucket_key = (
+        font_key.text_font_family.clone(),
+        font_key.font_generation,
+        rich_math::MATH_METRICS_VERSION,
+    );
+    let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(engine) = guard.get(&bucket_key) {
+        return Arc::clone(engine);
+    }
+    if guard.len() >= MAX_MATH_ENGINE_BUCKETS {
+        guard.clear();
+    }
+    let engine = Arc::new(Mutex::new(rich_math::Engine::default()));
+    guard.insert(bucket_key, Arc::clone(&engine));
+    engine
 }
 
 fn is_wide_fallback_char(ch: char) -> bool {
@@ -72,19 +253,40 @@ fn fallback_font_for(name: &str) -> gpui::Font {
     font
 }
 
-fn math_text_font(name: &str, wenkai: bool) -> gpui::Font {
-    if wenkai && !name.contains("Emoji") {
+fn math_text_font(name: &str, text_font_family: &str) -> gpui::Font {
+    if name.contains("Emoji") {
+        let mut font = gpui::font("Segoe UI Emoji");
+        font.fallbacks = Some(FontFallbacks::from_fonts(vec![
+            "Segoe UI Symbol".into(),
+            "Microsoft YaHei".into(),
+        ]));
+        return font;
+    }
+    if text_font_family == "LXGW WenKai" {
         let mut font = gpui::font("LXGW WenKai");
         font.fallbacks = Some(FontFallbacks::from_fonts(vec![
             "Microsoft YaHei".into(),
+            "SimSun".into(),
             "Segoe UI Symbol".into(),
             "Cambria Math".into(),
             "Segoe UI Emoji".into(),
         ]));
-        font
-    } else {
-        fallback_font_for(name)
+        // Vellum ships LXGW WenKai Regular only; never pick a different system Bold/Italic face.
+        return font;
     }
+    if !text_font_family.is_empty() && text_font_family != "Microsoft YaHei" {
+        let mut font = gpui::font(SharedString::from(text_font_family.to_owned()));
+        font.fallbacks = Some(FontFallbacks::from_fonts(vec![
+            "Microsoft YaHei".into(),
+            "Source Han Serif SC".into(),
+            "Segoe UI Symbol".into(),
+            "Segoe UI Emoji".into(),
+            "Cambria Math".into(),
+            "Times New Roman".into(),
+        ]));
+        return font;
+    }
+    fallback_font_for(name)
 }
 
 fn katex_font_for(name: &str) -> gpui::Font {
@@ -105,14 +307,21 @@ fn katex_font_for(name: &str) -> gpui::Font {
 /// Measure a non-KaTeX glyph (CJK, emoji, extended Unicode) in `em` units using
 /// GPUI's live DirectWrite text system, falling back to `papyrus-media`'s real
 /// system font metrics (for headless/test text systems) and safe width bounds.
-fn measure_fallback_glyph_em(w: &Window, ch: char, wenkai: bool) -> rich_math::GlyphMetrics {
+///
+/// The `gpui::black()` color in `TextRun` is measurement-only: `shaped` is never
+/// painted, and only advance width / ascent / descent are extracted.
+fn measure_fallback_glyph_em(
+    w: &Window,
+    ch: char,
+    text_font_family: &str,
+) -> rich_math::GlyphMetrics {
     const SAMPLE_PX: f32 = 64.0;
     let mut buf = [0u8; 4];
     let s = ch.encode_utf8(&mut buf);
     let text: SharedString = s.to_owned().into();
     let run = TextRun {
         len: text.len(),
-        font: math_text_font("CJK-Regular", wenkai),
+        font: math_text_font("CJK-Regular", text_font_family),
         color: gpui::black(),
         background_color: None,
         underline: None,
@@ -155,22 +364,27 @@ fn measure_fallback_glyph_em(w: &Window, ch: char, wenkai: bool) -> rich_math::G
 }
 
 /// Lay out a LaTeX formula with real CJK and non-KaTeX fallback glyph metrics.
+/// Returned `Scene` is color-independent geometry (carrying `foreground: bool`
+/// color provenance per item) and is shared across Light/Dark themes with the
+/// same [`MathFontKey`].
 pub(crate) fn layout_math_scene(
     source: &str,
     display: bool,
     w: &Window,
-    wenkai: bool,
+    font_key: &MathFontKey,
+    macro_env_hash: u64,
 ) -> Option<Arc<rich_math::Scene>> {
     let style = if display {
         rich_math::Style::Display
     } else {
         rich_math::Style::Text
     };
+    let engine_arc = native_math_engine(font_key);
     let initial = {
-        let mut engine = native_math_engine(wenkai)
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        engine.render(source, style).ok()?
+        let mut engine = engine_arc.lock().unwrap_or_else(|e| e.into_inner());
+        engine
+            .render_with_macro_env(source, macro_env_hash, style)
+            .ok()?
     };
     if initial.missing_metrics.is_empty() {
         return Some(initial);
@@ -180,17 +394,20 @@ pub(crate) fn layout_math_scene(
         .iter()
         .filter_map(|&cp| {
             let ch = char::from_u32(cp)?;
-            Some((ch, measure_fallback_glyph_em(w, ch, wenkai)))
+            Some((
+                ch,
+                measure_fallback_glyph_em(w, ch, &font_key.text_font_family),
+            ))
         })
         .collect();
     if measured.is_empty() {
         return Some(initial);
     }
-    let mut engine = native_math_engine(wenkai)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut engine = engine_arc.lock().unwrap_or_else(|e| e.into_inner());
     let _ = engine.set_metrics(measured);
-    engine.render(source, style).ok()
+    engine
+        .render_with_macro_env(source, macro_env_hash, style)
+        .ok()
 }
 
 #[derive(Clone)]
@@ -199,18 +416,24 @@ enum ResolvedGlyph {
     Outline(Arc<Vec<mathglyph::PathCommand>>),
 }
 
-type MathGlyphCache = Mutex<HashMap<(String, u32, bool, bool), Option<ResolvedGlyph>>>;
+type MathGlyphCache = Mutex<HashMap<(String, u32, bool, String, u64), Option<ResolvedGlyph>>>;
 
 fn resolve_math_glyph(
     font: &str,
     codepoint: u32,
     fallback: bool,
-    wenkai: bool,
+    font_key: &MathFontKey,
     window: &Window,
 ) -> Option<ResolvedGlyph> {
     static CACHE: OnceLock<MathGlyphCache> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = (font.to_owned(), codepoint, fallback, wenkai);
+    let key = (
+        font.to_owned(),
+        codepoint,
+        fallback,
+        font_key.text_font_family.clone(),
+        font_key.font_generation,
+    );
     if let Some(hit) = cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -227,11 +450,13 @@ fn resolve_math_glyph(
         {
             return mathglyph::katex_glyph_outline(font, codepoint).map(ResolvedGlyph::Outline);
         }
+        // `gpui::black()` is strictly a lookup placeholder: `line` is never painted;
+        // only `(font_id, glyph.id)` are extracted and tinted at paint time.
         let text: SharedString = ch.to_string().into();
         let run = TextRun {
             len: text.len(),
             font: if fallback {
-                math_text_font(font, wenkai)
+                math_text_font(font, &font_key.text_font_family)
             } else {
                 katex_font_for(font)
             },
@@ -253,22 +478,9 @@ fn resolve_math_glyph(
     resolved
 }
 
-fn scene_color(c: &rich_math::Color, ink: Rgba) -> Hsla {
-    if c.foreground {
-        let base: Hsla = ink.into();
-        Hsla {
-            a: base.a * c.rgba[3],
-            ..base
-        }
-    } else {
-        Rgba {
-            r: c.rgba[0],
-            g: c.rgba[1],
-            b: c.rgba[2],
-            a: c.rgba[3],
-        }
-        .into()
-    }
+pub(crate) fn scene_color(c: &rich_math::Color, ink: Rgba) -> Hsla {
+    let [r, g, b, a] = rich_math::resolve_math_color(c, [ink.r, ink.g, ink.b, ink.a]);
+    Rgba { r, g, b, a }.into()
 }
 
 fn paint_outline_commands(
@@ -340,7 +552,7 @@ pub(super) fn paint_math_scene(
     origin: Point<Pixels>,
     font_size: Pixels,
     ink: Rgba,
-    wenkai: bool,
+    font_key: &MathFontKey,
     window: &mut Window,
 ) {
     let fs = f32::from(font_size);
@@ -358,7 +570,7 @@ pub(super) fn paint_math_scene(
                 color,
             } => {
                 let tint = scene_color(color, ink);
-                match resolve_math_glyph(font, *codepoint, *fallback, wenkai, window) {
+                match resolve_math_glyph(font, *codepoint, *fallback, font_key, window) {
                     Some(ResolvedGlyph::Atlas(font_id, glyph_id)) => {
                         let _ = window.paint_glyph(
                             at(*x, *y),
@@ -450,21 +662,18 @@ pub(super) fn paint_math_scene(
 }
 
 fn cached_math_layout(
-    source: &str,
+    key: rich_math::MathGeometryKey,
     font_size: f32,
-    wenkai: bool,
     measure: impl Fn(&str, f32) -> f32,
 ) -> Option<Arc<math::MathLayout>> {
     static CACHE: OnceLock<Mutex<MathLayoutMap>> = OnceLock::new();
-    let size_key = (font_size * 10.0).round() as u32;
-    let key = (source.to_string(), size_key, wenkai);
     let mutex = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = mutex.lock()
         && let Some(hit) = guard.get(&key)
     {
         return Some(hit.clone());
     }
-    let computed = Arc::new(math::layout(source, font_size, measure)?);
+    let computed = Arc::new(math::layout(&key.source, font_size, measure)?);
     if let Ok(mut guard) = mutex.lock() {
         if guard.len() >= MAX_MATH_CACHE_ENTRIES {
             guard.clear();
@@ -472,6 +681,124 @@ fn cached_math_layout(
         guard.insert(key, computed.clone());
     }
     Some(computed)
+}
+
+#[derive(Clone)]
+enum PrecoloredFallbackItem {
+    Text {
+        shaped: Arc<ShapedLine>,
+        dx: f32,
+        dy: f32,
+        line_h: f32,
+    },
+    Delimiter {
+        glyph: super::delimiters::DelimiterGlyph,
+        dx: f32,
+        dy: f32,
+        width: Pixels,
+        height: Pixels,
+        stroke: Pixels,
+        color: Rgba,
+        fallback_shaped: Arc<ShapedLine>,
+        fallback_line_h: f32,
+    },
+    Rule {
+        dx: f32,
+        dy: f32,
+        width: f32,
+        height: f32,
+        color: Rgba,
+    },
+}
+
+struct PreparedFallbackMath {
+    width: f32,
+    height: f32,
+    items: Vec<PrecoloredFallbackItem>,
+}
+
+type FallbackPaintMap = HashMap<(rich_math::MathPaintKey, u32), Arc<PreparedFallbackMath>>;
+
+fn cached_fallback_paint(
+    paint_key: rich_math::MathPaintKey,
+    layout: &math::MathLayout,
+    max_width: f32,
+    font_size: f32,
+    color: Rgba,
+    w: &Window,
+) -> Arc<PreparedFallbackMath> {
+    static CACHE: OnceLock<Mutex<FallbackPaintMap>> = OnceLock::new();
+    let width_tenths = if max_width.is_finite() && max_width > 0.0 {
+        (max_width * 10.0).round() as u32
+    } else {
+        0
+    };
+    let cache_key = (paint_key, width_tenths);
+    let mutex = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = mutex.lock()
+        && let Some(hit) = guard.get(&cache_key)
+    {
+        return Arc::clone(hit);
+    }
+    let factor = (max_width / layout.width).min(1.);
+    let mut items = Vec::with_capacity(layout.draws.len());
+    for draw in &layout.draws {
+        match draw {
+            MathDraw::Text { text, x, y, size } => {
+                let shaped = Arc::new(shape(w, text, *size * factor, true, color));
+                let dx = *x * factor;
+                let dy = *y * factor;
+                let line_h = *size * factor * 1.2;
+                if let Some(glyph) = large_delimiter(text, *size, font_size) {
+                    let stroke = px((*size * factor * 0.075).max(1.0));
+                    items.push(PrecoloredFallbackItem::Delimiter {
+                        glyph,
+                        dx,
+                        dy,
+                        width: shaped.width,
+                        height: px(*size * factor),
+                        stroke,
+                        color,
+                        fallback_shaped: shaped,
+                        fallback_line_h: line_h,
+                    });
+                } else {
+                    items.push(PrecoloredFallbackItem::Text {
+                        shaped,
+                        dx,
+                        dy,
+                        line_h,
+                    });
+                }
+            }
+            MathDraw::Rule {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                items.push(PrecoloredFallbackItem::Rule {
+                    dx: *x * factor,
+                    dy: *y * factor,
+                    width: *width * factor,
+                    height: (*height * factor).max(1.),
+                    color,
+                });
+            }
+        }
+    }
+    let prepared = Arc::new(PreparedFallbackMath {
+        width: layout.width * factor,
+        height: layout.height * factor,
+        items,
+    });
+    if let Ok(mut guard) = mutex.lock() {
+        if guard.len() >= MAX_MATH_PAINT_CACHE_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(cache_key, Arc::clone(&prepared));
+    }
+    prepared
 }
 
 /// Diagnose a single LaTeX formula using `papyrus_media::math::diagnose_syntax`
@@ -601,7 +928,14 @@ fn native_formula(
     display: bool,
     context: MathContext<'_>,
 ) -> Option<Media> {
-    let scene = layout_math_scene(source, display, context.window, context.wenkai)?;
+    let font_key = context.font_key();
+    let scene = layout_math_scene(
+        source,
+        display,
+        context.window,
+        &font_key,
+        context.macro_env_hash,
+    )?;
     let scene_w = scene.width as f32;
     let scene_h = (scene.height + scene.depth) as f32;
     if !(scene_w > 0. && scene_h > 0. && scene_w.is_finite() && scene_h.is_finite())
@@ -618,13 +952,7 @@ fn native_formula(
         bounds: Bounds::new(origin, dims),
         source: span,
         hits: Vec::new(),
-        shapes: vec![Draw::MathScene(
-            scene,
-            origin,
-            px(fs),
-            color,
-            context.wenkai,
-        )],
+        shapes: vec![Draw::MathScene(scene, origin, px(fs), color, font_key)],
     })
 }
 
@@ -653,8 +981,10 @@ pub(crate) fn formula(
         return Some(media);
     }
     let w = context.window;
-    let layout = cached_math_layout(source, font_size, context.wenkai, |t, s| {
-        f32::from(shape(w, t, s, true, color).width)
+    let geom_key = context.geometry_key(source, true, font_size);
+    // Measurement-only placeholder black; geometry is strictly color-independent.
+    let layout = cached_math_layout(geom_key, font_size, |t, s| {
+        f32::from(shape(w, t, s, true, gpui::black().into()).width)
     })?;
     if !(layout.width > 0.
         && layout.height > 0.
@@ -666,32 +996,36 @@ pub(crate) fn formula(
     let factor = (width / layout.width).min(1.);
     let rendered_w = layout.width * factor;
     let center_x = ((width - rendered_w) * 0.5).max(0.);
-    formula_at(
+    formula_fallback_with_layout(
         source,
         span,
         point(origin.x + px(center_x), origin.y + px(10.)),
         width,
         font_size,
         color,
+        true,
         context,
+        &layout,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn formula_preview_card(
     source: &str,
     span: Range<u64>,
     origin: Point<Pixels>,
     width: f32,
     font_size: f32,
-    theme: &papyrus_theme::DocumentTheme,
-    w: &Window,
+    ink: Rgba,
+    context: MathContext<'_>,
 ) -> Option<Media> {
     if source.trim().is_empty() {
         return None;
     }
-    let ink = rgb(theme.text_primary.to_u32_rgb());
-    let bg = rgb(theme.popover_bg.to_u32_rgb());
-    let border = rgb(theme.border_color.to_u32_rgb());
+    let theme = context.theme;
+    let bg = theme_rgba(theme.popover_bg);
+    let border = theme_rgba(theme.border_color);
+    let card_ctx = context.with_target_bg(theme.popover_bg);
     let pad_x = (font_size * 0.85).max(8.);
     let pad_y = (font_size * 0.6).max(6.);
     let inner_max_w = (width - pad_x * 2.).max(64.);
@@ -702,7 +1036,7 @@ pub(crate) fn formula_preview_card(
         inner_max_w,
         font_size,
         ink,
-        MathContext::new(w, theme),
+        card_ctx,
     )?;
     let min_w = (100. * (font_size / 16.)).clamp(80., width.max(80.));
     let card_w = (f32::from(inner.bounds.size.width) + pad_x * 2.).clamp(min_w, width.max(min_w));
@@ -717,7 +1051,7 @@ pub(crate) fn formula_preview_card(
         inner_max_w,
         font_size,
         ink,
-        MathContext::new(w, theme),
+        card_ctx,
     )?;
     let mut shapes = vec![
         Draw::Rect(card_bounds, border),
@@ -757,8 +1091,10 @@ pub(crate) fn formula_at(
         return Some(media);
     }
     let w = context.window;
-    let layout = cached_math_layout(source, font_size, context.wenkai, |t, s| {
-        f32::from(shape(w, t, s, true, color).width)
+    let geom_key = context.geometry_key(source, false, font_size);
+    // Measurement-only placeholder black; geometry is strictly color-independent.
+    let layout = cached_math_layout(geom_key, font_size, |t, s| {
+        f32::from(shape(w, t, s, true, gpui::black().into()).width)
     })?;
     if !(layout.width > 0.
         && layout.height > 0.
@@ -767,48 +1103,77 @@ pub(crate) fn formula_at(
     {
         return None;
     }
-    let factor = (width / layout.width).min(1.);
-    let bounds = Bounds::new(
-        origin,
-        size(px(layout.width * factor), px(layout.height * factor)),
-    );
-    let mut shapes = vec![];
-    for draw in &layout.draws {
-        match draw {
-            MathDraw::Text { text, x, y, size } => {
-                let x = *x;
-                let y = *y;
-                let size = *size;
-                let at = point_at(origin, factor, x, y);
-                if let Some(glyph) = large_delimiter(text, size, font_size) {
-                    let shaped = shape(w, text, size * factor, true, color);
-                    let stroke = px((size * factor * 0.075).max(1.0));
-                    let path = delimiter_path(glyph, at, shaped.width, px(size * factor), stroke);
-                    if let Some(path) = path {
-                        shapes.push(Draw::Path(path, color));
-                    } else {
-                        shapes.push(Draw::Text(Box::new(shaped), at, px(size * factor * 1.2)));
-                    }
+    formula_fallback_with_layout(
+        source, span, origin, width, font_size, color, false, context, &layout,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn formula_fallback_with_layout(
+    source: &str,
+    span: Range<u64>,
+    origin: Point<Pixels>,
+    width: f32,
+    font_size: f32,
+    color: Rgba,
+    display: bool,
+    context: MathContext<'_>,
+    layout: &math::MathLayout,
+) -> Option<Media> {
+    let geom_key = context.geometry_key(source, display, font_size);
+    let paint_key = context.paint_key(geom_key, color);
+    let prepared =
+        cached_fallback_paint(paint_key, layout, width, font_size, color, context.window);
+    let bounds = Bounds::new(origin, size(px(prepared.width), px(prepared.height)));
+    let mut shapes = Vec::with_capacity(prepared.items.len());
+    for item in &prepared.items {
+        match item {
+            PrecoloredFallbackItem::Text {
+                shaped,
+                dx,
+                dy,
+                line_h,
+            } => {
+                shapes.push(Draw::SharedText(
+                    Arc::clone(shaped),
+                    origin + point(px(*dx), px(*dy)),
+                    px(*line_h),
+                ));
+            }
+            PrecoloredFallbackItem::Delimiter {
+                glyph,
+                dx,
+                dy,
+                width: w_px,
+                height: h_px,
+                stroke,
+                color,
+                fallback_shaped,
+                fallback_line_h,
+            } => {
+                let at = origin + point(px(*dx), px(*dy));
+                if let Some(path) = delimiter_path(*glyph, at, *w_px, *h_px, *stroke) {
+                    shapes.push(Draw::Path(path, *color));
                 } else {
-                    shapes.push(Draw::Text(
-                        Box::new(shape(w, text, size * factor, true, color)),
+                    shapes.push(Draw::SharedText(
+                        Arc::clone(fallback_shaped),
                         at,
-                        px(size * factor * 1.2),
+                        px(*fallback_line_h),
                     ));
                 }
             }
-            MathDraw::Rule {
-                x,
-                y,
-                width,
-                height,
-            } => shapes.push(Draw::Rect(
-                Bounds::new(
-                    point_at(origin, factor, *x, *y),
-                    size(px(*width * factor), px((*height * factor).max(1.))),
-                ),
+            PrecoloredFallbackItem::Rule {
+                dx,
+                dy,
+                width: w_px,
+                height: h_px,
                 color,
-            )),
+            } => {
+                shapes.push(Draw::Rect(
+                    Bounds::new(origin + point(px(*dx), px(*dy)), size(px(*w_px), px(*h_px))),
+                    *color,
+                ));
+            }
         }
     }
     Some(Media {
@@ -822,17 +1187,33 @@ pub(crate) fn formula_at(
 #[cfg(test)]
 mod tests {
     use papyrus_core::Document;
+    use std::sync::Arc;
 
     #[gpui::test]
     fn live_math_preview_measures_cjk_and_non_katex_fallback_glyphs(cx: &mut gpui::TestAppContext) {
         let cx = cx.add_empty_window();
         cx.update(|w, _| {
-            assert!(!std::ptr::eq(super::native_math_engine(false),super::native_math_engine(true)));
-            let body=super::math_text_font("CJK-Regular",true);
-            assert_eq!(body.family.as_ref(),"LXGW WenKai");
-            assert_ne!(super::math_text_font("Emoji",true).family,body.family);
-            let short = super::layout_math_scene(r"\text{一}", true, w,false).expect("short cjk");
-            let long = super::layout_math_scene(r"\text{一二三四五}", true, w,false).expect("long cjk");
+            let yahei = super::MathFontKey {
+                text_font_family: "Microsoft YaHei".to_owned(),
+                font_generation: 0,
+            };
+            let wenkai = super::MathFontKey {
+                text_font_family: "LXGW WenKai".to_owned(),
+                font_generation: 0,
+            };
+            assert!(!Arc::ptr_eq(
+                &super::native_math_engine(&yahei),
+                &super::native_math_engine(&wenkai)
+            ));
+            let body = super::math_text_font("CJK-Regular", "LXGW WenKai");
+            assert_eq!(body.family.as_ref(), "LXGW WenKai");
+            assert_ne!(
+                super::math_text_font("Emoji", "LXGW WenKai").family,
+                body.family
+            );
+            let short = super::layout_math_scene(r"\text{一}", true, w, &yahei, 0).expect("short cjk");
+            let long =
+                super::layout_math_scene(r"\text{一二三四五}", true, w, &yahei, 0).expect("long cjk");
             assert!(
                 short.missing_metrics.is_empty(),
                 "fallback metrics must be registered for short CJK: {:?}",
@@ -852,7 +1233,9 @@ mod tests {
             let mixed = super::layout_math_scene(
                 r"\frac{\text{位移}}{\text{时间}} = \text{速度} \cdot \textcolor{red}{v}",
                 true,
-                w,true,
+                w,
+                &wenkai,
+                0,
             )
             .expect("mixed cjk formula");
             assert!(mixed.missing_metrics.is_empty());
@@ -953,6 +1336,340 @@ mod tests {
                     "expected zero diagnostics, got: {diags:?}"
                 );
             });
+        });
+    }
+
+    fn vellum_snapshot(dark: bool) -> Arc<papyrus_theme::ResolvedTheme> {
+        let catalog = papyrus_theme::Catalog::scan(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes"),
+            None,
+            |p| std::fs::File::open(p),
+        )
+        .unwrap();
+        catalog.choose(
+            "Vellum",
+            papyrus_theme::Preference {
+                dark,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[gpui::test]
+    fn math_roles_use_ink_math_for_display_and_text_role_for_inline(cx: &mut gpui::TestAppContext) {
+        use gpui::{AppContext, Bounds, point, px, size};
+        let md = concat!(
+            "# 标题公式 $x^2$\n\n",
+            "正文公式 $a + \\textcolor{red}{b} + c$ 与 [链接公式 $y^2$](https://example.com)。\n\n",
+            "$$\n",
+            "\\begin{pmatrix}\n",
+            "\\frac{a_{i^2}}{\\sqrt{1+\\frac{x}{y}}} & \\int_0^1 x^2\\,dx \\\\\n",
+            "\\left(\\sum_{k=1}^n k\\right) & \\textcolor{black}{z}\n",
+            "\\end{pmatrix}\n",
+            "$$\n\n",
+            "化学式 $\\ce{CO2}$ 与中文 $\\text{中文说明}+z$。\n",
+        );
+        let cx = cx.add_empty_window();
+        cx.update(|w, cx| {
+            let editor = cx.new(|cx| crate::Editor::new(Document::new(md), cx));
+            // Create a Vellum Light snapshot with a distinct `ink.math` color so we prove
+            // display formulas read `snapshot.ink.math` rather than `text_primary`.
+            let mut custom = (*vellum_snapshot(false)).clone();
+            let distinct_math = papyrus_theme::Color::rgb(0x12, 0x66, 0x4F);
+            custom.ink.math = distinct_math;
+            let custom = Arc::new(custom);
+            let faces = crate::DocumentFonts {
+                body: true,
+                code: true,
+                italic: true,
+                bold: true,
+                coverage: Arc::new(Vec::new()),
+            };
+            editor.update(cx, |e, cx| {
+                e.install_snapshot(custom.clone(), faces.clone(), cx);
+                // Put caret at EOF so every formula renders in preview mode.
+                let end = e.document.len();
+                e.move_to(end, false, w, cx);
+                e.request_parse(w, cx);
+                let bounds = Bounds::new(point(px(0.), px(0.)), size(px(900.), px(1200.)));
+                let state = e.layout_surface(bounds, w, cx);
+                let math_scenes: Vec<_> = state
+                    .media
+                    .iter()
+                    .filter_map(|m| {
+                        m.shapes.iter().find_map(|d| match d {
+                            crate::rich_media::Draw::MathScene(scene, _, _, ink, font_key) => {
+                                Some((m.source.clone(), Arc::clone(scene), *ink, font_key.clone()))
+                            }
+                            _ => None,
+                        })
+                    })
+                    .collect();
+                assert!(
+                    math_scenes.len() >= 6,
+                    "expected heading, body, link, display matrix, mhchem, and CJK math scenes, got {}",
+                    math_scenes.len()
+                );
+
+                let heading_offset = md.find("$x^2$").unwrap() as u64;
+                let body_offset = md.find("$a +").unwrap() as u64;
+                let link_offset = md.find("$y^2$").unwrap() as u64;
+                let display_offset = md.find("$$\n\\begin{pmatrix}").unwrap() as u64;
+
+                let ink_of = |offset: u64| {
+                    math_scenes
+                        .iter()
+                        .find(|(span, _, _, _)| span.start == offset)
+                        .map(|(_, _, ink, _)| *ink)
+                        .unwrap_or_else(|| panic!("missing math scene at offset {offset}"))
+                };
+
+                let close = |a: gpui::Rgba, b: gpui::Rgba| {
+                    (a.r - b.r).abs() < 0.02
+                        && (a.g - b.g).abs() < 0.02
+                        && (a.b - b.b).abs() < 0.02
+                };
+                assert!(
+                    close(ink_of(heading_offset), super::theme_rgba(custom.ink.heading)),
+                    "inline math in heading must follow heading ink role"
+                );
+                assert!(
+                    close(ink_of(body_offset), super::theme_rgba(custom.ink.body)),
+                    "inline math in paragraph must follow body ink role"
+                );
+                assert!(
+                    close(ink_of(link_offset), super::theme_rgba(custom.ink.link)),
+                    "inline math in link must follow link ink role"
+                );
+                assert!(
+                    close(ink_of(display_offset), super::theme_rgba(distinct_math)),
+                    "display block formula must follow snapshot.ink.math"
+                );
+
+                // Verify explicit black inside the display matrix stays black even under dark ink.
+                let (_, matrix_scene, _, _) = math_scenes
+                    .iter()
+                    .find(|(span, _, _, _)| span.start == display_offset)
+                    .unwrap();
+                let dark_ink = super::theme_rgba(vellum_snapshot(true).ink.math);
+                assert!(matrix_scene.items.iter().any(|item| matches!(
+                    item,
+                    papyrus_media::math::Item::Glyph { codepoint, color, .. }
+                        if *codepoint == 'z' as u32
+                            && !color.foreground
+                            && gpui::Rgba::from(super::scene_color(color, dark_ink)).r < 0.01
+                            && gpui::Rgba::from(super::scene_color(color, dark_ink)).g < 0.01
+                            && gpui::Rgba::from(super::scene_color(color, dark_ink)).b < 0.01
+                )));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn math_light_dark_light_toggle_reuses_geometry_and_isolates_concurrent_windows(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{Bounds, point, px, size};
+        let md = concat!(
+            "行内 $a + \\textcolor{red}{b} + \\textcolor{#0000ff80}{c}$ 与 $\\text{中文说明}+z$。\n\n",
+            "$$\\sqrt{1+\\frac{x}{y}} + \\textcolor{black}{z} + \\ce{H2O}$$\n\n",
+            "尾段正文。\n",
+        );
+        let light_snap = vellum_snapshot(false);
+        let dark_snap = vellum_snapshot(true);
+        let github_snap = crate::test_theme(papyrus_theme::ThemeId::Github);
+        let wenkai_faces = crate::DocumentFonts {
+            body: true,
+            code: true,
+            italic: true,
+            bold: true,
+            coverage: Arc::new(Vec::new()),
+        };
+
+        let win_size = size(px(860.), px(700.));
+        let win_a = cx.open_window(win_size, |w, cx| {
+            let mut e = crate::Editor::new(Document::new(md), cx);
+            e.install_snapshot(light_snap.clone(), wenkai_faces.clone(), cx);
+            let end = e.document.len();
+            e.move_to(end, false, w, cx);
+            e.request_parse(w, cx);
+            e
+        });
+        let win_b = cx.open_window(win_size, |w, cx| {
+            let mut e = crate::Editor::new(Document::new(md), cx);
+            e.install_snapshot(dark_snap.clone(), wenkai_faces.clone(), cx);
+            let end = e.document.len();
+            e.move_to(end, false, w, cx);
+            e.request_parse(w, cx);
+            e
+        });
+        let win_c = cx.open_window(win_size, |w, cx| {
+            let mut e = crate::Editor::new(Document::new(md), cx);
+            e.install_snapshot(github_snap.clone(), crate::DocumentFonts::default(), cx);
+            let end = e.document.len();
+            e.move_to(end, false, w, cx);
+            e.request_parse(w, cx);
+            e
+        });
+
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(860.), px(700.)));
+        let extract_display = |state: &crate::SurfacePaint| {
+            let display_offset = md.find("$$\\sqrt").unwrap() as u64;
+            state
+                .media
+                .iter()
+                .find(|m| m.source.start == display_offset)
+                .and_then(|m| {
+                    m.shapes.iter().find_map(|d| match d {
+                        crate::rich_media::Draw::MathScene(scene, _, _, ink, font_key) => {
+                            Some((Arc::clone(scene), *ink, font_key.clone()))
+                        }
+                        _ => None,
+                    })
+                })
+                .expect("display math scene")
+        };
+
+        // Render Window A (Vellum Light), Window B (Vellum Dark), Window C (GitHub Light) concurrently.
+        let (scene_a_light, ink_a_light, fk_a) = win_a
+            .update(cx, |e, w, cx| {
+                extract_display(&e.layout_surface(bounds, w, cx))
+            })
+            .unwrap();
+        let (scene_b_dark, ink_b_dark, fk_b) = win_b
+            .update(cx, |e, w, cx| {
+                extract_display(&e.layout_surface(bounds, w, cx))
+            })
+            .unwrap();
+        let (scene_c_gh, ink_c_gh, fk_c) = win_c
+            .update(cx, |e, w, cx| {
+                extract_display(&e.layout_surface(bounds, w, cx))
+            })
+            .unwrap();
+
+        // Vellum Light & Dark share identical color-independent Scene geometry,
+        // while painting with their own theme's `ink.math`.
+        assert!(Arc::ptr_eq(&scene_a_light, &scene_b_dark));
+        assert_eq!(fk_a, fk_b);
+        assert_eq!(fk_a.text_font_family, "LXGW WenKai");
+        assert_ne!(fk_a.text_font_family, fk_c.text_font_family);
+        assert!(!Arc::ptr_eq(&scene_a_light, &scene_c_gh));
+
+        assert_eq!(ink_a_light, super::theme_rgba(light_snap.ink.math));
+        assert_eq!(ink_b_dark, super::theme_rgba(dark_snap.ink.math));
+        assert_eq!(ink_c_gh, super::theme_rgba(github_snap.ink.math));
+        assert_ne!(ink_a_light, ink_b_dark);
+
+        // Toggle Window A: Light -> Dark -> Light and confirm exact color roundtrip + geometry reuse,
+        // while Window B remains strictly Dark.
+        let (scene_a_dark, ink_a_dark, _) = win_a
+            .update(cx, |e, w, cx| {
+                e.install_snapshot(dark_snap.clone(), wenkai_faces.clone(), cx);
+                extract_display(&e.layout_surface(bounds, w, cx))
+            })
+            .unwrap();
+        assert!(Arc::ptr_eq(&scene_a_light, &scene_a_dark));
+        assert_eq!(ink_a_dark, super::theme_rgba(dark_snap.ink.math));
+
+        let (scene_a_light2, ink_a_light2, _) = win_a
+            .update(cx, |e, w, cx| {
+                e.install_snapshot(light_snap.clone(), wenkai_faces.clone(), cx);
+                extract_display(&e.layout_surface(bounds, w, cx))
+            })
+            .unwrap();
+        assert!(Arc::ptr_eq(&scene_a_light, &scene_a_light2));
+        assert_eq!(ink_a_light2, ink_a_light);
+
+        let (_, ink_b_still_dark, _) = win_b
+            .update(cx, |e, w, cx| {
+                extract_display(&e.layout_surface(bounds, w, cx))
+            })
+            .unwrap();
+        assert_eq!(ink_b_still_dark, super::theme_rgba(dark_snap.ink.math));
+    }
+
+    #[gpui::test]
+    fn math_geometry_and_paint_cache_keys_separate_themes_and_preserve_reuse(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let light_snap = vellum_snapshot(false);
+        let dark_snap = vellum_snapshot(true);
+        let mut gen2_snap = (*light_snap).clone();
+        gen2_snap.font_generation = 2;
+        let gen2_snap = Arc::new(gen2_snap);
+        let mut light_doc = light_snap.document.clone();
+        let mut dark_doc = dark_snap.document.clone();
+        let faces = crate::DocumentFonts {
+            body: true,
+            code: true,
+            italic: true,
+            bold: true,
+            coverage: Arc::new(Vec::new()),
+        };
+        faces.apply(&mut light_doc);
+        faces.apply(&mut dark_doc);
+
+        let win = cx.add_empty_window();
+        win.update(|w, _| {
+            let ctx_light = super::MathContext::new(w, &light_doc, &light_snap, 0);
+            let ctx_dark = super::MathContext::new(w, &dark_doc, &dark_snap, 0);
+            let ctx_macro = super::MathContext::new(w, &light_doc, &light_snap, 0x1234_5678);
+            let ctx_gen2 = super::MathContext::new(w, &light_doc, &gen2_snap, 0);
+
+            let g_light = ctx_light.geometry_key("x^2", true, 17.0);
+            let g_dark = ctx_dark.geometry_key("x^2", true, 17.0);
+            let g_inline = ctx_light.geometry_key("x^2", false, 17.0);
+            let g_size = ctx_light.geometry_key("x^2", true, 21.25);
+            let g_macro = ctx_macro.geometry_key("x^2", true, 17.0);
+            let g_gen2 = ctx_gen2.geometry_key("x^2", true, 17.0);
+
+            // Geometry key is identical across Light/Dark with matching fonts & metrics.
+            assert_eq!(g_light, g_dark);
+            // Geometry key changes with inline/display, size, macro env, or font generation.
+            assert_ne!(g_light, g_inline);
+            assert_ne!(g_light, g_size);
+            assert_ne!(g_light, g_macro);
+            assert_ne!(g_light, g_gen2);
+
+            // Paint key separates Light vs Dark, distinct ink roles, and distinct target backgrounds.
+            let p_light =
+                ctx_light.paint_key(g_light.clone(), super::theme_rgba(light_snap.ink.math));
+            let p_dark = ctx_dark.paint_key(g_dark.clone(), super::theme_rgba(dark_snap.ink.math));
+            let p_heading =
+                ctx_light.paint_key(g_light.clone(), super::theme_rgba(light_snap.ink.heading));
+            let p_popover = ctx_light
+                .with_target_bg(light_doc.popover_bg)
+                .paint_key(g_light.clone(), super::theme_rgba(light_snap.ink.math));
+            assert_ne!(p_light, p_dark);
+            assert_ne!(p_light, p_heading);
+            assert_ne!(p_light, p_popover);
+
+            // Fallback layout shares geometry across Light/Dark while isolating pre-colored draws.
+            let fallback_layout_light =
+                super::cached_math_layout(g_light, 17.0, |t, s| t.len() as f32 * s * 0.5)
+                    .expect("fallback layout");
+            let fallback_layout_dark =
+                super::cached_math_layout(g_dark, 17.0, |t, s| t.len() as f32 * s * 0.5)
+                    .expect("fallback layout");
+            assert!(Arc::ptr_eq(&fallback_layout_light, &fallback_layout_dark));
+
+            let paint_light = super::cached_fallback_paint(
+                p_light,
+                &fallback_layout_light,
+                400.0,
+                17.0,
+                super::theme_rgba(light_snap.ink.math),
+                w,
+            );
+            let paint_dark = super::cached_fallback_paint(
+                p_dark,
+                &fallback_layout_dark,
+                400.0,
+                17.0,
+                super::theme_rgba(dark_snap.ink.math),
+                w,
+            );
+            assert!(!Arc::ptr_eq(&paint_light, &paint_dark));
         });
     }
 }

@@ -163,6 +163,8 @@ impl Editor {
         } else {
             Vec::new()
         };
+        let macro_env_hash =
+            rich_media::macro_env_hash(self.parsed.as_ref().map(|(_, p, _)| p.as_ref()));
         for (c, range) in table.rows[r].iter().enumerate() {
             let editing = composing.is_some_and(|ime| {
                 range.start <= ime.original.start && ime.original.end <= range.end
@@ -225,6 +227,8 @@ impl Editor {
                         false,
                         cell_width,
                         &theme,
+                        &self.snapshot,
+                        macro_env_hash,
                         w,
                     )
                 } else {
@@ -255,6 +259,8 @@ impl Editor {
                 layout.wrap(
                     line,
                     &theme,
+                    &self.snapshot,
+                    macro_env_hash,
                     w,
                     state,
                     &inline,

@@ -488,6 +488,9 @@ fn theme_case(case: String, index: papyrus_theme::Catalog, safe: bool) {
         std::env::var_os("PAPYRUS_CONFIG_DIR").is_some()
             && std::env::var_os("PAPYRUS_DATA_DIR").is_some()
     );
+    if case == "math" {
+        return math_case(index, safe);
+    }
     let prefs = if safe {
         Default::default()
     } else {
@@ -724,6 +727,161 @@ fn theme_case(case: String, index: papyrus_theme::Catalog, safe: bool) {
             });
             view
         }).unwrap();
+        cx.activate(true);
+    });
+}
+
+fn math_case(index: papyrus_theme::Catalog, safe: bool) {
+    assert!(
+        std::env::var_os("PAPYRUS_CONFIG_DIR").is_some()
+            && std::env::var_os("PAPYRUS_DATA_DIR").is_some()
+    );
+    let shot_dir = std::env::var_os("PAPYRUS_SHOT_DIR").map(std::path::PathBuf::from);
+    let sample = concat!(
+        "M4a 公式默认墨色、显式颜色与多窗隔离验收\n\n",
+        "# 标题公式 · $E = mc^2$\n\n",
+        "行内默认 $a + b$、嵌套色 $a + {\\color{red} b + {\\color{blue} c} + d} + e$、透明 $\\textcolor{#0000ff80}{\\alpha} + \\beta$ 与 [链接公式 $f(x)$](#记录)。\n\n",
+        "中文说明 $\\text{中文说明} + z$，化学式 $\\ce{2H2 + O2 -> 2H2O}$ 与 $\\textcolor{red}{\\ce{CO2}} + \\ce{H2O}$。\n\n",
+        "$$\n",
+        "\\begin{pmatrix}\n",
+        "\\frac{a_{i^2}}{\\sqrt{1+\\frac{x}{y}}} & \\int_0^1 x^2\\,dx \\\\\n",
+        "\\left(\\sum_{k=1}^n k\\right) & \\textcolor{black}{z}\n",
+        "\\end{pmatrix}\n",
+        "$$\n\n",
+        "$$x \\mapsfrom y \\quad \\reflectbox{A} \\quad \\textcolor{red}{\\reflectbox{R}} \\quad \\mathreflectbox{\\textcolor{black}{k} + m}$$\n",
+    );
+    let prefs = AppSettings::default();
+    gpui_platform::application().run(move |cx| {
+        papyrus_editor::bind_keys(cx);
+        theme_catalog::install(index, &prefs, cx);
+        let left_opts = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                gpui::point(px(30.), px(40.)),
+                gpui::size(px(740.), px(720.)),
+            ))),
+            ..WindowOptions::default()
+        };
+        let right_opts = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                gpui::point(px(790.), px(40.)),
+                gpui::size(px(740.), px(720.)),
+            ))),
+            ..WindowOptions::default()
+        };
+        let peer = cx
+            .open_window(right_opts, move |w, cx| {
+                let view = cx.new(|c| Papyrus::new(w, c, None, safe));
+                view.update(cx, |app, c| {
+                    app.editor.update(c, |e, c| {
+                        e.replace_document(Document::new(sample), w, c);
+                        e.set_preview(true, c);
+                        e.probe_adjust("clear", c);
+                    });
+                    app.preview_snapshot_variant("Vellum", true, c);
+                    app.request_fonts(true, c);
+                });
+                view
+            })
+            .unwrap();
+        cx.open_window(left_opts, move |w, cx| {
+            let view = cx.new(|c| Papyrus::new(w, c, None, safe));
+            view.update(cx, |app, c| {
+                app.editor.update(c, |e, c| {
+                    e.replace_document(Document::new(sample), w, c);
+                    e.set_preview(true, c);
+                    e.probe_adjust("clear", c);
+                });
+                app.preview_snapshot_variant("Vellum", false, c);
+                app.request_fonts(true, c);
+                c.spawn_in(w, async move |weak, cx| {
+                    for _ in 0..300 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(30))
+                            .await;
+                        let ready = cx
+                            .update(|_, c| {
+                                let left_ok = weak
+                                    .update(c, |app, _| !app.font_request.pending)
+                                    .unwrap_or(true);
+                                let right_ok = peer
+                                    .read(c)
+                                    .map(|app| !app.font_request.pending)
+                                    .unwrap_or(true);
+                                left_ok && right_ok
+                            })
+                            .unwrap_or(true);
+                        if ready {
+                            break;
+                        }
+                    }
+                    let stages: [(&str, &str, bool, &str, bool); 4] = [
+                        ("m4a-light", "Vellum", false, "Vellum", true),
+                        ("m4a-dark", "Vellum", true, "Vellum", true),
+                        ("m4a-dual-light-dark", "Vellum", false, "Vellum", true),
+                        ("m4a-dual-dark-github", "Vellum", true, "github", false),
+                    ];
+                    for (tag, l_id, l_dark, r_id, r_dark) in stages {
+                        cx.update(|_w, c| {
+                            weak.update(c, |app, c| {
+                                app.preview_snapshot_variant(l_id, l_dark, c);
+                                app.editor.update(c, |e, c| {
+                                    e.probe_adjust("clear", c);
+                                });
+                            })
+                            .unwrap();
+                            peer.update(c, |app, _pw, c| {
+                                app.preview_snapshot_variant(r_id, r_dark, c);
+                                app.editor.update(c, |e, c| {
+                                    e.probe_adjust("clear", c);
+                                });
+                            })
+                            .unwrap();
+                        })
+                        .unwrap();
+                        cx.background_executor()
+                            .timer(Duration::from_millis(600))
+                            .await;
+                        cx.update(|w, c| {
+                            let l_snap = weak.update(c, |app, _| app.active_theme.clone()).unwrap();
+                            let r_snap = peer.read(c).unwrap().active_theme.clone();
+                            assert_eq!(l_snap.id, l_id);
+                            assert_eq!(l_snap.is_dark, l_dark);
+                            assert_eq!(r_snap.id, r_id);
+                            assert_eq!(r_snap.is_dark, r_dark);
+                            eprintln!(
+                                "MATH_SHOT {tag} left={}/{} right={}/{} scale={}",
+                                l_snap.id,
+                                if l_snap.is_dark { "dark" } else { "light" },
+                                r_snap.id,
+                                if r_snap.is_dark { "dark" } else { "light" },
+                                w.scale_factor()
+                            );
+                            if let Some(dir) = &shot_dir {
+                                let _ = fs::write(dir.join(format!("{tag}.ready")), "1");
+                            }
+                        })
+                        .unwrap();
+                        // Wait for external screenshot helper (if present) to consume the marker.
+                        if let Some(dir) = &shot_dir {
+                            let done = dir.join(format!("{tag}.done"));
+                            for _ in 0..80 {
+                                if done.exists() {
+                                    break;
+                                }
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(50))
+                                    .await;
+                            }
+                        }
+                    }
+                    eprintln!("THEME_PASS math");
+                    cx.update(|_, c| c.quit()).unwrap();
+                })
+                .detach();
+            });
+            view
+        })
+        .unwrap();
         cx.activate(true);
     });
 }

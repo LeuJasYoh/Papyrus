@@ -20,7 +20,10 @@ use ratex_types::{
 };
 use resvg::usvg::{self, tiny_skia_path::PathSegment};
 
-use super::{Color, Command, Error, Item, MAX_ITEMS};
+use super::{
+    ALT_PROBE_COLOR, Color, Command, Error, Item, MAX_ITEMS, item_color,
+    resolve_display_list_colors, resolve_math_color,
+};
 
 /// Maximum number of `\reflectbox` / `\mathreflectbox` instances per formula.
 const MAX_REFLECT_BOXES: usize = 32;
@@ -46,8 +49,10 @@ pub(crate) struct ReflectAnchor {
     pub(crate) x: f64,
     /// Baseline y-coordinate in RaTeX display-list space (`rect.y + rect.height`).
     pub(crate) baseline_y: f64,
-    /// Local math scale factor recovered from the 1em-tall sentinel rule.
+    /// Local math scale factor recovered from the 0.5em-tall sentinel rule.
     pub(crate) scale: f64,
+    /// Active enclosing color captured by the adjacent uncolored carrier rule.
+    pub(crate) inherited_color: RaColor,
 }
 
 const MAPSFROM_EXPANSION: &str = r"\mathrel{\leftarrow\mkern-3.5mu\rule[0.05em]{0.045em}{0.42em}}";
@@ -111,10 +116,12 @@ pub(crate) fn preprocess(source: &str) -> Result<PreparedFormula, Error> {
                         id,
                         inner_latex: inner_latex.clone(),
                     });
-                    // Sentinel rule of width 0.001em and height 0.5em records exact (x, baseline, scale)
-                    // without inflating formula ascent, while `\phantom{...}` reserves exact box metrics.
+                    // Sentinel rule (0.001em x 0.5em) records exact (x, baseline, scale),
+                    // followed by an uncolored carrier rule (0.001em x 0.001em) that captures
+                    // the active enclosing `\color` / `\textcolor` scope without guessing RGB.
+                    // `\phantom{...}` reserves exact outer box metrics.
                     out.push_str(&format!(
-                        r"\rlap{{\textcolor{{#01fe{id:02x}}}{{\rule{{0.001em}}{{0.5em}}}}}}\phantom{{{inner_latex}}}"
+                        r"\rlap{{\textcolor{{#01fe{id:02x}}}{{\rule{{0.001em}}{{0.5em}}}}\rule{{0.001em}}{{0.001em}}}}\phantom{{{inner_latex}}}"
                     ));
                     i = next_i;
                     continue;
@@ -228,65 +235,89 @@ fn match_sentinel_color(c: RaColor, max_id: usize) -> Option<u8> {
     }
 }
 
-/// Remove sentinel rules (`DisplayItem::Line` or `DisplayItem::Rect`) from `list`
-/// and return their recovered anchors.
+fn is_carrier_rule(item: &DisplayItem) -> bool {
+    match *item {
+        DisplayItem::Line {
+            width, thickness, ..
+        } => width <= 0.005 && thickness <= 0.005,
+        DisplayItem::Rect { width, height, .. } => width <= 0.005 && height <= 0.005,
+        _ => false,
+    }
+}
+
+/// Remove sentinel rules (`DisplayItem::Line` or `DisplayItem::Rect`) and their
+/// adjacent color-carrier rules from `list` and return their recovered anchors.
 pub(crate) fn extract_anchors(list: &mut DisplayList, max_id: usize) -> Vec<ReflectAnchor> {
     if max_id == 0 {
         return Vec::new();
     }
+    let items = std::mem::take(&mut list.items);
+    let mut kept = Vec::with_capacity(items.len());
     let mut anchors = Vec::new();
-    list.items.retain(|item| match *item {
-        DisplayItem::Line {
-            x,
-            y,
-            thickness,
-            color,
-            ..
-        } if match_sentinel_color(color, max_id).is_some() => {
-            let id = match_sentinel_color(color, max_id).unwrap();
-            let scale = if thickness.is_finite() && thickness > 0.02 {
-                thickness * 2.0
+    let mut i = 0usize;
+    while i < items.len() {
+        let sentinel = match items[i] {
+            DisplayItem::Line {
+                x,
+                y,
+                thickness,
+                color,
+                ..
+            } => match_sentinel_color(color, max_id).map(|id| {
+                let scale = if thickness.is_finite() && thickness > 0.02 {
+                    thickness * 2.0
+                } else {
+                    1.0
+                };
+                (id, x, y + thickness * 0.5, scale)
+            }),
+            DisplayItem::Rect {
+                x,
+                y,
+                height,
+                color,
+                ..
+            } => match_sentinel_color(color, max_id).map(|id| {
+                let scale = if height.is_finite() && height > 0.02 {
+                    height * 2.0
+                } else {
+                    1.0
+                };
+                (id, x, y + height, scale)
+            }),
+            _ => None,
+        };
+        if let Some((id, x, baseline_y, scale)) = sentinel {
+            let inherited_color = if i + 1 < items.len() && is_carrier_rule(&items[i + 1]) {
+                let c = item_color(&items[i + 1]);
+                i += 2;
+                c
             } else {
-                1.0
+                i += 1;
+                RaColor::BLACK
             };
             anchors.push(ReflectAnchor {
                 id,
                 x,
-                baseline_y: y + thickness * 0.5,
+                baseline_y,
                 scale,
+                inherited_color,
             });
-            false
+        } else {
+            kept.push(items[i].clone());
+            i += 1;
         }
-        DisplayItem::Rect {
-            x,
-            y,
-            height,
-            color,
-            ..
-        } if match_sentinel_color(color, max_id).is_some() => {
-            let id = match_sentinel_color(color, max_id).unwrap();
-            let scale = if height.is_finite() && height > 0.02 {
-                height * 2.0
-            } else {
-                1.0
-            };
-            anchors.push(ReflectAnchor {
-                id,
-                x,
-                baseline_y: y + height,
-                scale,
-            });
-            false
-        }
-        _ => true,
-    });
+    }
+    list.items = kept;
     anchors
 }
 
-/// Convert reflected sub-expressions into mirrored `Item::Path` outlines for GPUI `Scene`.
+/// Convert reflected sub-expressions into mirrored `Item::Path` outlines for GPUI `Scene`,
+/// tracking color origin across enclosing and nested `\color` scopes without RGB guessing.
 pub(crate) fn build_reflected_scene_items(
     specs: &[ReflectSpec],
     anchors: &[ReflectAnchor],
+    alt_anchors: &[ReflectAnchor],
     base_options: &LayoutOptions,
     fallback: &Arc<HashMap<char, FallbackGlyphMetrics>>,
 ) -> Result<Vec<Item>, Error> {
@@ -298,18 +329,47 @@ pub(crate) fn build_reflected_scene_items(
         ..usvg::Options::default()
     };
     let mut out_items = Vec::new();
-    for anchor in anchors {
+    for (anchor, alt_anchor) in anchors.iter().zip(alt_anchors.iter()) {
         let Some(spec) = specs.iter().find(|s| s.id == anchor.id) else {
             continue;
         };
         let ast =
             ratex_parser::parse(&spec.inner_latex).map_err(|e| Error::Parse(e.to_string()))?;
-        let tree = layout_with_fallback_metrics(&ast, base_options, Arc::clone(fallback));
+        let enclosing_foreground = anchor.inherited_color != alt_anchor.inherited_color;
+        let primary_opts = if enclosing_foreground {
+            base_options.clone()
+        } else {
+            base_options.with_color(anchor.inherited_color)
+        };
+        let tree = layout_with_fallback_metrics(&ast, &primary_opts, Arc::clone(fallback));
         validate_layout(&tree).map_err(|e| Error::InvalidLayout(e.to_string()))?;
         let sub_list = to_display_list(&tree);
         if sub_list.items.is_empty() || sub_list.items.len() > MAX_ITEMS {
             continue;
         }
+        let item_flags: Vec<bool> = if enclosing_foreground {
+            let alt_tree = layout_with_fallback_metrics(
+                &ast,
+                &base_options.with_color(ALT_PROBE_COLOR),
+                Arc::clone(fallback),
+            );
+            validate_layout(&alt_tree).map_err(|e| Error::InvalidLayout(e.to_string()))?;
+            let alt_list = to_display_list(&alt_tree);
+            if alt_list.items.len() != sub_list.items.len() {
+                return Err(Error::InvalidLayout(
+                    "Color changed reflected formula geometry".into(),
+                ));
+            }
+            sub_list
+                .items
+                .iter()
+                .zip(&alt_list.items)
+                .map(|(a, b)| item_color(a) != item_color(b))
+                .collect()
+        } else {
+            vec![false; sub_list.items.len()]
+        };
+
         let font_px = 48.0f64;
         let svg_opts = SvgOptions {
             embed_glyphs: true,
@@ -317,10 +377,6 @@ pub(crate) fn build_reflected_scene_items(
             padding: 0.0,
             ..Default::default()
         };
-        let sub_svg = render_to_svg_with_color_syntax(&sub_list, &svg_opts, SvgColorSyntax::Rgb);
-        let parsed = usvg::Tree::from_str(&sub_svg, &usvg_opts)
-            .map_err(|e| Error::InvalidLayout(format!("reflect svg parse: {e}")))?;
-
         let sub_w_em = sub_list.width.max(0.0);
         let sub_h_em = sub_list.height.max(0.0);
         // `ratex_svg` maps 1em -> `font_px` pt, and `usvg` parses `pt` at 96/72 px/pt.
@@ -328,23 +384,44 @@ pub(crate) fn build_reflected_scene_items(
         let px_per_em = font_px * pt_to_px;
         let scale_to_outer = anchor.scale / px_per_em;
         let sub_w_px = sub_w_em * px_per_em;
-        // Origin of sub-SVG top-left in outer RaTeX display-list coordinates:
         let origin_x = anchor.x;
         let origin_y = anchor.baseline_y - sub_h_em * anchor.scale;
 
-        collect_mirrored_group_paths(
-            parsed.root(),
-            usvg::Transform::identity(),
-            sub_w_px,
-            scale_to_outer,
-            origin_x,
-            origin_y,
-            &mut out_items,
-        );
+        // Group contiguous items by their exact `foreground` provenance so
+        // `usvg` paths preserve z-order and never guess foreground from RGB.
+        let mut idx = 0usize;
+        while idx < sub_list.items.len() {
+            let is_fg = item_flags[idx];
+            let start = idx;
+            while idx < sub_list.items.len() && item_flags[idx] == is_fg {
+                idx += 1;
+            }
+            let slice_list = DisplayList {
+                items: sub_list.items[start..idx].to_vec(),
+                width: sub_list.width,
+                height: sub_list.height,
+                depth: sub_list.depth,
+            };
+            let sub_svg =
+                render_to_svg_with_color_syntax(&slice_list, &svg_opts, SvgColorSyntax::Rgb);
+            let parsed = usvg::Tree::from_str(&sub_svg, &usvg_opts)
+                .map_err(|e| Error::InvalidLayout(format!("reflect svg parse: {e}")))?;
+            collect_mirrored_group_paths(
+                parsed.root(),
+                usvg::Transform::identity(),
+                sub_w_px,
+                scale_to_outer,
+                origin_x,
+                origin_y,
+                is_fg,
+                &mut out_items,
+            );
+        }
     }
     Ok(out_items)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_mirrored_group_paths(
     group: &usvg::Group,
     parent_tx: usvg::Transform,
@@ -352,6 +429,7 @@ fn collect_mirrored_group_paths(
     scale_to_outer: f64,
     origin_x: f64,
     origin_y: f64,
+    foreground: bool,
     out: &mut Vec<Item>,
 ) {
     let tx = parent_tx.pre_concat(group.transform());
@@ -365,6 +443,7 @@ fn collect_mirrored_group_paths(
                     scale_to_outer,
                     origin_x,
                     origin_y,
+                    foreground,
                     out,
                 );
             }
@@ -372,7 +451,7 @@ fn collect_mirrored_group_paths(
                 let Some(transformed) = path.data().clone().transform(tx) else {
                     continue;
                 };
-                let (rgba, foreground) = path_fill_color(path);
+                let rgba = path_paint_rgba(path);
                 let mut commands = Vec::new();
                 let map_pt = |pt: usvg::tiny_skia_path::Point| -> (f64, f64) {
                     let mx = (sub_w_px - f64::from(pt.x)) * scale_to_outer;
@@ -430,33 +509,34 @@ fn collect_mirrored_group_paths(
     }
 }
 
-fn path_fill_color(path: &usvg::Path) -> ([f32; 4], bool) {
+fn path_paint_rgba(path: &usvg::Path) -> [f32; 4] {
     let paint_and_opacity = path
         .fill()
         .map(|f| (f.paint(), f.opacity().get()))
         .or_else(|| path.stroke().map(|s| (s.paint(), s.opacity().get())));
     if let Some((usvg::Paint::Color(c), opacity)) = paint_and_opacity {
-        let rgba = [
+        [
             f32::from(c.red) / 255.0,
             f32::from(c.green) / 255.0,
             f32::from(c.blue) / 255.0,
             opacity,
-        ];
-        // Default black ink stays foreground-adaptive; explicit colors stay fixed.
-        let is_default_black = c.red == 0 && c.green == 0 && c.blue == 0;
-        (rgba, is_default_black)
+        ]
     } else {
-        ([0.0, 0.0, 0.0, 1.0], true)
+        [0.0, 0.0, 0.0, 1.0]
     }
 }
 
 /// Splice horizontally mirrored SVG `<g>` fragments for `\reflectbox` / `\mathreflectbox`
-/// directly into the outer `ratex_svg` document before `</svg>`.
+/// directly into the outer `ratex_svg` document before `</svg>`, resolving each nested
+/// item through `resolve_math_color` against the active enclosing or default ink.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn splice_reflected_svgs(
     outer_svg: String,
     specs: &[ReflectSpec],
     anchors: &[ReflectAnchor],
+    alt_anchors: &[ReflectAnchor],
     base_options: &LayoutOptions,
+    default_ink: [f32; 4],
     fallback: Option<&Arc<HashMap<char, FallbackGlyphMetrics>>>,
     font_size_pt: f64,
     padding_pt: f64,
@@ -464,25 +544,50 @@ pub(crate) fn splice_reflected_svgs(
     if specs.is_empty() || anchors.is_empty() {
         return Some(outer_svg);
     }
+    if anchors.len() != alt_anchors.len() {
+        return None;
+    }
     let close_idx = outer_svg.rfind("</svg>")?;
     let mut spliced = String::with_capacity(outer_svg.len() + 2048);
     spliced.push_str(&outer_svg[..close_idx]);
 
-    for anchor in anchors {
+    for (anchor, alt_anchor) in anchors.iter().zip(alt_anchors.iter()) {
         let Some(spec) = specs.iter().find(|s| s.id == anchor.id) else {
             continue;
         };
+        let enclosing = Color {
+            foreground: anchor.inherited_color != alt_anchor.inherited_color,
+            rgba: [
+                anchor.inherited_color.r,
+                anchor.inherited_color.g,
+                anchor.inherited_color.b,
+                anchor.inherited_color.a,
+            ],
+        };
+        let resolved_enclosing = resolve_math_color(&enclosing, default_ink);
+
         let nodes = ratex_parser::parse(&spec.inner_latex).ok()?;
+        let primary_opts = base_options.with_color(RaColor::BLACK);
+        let alt_opts = base_options.with_color(ALT_PROBE_COLOR);
         let root = if let Some(fb) = fallback {
-            layout_with_fallback_metrics(&nodes, base_options, Arc::clone(fb))
+            layout_with_fallback_metrics(&nodes, &primary_opts, Arc::clone(fb))
         } else {
-            ratex_layout::layout(&nodes, base_options)
+            ratex_layout::layout(&nodes, &primary_opts)
         };
         validate_layout(&root).ok()?;
-        let sub_list = to_display_list(&root);
+        let mut sub_list = to_display_list(&root);
         if sub_list.items.is_empty() || sub_list.items.len() > MAX_ITEMS {
             continue;
         }
+        let alt_root = if let Some(fb) = fallback {
+            layout_with_fallback_metrics(&nodes, &alt_opts, Arc::clone(fb))
+        } else {
+            ratex_layout::layout(&nodes, &alt_opts)
+        };
+        validate_layout(&alt_root).ok()?;
+        let alt_list = to_display_list(&alt_root);
+        resolve_display_list_colors(&mut sub_list, &alt_list, resolved_enclosing).ok()?;
+
         let sub_opts = SvgOptions {
             embed_glyphs: true,
             font_size: font_size_pt * anchor.scale,

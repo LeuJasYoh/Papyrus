@@ -311,6 +311,23 @@ impl Papyrus {
         self.propagate_snapshot(cx);
     }
 
+    #[cfg(feature = "native-smoke")]
+    pub(super) fn preview_snapshot_variant(
+        &mut self,
+        id: &str,
+        dark: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_theme = self.themes.choose(
+            id,
+            papyrus_theme::Preference {
+                dark,
+                ..Default::default()
+            },
+        );
+        self.propagate_snapshot(cx);
+    }
+
     pub(super) fn open_theme_folder(&mut self, cx: &mut Context<Self>) {
         if self.safe_mode {
             return;

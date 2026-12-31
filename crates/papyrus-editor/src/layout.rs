@@ -319,10 +319,13 @@ struct Line {
 }
 
 impl Line {
+    #[allow(clippy::too_many_arguments)]
     fn wrap(
         &self,
         line: PreviewRow,
         theme: &papyrus_theme::DocumentTheme,
+        snapshot: &papyrus_theme::ResolvedTheme,
+        macro_env_hash: u64,
         w: &Window,
         state: &mut SurfacePaint,
         inline: &[Inline],
@@ -410,7 +413,7 @@ impl Line {
                 0.
             };
             let row_x = self.origin.x + px(line.indent_x + align_shift);
-            let ink = rgb(theme.text_primary.to_u32_rgb());
+            let math_ctx = rich_media::MathContext::new(w, theme, snapshot, macro_env_hash);
             for item in &visible_inline {
                 let x = row_x + stops.x(item.display.start - range.start);
                 let top = y + px((height - item.height) * 0.5);
@@ -422,8 +425,8 @@ impl Line {
                             point(x, top),
                             item.width,
                             item.font_size,
-                            ink,
-                            rich_media::MathContext::new(w, theme),
+                            item.ink,
+                            math_ctx,
                         ) {
                             state.media.push(media);
                         }

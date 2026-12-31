@@ -14,23 +14,29 @@ pub(super) use detect::{
 };
 pub(super) use diagram::{diagram_bitmap, mermaid};
 #[allow(unused_imports)]
-pub(super) use math::layout_math_scene;
 pub(super) use math::{
-    MathContext, diagnose_formula_span, diagnostic_card, formula, formula_at, formula_preview_card,
-    macro_definition_badge,
+    MathContext, MathFontKey, diagnose_formula_span, diagnostic_card, formula, formula_at,
+    formula_preview_card, layout_math_scene, macro_definition_badge, macro_env_hash, theme_rgba,
 };
 
 pub(super) struct Media {
     pub bounds: Bounds<Pixels>,
     pub source: Range<u64>,
     pub hits: Vec<(Bounds<Pixels>, u64)>,
-    shapes: Vec<Draw>,
+    pub(super) shapes: Vec<Draw>,
 }
 
-enum Draw {
-    MathScene(Arc<rich_math::Scene>, Point<Pixels>, Pixels, Rgba, bool),
+pub(super) enum Draw {
+    MathScene(
+        Arc<rich_math::Scene>,
+        Point<Pixels>,
+        Pixels,
+        Rgba,
+        math::MathFontKey,
+    ),
     Diagram(Bounds<Pixels>, Arc<RenderImage>),
     Text(Box<ShapedLine>, Point<Pixels>, Pixels),
+    SharedText(Arc<ShapedLine>, Point<Pixels>, Pixels),
     Rect(Bounds<Pixels>, Rgba),
     Path(gpui::Path, Rgba),
 }
@@ -39,8 +45,8 @@ impl Media {
     pub fn paint(&self, w: &mut Window, cx: &mut App) {
         for item in &self.shapes {
             match item {
-                Draw::MathScene(scene, origin, fs, ink, wenkai) => {
-                    math::paint_math_scene(scene, *origin, *fs, *ink, *wenkai, w)
+                Draw::MathScene(scene, origin, fs, ink, font_key) => {
+                    math::paint_math_scene(scene, *origin, *fs, *ink, font_key, w)
                 }
                 Draw::Diagram(bounds, image) => {
                     let _ = w.paint_image(
@@ -53,6 +59,9 @@ impl Media {
                     );
                 }
                 Draw::Text(line, origin, h) => {
+                    let _ = line.paint(*origin, *h, TextAlign::Left, None, w, cx);
+                }
+                Draw::SharedText(line, origin, h) => {
                     let _ = line.paint(*origin, *h, TextAlign::Left, None, w, cx);
                 }
                 Draw::Rect(bounds, color) => w.paint_quad(fill(*bounds, *color)),

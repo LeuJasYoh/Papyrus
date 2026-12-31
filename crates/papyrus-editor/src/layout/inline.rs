@@ -14,9 +14,22 @@ pub(super) struct Inline {
     pub(super) font_size: f32,
     pub(super) height: f32,
     pub(super) width: f32,
+    pub(super) ink: Rgba,
 }
 
-pub(super) type ActiveMathPreview = (String, u64, Range<u64>);
+pub(super) type ActiveMathPreview = (String, u64, Range<u64>, Rgba);
+
+fn run_color_at(runs: &[TextRun], offset: usize, fallback: Rgba) -> Rgba {
+    let mut pos = 0usize;
+    for run in runs {
+        let next = pos + run.len;
+        if offset < next {
+            return run.color.into();
+        }
+        pos = next;
+    }
+    fallback
+}
 
 const FIGURE_SPACE: &str = "\u{2007}";
 
@@ -98,6 +111,8 @@ pub(super) fn inline_formulas(
     is_editing_line: bool,
     width: f32,
     theme: &papyrus_theme::DocumentTheme,
+    snapshot: &papyrus_theme::ResolvedTheme,
+    macro_env_hash: u64,
     w: &Window,
 ) -> (
     PreviewRow,
@@ -112,19 +127,25 @@ pub(super) fn inline_formulas(
         return (row, objects, active_preview, diagnostics);
     }
     let font_size = f32::from(row.font_size);
-    let ink = rgb(theme.text_primary.to_u32_rgb());
+    let fallback_ink = rich_media::theme_rgba(theme.text_primary);
     let font = base(w, theme, true);
     let space_width = figure_space_width(&row, &font, w);
+    let math_ctx = rich_media::MathContext::new(w, theme, snapshot, macro_env_hash);
     for event in events {
         let pulldown_cmark::Event::InlineMath(source) = &event.event else {
             continue;
         };
         let caret_in_span = !read_only && event.source.start <= caret && caret <= event.source.end;
-        let delim_len = if row
+        let display_start = row
             .boundaries
             .iter()
             .find(|(_, s)| *s == event.source.start)
-            .and_then(|(d, _)| row.text.get(*d..))
+            .map(|(d, _)| *d);
+        let inline_ink = display_start
+            .map(|d| run_color_at(&row.runs, d, fallback_ink))
+            .unwrap_or(fallback_ink);
+        let delim_len = if display_start
+            .and_then(|d| row.text.get(d..))
             .is_some_and(|s| s.starts_with(r"\(") || s.starts_with("$`") || s.starts_with("$$"))
         {
             2u64
@@ -133,7 +154,12 @@ pub(super) fn inline_formulas(
         };
         let body_start = (event.source.start + delim_len).min(event.source.end);
         if caret_in_span && !source.trim().is_empty() {
-            active_preview = Some((source.to_string(), body_start, event.source.clone()));
+            active_preview = Some((
+                source.to_string(),
+                body_start,
+                event.source.clone(),
+                inline_ink,
+            ));
             if let Some(diag) =
                 rich_media::diagnose_formula_span(source, body_start, event.source.clone())
             {
@@ -143,12 +169,7 @@ pub(super) fn inline_formulas(
         if caret_in_span || is_editing_line || source.trim().is_empty() {
             continue;
         }
-        let Some(start) = row
-            .boundaries
-            .iter()
-            .find(|(_, s)| *s == event.source.start)
-            .map(|(d, _)| *d)
-        else {
+        let Some(start) = display_start else {
             continue;
         };
         let Some(end) = row
@@ -174,8 +195,8 @@ pub(super) fn inline_formulas(
             point(px(0.), px(0.)),
             max_fit_w,
             font_size,
-            ink,
-            rich_media::MathContext::new(w, theme),
+            inline_ink,
+            math_ctx,
         ) else {
             if let Some(diag) =
                 rich_media::diagnose_formula_span(source, body_start, event.source.clone())
@@ -202,6 +223,7 @@ pub(super) fn inline_formulas(
             font_size,
             height: f32::from(test.bounds.size.height),
             width: f32::from(test.bounds.size.width),
+            ink: inline_ink,
         });
     }
     (row, objects, active_preview, diagnostics)
@@ -330,6 +352,7 @@ pub(super) fn inline_svgs(
             font_size,
             height: draw_h,
             width: draw_w,
+            ink: rich_media::theme_rgba(theme.text_primary),
         });
         search_from = replaced_end;
     }
