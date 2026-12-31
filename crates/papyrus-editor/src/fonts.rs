@@ -186,7 +186,12 @@ impl Editor {
             // ShapedLine still owns colored runs. Never reuse a stale paint.
             self.shapes = Default::default();
             if geometry_changed {
-                self.reflow_row = self.visible_source().or(self.reflow_row);
+                let pending_link = self
+                    .link_target
+                    .is_some_and(|t| (t - self.measured_top).abs() > 1.0);
+                if !pending_link {
+                    self.reflow_row = self.visible_source().or(self.reflow_row);
+                }
             }
             // Color-only updates retain the painted source geometry until
             // the next frame, including during a second synchronous change.
@@ -199,7 +204,13 @@ impl Editor {
             for grid in &mut self.grid.0 {
                 grid.metrics = None;
             }
-            self.align_viewport(anchor, cx);
+            if self.reflow_row.is_some() {
+                self.link_target = None;
+                self.follow_caret = false;
+                cx.notify();
+            } else {
+                self.align_viewport(anchor, cx);
+            }
         }
     }
 }

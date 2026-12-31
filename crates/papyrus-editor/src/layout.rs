@@ -618,7 +618,15 @@ impl Editor {
             .reflow_row
             .take()
             .filter(|(at, _)| *at <= self.display_len() && self.composition.is_none());
-        let target = self.link_target.filter(|_| self.composition.is_none());
+        let target = if restore.is_some() {
+            // Once a pixel-exact `reflow_row` restores the viewport, discard any
+            // stale `link_target` so the next repaint (e.g., color-only theme
+            // switch) cannot snap back to the pre-reflow line anchor.
+            self.link_target = None;
+            None
+        } else {
+            self.link_target.filter(|_| self.composition.is_none())
+        };
         if let Some((offset, _)) = restore {
             self.top = self.line_start(offset);
             self.skip = 0.;

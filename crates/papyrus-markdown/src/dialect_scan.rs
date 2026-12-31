@@ -189,6 +189,81 @@ pub fn scan_text_extensions(
     matches
 }
 
+/// Pair unmatched `==` highlight delimiters that span across multiple inline
+/// `Event::Text` nodes (for example, `==text **bold** $x_i^2$ text==`) within
+/// the same inline container.
+///
+/// Single-event `==...==` spans (handled by [`scan_text_extensions`]) are
+/// skipped so they are never double-paired. Any `block_breaks[i] == true`
+/// resets an unclosed candidate opener so highlights never leak across blocks
+/// or code fences. Returns `(open_ev_idx, open_byte, close_ev_idx, close_byte)`.
+pub fn find_cross_event_highlight_pairs(
+    texts: &[Option<&str>],
+    block_breaks: &[bool],
+) -> Vec<(usize, usize, usize, usize)> {
+    assert_eq!(texts.len(), block_breaks.len());
+    let mut pairs = Vec::new();
+    let mut open: Option<(usize, usize)> = None;
+
+    for (ev_idx, (&opt_text, &is_break)) in texts.iter().zip(block_breaks.iter()).enumerate() {
+        if is_break {
+            open = None;
+            continue;
+        }
+        let Some(text) = opt_text else {
+            continue;
+        };
+        if !text.contains("==") {
+            continue;
+        }
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        while i + 1 < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'=' && bytes[i + 1] == b'=' {
+                if let Some((oi, opos)) = open {
+                    // Valid closer: either starts at byte 0 (adjacent to preceding inline node)
+                    // or not preceded by ASCII whitespace.
+                    let valid_close = i == 0 || !bytes[i - 1].is_ascii_whitespace();
+                    if valid_close {
+                        pairs.push((oi, opos, ev_idx, i));
+                        open = None;
+                        i += 2;
+                        continue;
+                    }
+                } else {
+                    // First check if this opens a single-event `==...==` pair; if so, skip it.
+                    let valid_inline_open =
+                        i + 2 < bytes.len() && !bytes[i + 2].is_ascii_whitespace();
+                    if valid_inline_open
+                        && let Some(close) = find_closing_pair(text, i + 2, "==")
+                        && close > i + 2
+                        && !bytes[close - 1].is_ascii_whitespace()
+                    {
+                        i = close + 2;
+                        continue;
+                    }
+                    // Otherwise treat as a cross-event opener when either followed by
+                    // non-whitespace or sitting flush at the end of this text event.
+                    let valid_cross_open =
+                        i + 2 == bytes.len() || !bytes[i + 2].is_ascii_whitespace();
+                    if valid_cross_open {
+                        open = Some((ev_idx, i));
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    pairs
+}
+
 fn find_closing_pair(text: &str, from: usize, delim: &str) -> Option<usize> {
     let bytes = text.as_bytes();
     let d = delim.as_bytes();
@@ -336,5 +411,36 @@ mod tests {
         let m = scan_text_extensions("ship :rocket: now :unknown_code:", &opts, false);
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].kind, InlineExtKind::Emoji("🚀"));
+    }
+
+    #[test]
+    fn cross_event_highlight_pairs_span_bold_and_math_without_leaking_across_blocks() {
+        let texts = [
+            Some("续行中有 ==重点包含 "),
+            None, // Start(Strong)
+            Some("中英混排"),
+            None, // End(Strong)
+            Some(" 与行内 "),
+            None, // InlineMath
+            Some(" 位置。=="),
+            None, // End(Paragraph)
+            Some("未闭合 ==不匹配"),
+        ];
+        let breaks = [false, false, false, false, false, false, false, true, false];
+        let pairs = find_cross_event_highlight_pairs(&texts, &breaks);
+        assert_eq!(pairs.len(), 1);
+        let (oi, ob, ci, cb) = pairs[0];
+        assert_eq!(oi, 0);
+        assert_eq!(&texts[0].unwrap()[ob..ob + 2], "==");
+        assert_eq!(ci, 6);
+        assert_eq!(&texts[6].unwrap()[cb..cb + 2], "==");
+
+        // Single-event highlight is skipped while following cross-event highlight still pairs.
+        let mixed = [Some("==单事件== 以及 ==跨"), None, Some("事件==")];
+        let mixed_breaks = [false, false, false];
+        let mpairs = find_cross_event_highlight_pairs(&mixed, &mixed_breaks);
+        assert_eq!(mpairs.len(), 1);
+        assert_eq!(mpairs[0].0, 0);
+        assert_eq!(mpairs[0].2, 2);
     }
 }

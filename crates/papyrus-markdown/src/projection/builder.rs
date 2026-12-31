@@ -662,6 +662,85 @@ impl<'a> BlockBuilder<'a> {
         type ActiveHtmlEntry = (Vec<Style>, Option<String>, Range<u64>, u32);
         let mut active_html: Vec<ActiveHtmlEntry> = Vec::new();
 
+        // Pre-pair cross-event `==...==` highlights (e.g. spanning bold or inline math)
+        // within the same inline container so opening/closing delimiters hide cleanly
+        // and every nested visual run receives `Style::Highlight`.
+        let cross_hl_markers = if self.dialect.enable_highlight {
+            let mut texts: Vec<Option<&str>> = Vec::with_capacity(events.len());
+            let mut breaks: Vec<bool> = Vec::with_capacity(events.len());
+            let mut in_code = 0usize;
+            for ev in events {
+                match &ev.event {
+                    Event::Start(Tag::CodeBlock(_)) => {
+                        in_code += 1;
+                        texts.push(None);
+                        breaks.push(true);
+                    }
+                    Event::End(TagEnd::CodeBlock) => {
+                        in_code = in_code.saturating_sub(1);
+                        texts.push(None);
+                        breaks.push(true);
+                    }
+                    Event::Text(content)
+                        if in_code == 0 && content.as_ref() == raw(self.source, &ev.source) =>
+                    {
+                        texts.push(Some(content.as_ref()));
+                        breaks.push(false);
+                    }
+                    Event::Start(
+                        Tag::Paragraph
+                        | Tag::Heading { .. }
+                        | Tag::BlockQuote(_)
+                        | Tag::List(_)
+                        | Tag::Item
+                        | Tag::Table(_)
+                        | Tag::TableHead
+                        | Tag::TableRow
+                        | Tag::TableCell
+                        | Tag::FootnoteDefinition(_)
+                        | Tag::HtmlBlock
+                        | Tag::MetadataBlock(_),
+                    )
+                    | Event::End(
+                        TagEnd::Paragraph
+                        | TagEnd::Heading(_)
+                        | TagEnd::BlockQuote(_)
+                        | TagEnd::List(_)
+                        | TagEnd::Item
+                        | TagEnd::Table
+                        | TagEnd::TableHead
+                        | TagEnd::TableRow
+                        | TagEnd::TableCell
+                        | TagEnd::FootnoteDefinition
+                        | TagEnd::HtmlBlock
+                        | TagEnd::MetadataBlock(_),
+                    )
+                    | Event::Rule => {
+                        texts.push(None);
+                        breaks.push(true);
+                    }
+                    _ => {
+                        texts.push(None);
+                        breaks.push(false);
+                    }
+                }
+            }
+            let pairs = crate::dialect_scan::find_cross_event_highlight_pairs(&texts, &breaks);
+            let mut map: std::collections::BTreeMap<usize, Vec<(usize, bool)>> =
+                std::collections::BTreeMap::new();
+            for (oi, ob, ci, cb) in pairs {
+                map.entry(oi).or_default().push((ob, true));
+                map.entry(ci).or_default().push((cb, false));
+            }
+            for list in map.values_mut() {
+                list.sort_by_key(|(pos, _)| *pos);
+            }
+            map
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        let mut active_cross_hl: Option<(u64, u32, usize)> = None;
+
         for (idx, event) in events.iter().enumerate() {
             let range = &event.source;
             if range.start > range.end
@@ -676,7 +755,50 @@ impl<'a> BlockBuilder<'a> {
             match &event.event {
                 Event::Start(tag) => self.start_tag(tag, range.start),
                 Event::End(tag_end) => self.end_tag(tag_end, range.end),
-                Event::Text(content) => self.emit_text_event(content, range.clone()),
+                Event::Text(content) => {
+                    if let Some(ev_markers) = cross_hl_markers.get(&idx) {
+                        let mut cursor = 0usize;
+                        for &(pos, is_open) in ev_markers {
+                            if pos > cursor {
+                                self.emit_text_event(
+                                    &content[cursor..pos],
+                                    range.start + cursor as u64..range.start + pos as u64,
+                                );
+                            }
+                            let delim_src = range.start + pos as u64..range.start + pos as u64 + 2;
+                            self.emit_content("", delim_src.clone(), SegmentKind::Hidden);
+                            if is_open {
+                                active_cross_hl =
+                                    Some((delim_src.start, self.disp(), self.inline_depth() + 1));
+                            } else if let Some((open_src, dstart, depth)) = active_cross_hl.take() {
+                                let dend = self.disp();
+                                if dend > dstart {
+                                    self.styles.push(StyleRun {
+                                        style: Style::Highlight,
+                                        display: dstart..dend,
+                                    });
+                                }
+                                self.inlines.push(InlineSpan {
+                                    style: Style::Highlight,
+                                    source: open_src..delim_src.end,
+                                    display: dstart..dend,
+                                    open_delimiter: open_src..open_src + 2,
+                                    close_delimiter: delim_src,
+                                    depth,
+                                });
+                            }
+                            cursor = pos + 2;
+                        }
+                        if cursor < content.len() {
+                            self.emit_text_event(
+                                &content[cursor..],
+                                range.start + cursor as u64..range.end,
+                            );
+                        }
+                    } else {
+                        self.emit_text_event(content, range.clone());
+                    }
+                }
                 Event::Code(content) => self.emit_code_span(content, range.clone()),
                 Event::SoftBreak | Event::HardBreak => self.emit_break(range.clone()),
                 Event::TaskListMarker(checked) => self.emit_task_marker(*checked, range.clone()),

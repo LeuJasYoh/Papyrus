@@ -239,6 +239,7 @@ pub(super) fn emit_styled_text_span<G>(
     page_h: f32,
     base: FontSpec,
     default_rgb: [u8; 3],
+    bidi_rtl: Option<bool>,
     paint: TextPaintStyle,
     alloc_alpha_gs: &mut G,
 ) -> io::Result<f32>
@@ -276,7 +277,14 @@ where
         return Ok(0.0);
     }
 
-    let bidi = BidiInfo::new(&full_text, None);
+    let base_level = bidi_rtl.map(|rtl| {
+        if rtl {
+            unicode_bidi::Level::rtl()
+        } else {
+            unicode_bidi::Level::ltr()
+        }
+    });
+    let bidi = BidiInfo::new(&full_text, base_level);
     let mut cursor_x = start_x;
     for para in &bidi.paragraphs {
         let (levels, visual_runs) = bidi.visual_runs(para, para.range.clone());

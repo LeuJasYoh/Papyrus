@@ -547,6 +547,9 @@ pub(super) struct Line {
     pub(super) formulas: Vec<(usize, f32, Arc<FormulaImage>)>,
     pub(super) pieces: Vec<(String, Style)>,
     pub(super) width: f32,
+    /// Paragraph-level UAX #9 base direction inherited by every wrapped visual
+    /// line of the same paragraph (`Some(true)` = RTL, `Some(false)` = LTR).
+    pub(super) bidi_rtl: Option<bool>,
 }
 
 impl Line {
@@ -671,6 +674,22 @@ fn wrap_pieces_inner(
 
     if prose_mode {
         rebalance_widow_tail(&mut lines, base, available, measurer)?;
+    }
+
+    // Preserve UAX #9 paragraph base direction across all wrapped visual lines so
+    // an LTR paragraph wrapping onto an inline RTL word does not invert that line.
+    let mut para_text = String::new();
+    for piece in pieces {
+        if let Piece::Text { text, .. } = piece {
+            para_text.push_str(text);
+        }
+    }
+    let para_bidi_rtl = unicode_bidi::BidiInfo::new(&para_text, None)
+        .paragraphs
+        .first()
+        .map(|p| p.level.is_rtl());
+    for line in &mut lines {
+        line.bidi_rtl = para_bidi_rtl;
     }
 
     Ok(lines)

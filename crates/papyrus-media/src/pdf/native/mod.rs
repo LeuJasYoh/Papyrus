@@ -115,6 +115,7 @@ pub(super) enum PdfOp {
         baseline: f32,
         base: FontSpec,
         rgb: [u8; 3],
+        bidi_rtl: Option<bool>,
         segments: Vec<LineSegment>,
     },
     AnchoredText {
@@ -450,6 +451,7 @@ where
                     baseline,
                     base,
                     rgb,
+                    bidi_rtl,
                     segments,
                 } => {
                     let mut cursor_x = *x;
@@ -552,6 +554,7 @@ where
                                     page_h,
                                     *base,
                                     *rgb,
+                                    *bidi_rtl,
                                     config.text_paint,
                                     &mut alloc_gs,
                                 )?;

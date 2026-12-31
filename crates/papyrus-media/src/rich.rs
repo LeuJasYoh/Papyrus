@@ -311,6 +311,8 @@ pub fn fenced(info: &str, dialect: &papyrus_config::DialectOptions) -> Option<Ki
 
 /// CommonMark treats a single-line SVG as a paragraph of inline tags.
 /// Pass the complete source to the same static renderer as multiline blocks.
+/// Also expands cross-event `==...==` highlights (e.g. spanning bold or inline math)
+/// into balanced `<mark>` / `</mark>` inline HTML markers when enabled.
 pub(crate) fn export_events<'a>(
     source: &'a str,
     normalized: &'a str,
@@ -320,23 +322,171 @@ pub(crate) fn export_events<'a>(
     use pulldown_cmark::{Event, Tag, TagEnd};
     let mut events =
         papyrus_markdown::math_input::events_with_offsets(source, normalized, options, dialect);
-    let mut pending = Vec::new();
-    std::iter::from_fn(move || {
-        if let Some(next) = pending.pop() {
-            return Some(next);
-        }
-        let (event, range) = events.next()?;
+    let mut collected: Vec<Event<'a>> = Vec::new();
+    while let Some((event, range)) = events.next() {
         if matches!(event, Event::Start(Tag::Paragraph))
             && let Some(raw) = source.get(range)
             && has_standalone_svg_wrapper(raw)
+            && events
+                .find(|(event, _)| matches!(event, Event::End(TagEnd::Paragraph)))
+                .is_some()
         {
-            events.find(|(event, _)| matches!(event, Event::End(TagEnd::Paragraph)))?;
-            pending.push(Event::End(TagEnd::HtmlBlock));
-            pending.push(Event::Html(raw.into()));
-            return Some(Event::Start(Tag::HtmlBlock));
+            collected.push(Event::Start(Tag::HtmlBlock));
+            collected.push(Event::Html(raw.into()));
+            collected.push(Event::End(TagEnd::HtmlBlock));
+            continue;
         }
-        Some(event)
-    })
+        collected.push(event);
+    }
+    if dialect.enable_highlight {
+        collected = expand_cross_event_highlights(collected);
+    }
+    collected.into_iter()
+}
+
+fn expand_cross_event_highlights<'a>(
+    events: Vec<pulldown_cmark::Event<'a>>,
+) -> Vec<pulldown_cmark::Event<'a>> {
+    use pulldown_cmark::{CowStr, Event, Tag, TagEnd};
+    use std::collections::BTreeMap;
+
+    // Coalesce adjacent Event::Text nodes outside code blocks so delimiters like `==`
+    // split across parser chunks are seen intact.
+    let mut merged: Vec<Event<'a>> = Vec::with_capacity(events.len());
+    let mut code_depth = 0usize;
+    for ev in events {
+        match &ev {
+            Event::Start(Tag::CodeBlock(_)) => {
+                code_depth += 1;
+                merged.push(ev);
+                continue;
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                code_depth = code_depth.saturating_sub(1);
+                merged.push(ev);
+                continue;
+            }
+            _ => {}
+        }
+        if code_depth == 0
+            && let Event::Text(next) = ev
+        {
+            if let Some(Event::Text(prev)) = merged.last_mut() {
+                let mut combined = String::with_capacity(prev.len() + next.len());
+                combined.push_str(prev.as_ref());
+                combined.push_str(next.as_ref());
+                *prev = CowStr::Boxed(combined.into_boxed_str());
+            } else {
+                merged.push(Event::Text(next));
+            }
+            continue;
+        }
+        merged.push(ev);
+    }
+
+    let mut texts: Vec<Option<&str>> = Vec::with_capacity(merged.len());
+    let mut breaks: Vec<bool> = Vec::with_capacity(merged.len());
+    let mut in_code = 0usize;
+    for ev in &merged {
+        match ev {
+            Event::Start(Tag::CodeBlock(_)) => {
+                in_code += 1;
+                texts.push(None);
+                breaks.push(true);
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                in_code = in_code.saturating_sub(1);
+                texts.push(None);
+                breaks.push(true);
+            }
+            Event::Text(s) if in_code == 0 => {
+                texts.push(Some(s.as_ref()));
+                breaks.push(false);
+            }
+            Event::Start(
+                Tag::Paragraph
+                | Tag::Heading { .. }
+                | Tag::BlockQuote(_)
+                | Tag::List(_)
+                | Tag::Item
+                | Tag::Table(_)
+                | Tag::TableHead
+                | Tag::TableRow
+                | Tag::TableCell
+                | Tag::FootnoteDefinition(_)
+                | Tag::HtmlBlock
+                | Tag::MetadataBlock(_),
+            )
+            | Event::End(
+                TagEnd::Paragraph
+                | TagEnd::Heading(_)
+                | TagEnd::BlockQuote(_)
+                | TagEnd::List(_)
+                | TagEnd::Item
+                | TagEnd::Table
+                | TagEnd::TableHead
+                | TagEnd::TableRow
+                | TagEnd::TableCell
+                | TagEnd::FootnoteDefinition
+                | TagEnd::HtmlBlock
+                | TagEnd::MetadataBlock(_),
+            )
+            | Event::Rule => {
+                texts.push(None);
+                breaks.push(true);
+            }
+            _ => {
+                texts.push(None);
+                breaks.push(false);
+            }
+        }
+    }
+
+    let pairs = papyrus_markdown::dialect_scan::find_cross_event_highlight_pairs(&texts, &breaks);
+    if pairs.is_empty() {
+        return merged;
+    }
+
+    // Map each affected event index to sorted byte markers: (byte_pos, is_open).
+    let mut markers: BTreeMap<usize, Vec<(usize, bool)>> = BTreeMap::new();
+    for (oi, ob, ci, cb) in pairs {
+        markers.entry(oi).or_default().push((ob, true));
+        markers.entry(ci).or_default().push((cb, false));
+    }
+    for list in markers.values_mut() {
+        list.sort_by_key(|(pos, _)| *pos);
+    }
+
+    let mut out: Vec<Event<'a>> = Vec::with_capacity(merged.len() + markers.len() * 3);
+    for (idx, ev) in merged.into_iter().enumerate() {
+        if let Some(ev_markers) = markers.get(&idx)
+            && let Event::Text(text) = ev
+        {
+            let raw = text.as_ref();
+            let mut cursor = 0usize;
+            for &(pos, is_open) in ev_markers {
+                if pos > cursor {
+                    out.push(Event::Text(CowStr::Boxed(
+                        raw[cursor..pos].to_owned().into_boxed_str(),
+                    )));
+                }
+                out.push(Event::InlineHtml(if is_open {
+                    CowStr::Borrowed("<mark>")
+                } else {
+                    CowStr::Borrowed("</mark>")
+                }));
+                cursor = pos + 2;
+            }
+            if cursor < raw.len() {
+                out.push(Event::Text(CowStr::Boxed(
+                    raw[cursor..].to_owned().into_boxed_str(),
+                )));
+            }
+            continue;
+        }
+        out.push(ev);
+    }
+    out
 }
 
 pub(crate) fn math_svg_inline_rgba(source: &str, default_ink: [f32; 4]) -> Option<String> {

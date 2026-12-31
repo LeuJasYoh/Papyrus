@@ -430,6 +430,7 @@ impl Paginator {
                 baseline,
                 base,
                 rgb: parse_hex_rgb(color),
+                bidi_rtl: line.bidi_rtl,
                 segments,
             });
         }
@@ -1030,6 +1031,7 @@ pub(super) fn layout_blocks(
                         pieces: vec![(marker, Style::default())],
                         formulas: vec![],
                         width: 0.0,
+                        bidi_rtl: None,
                     };
                     let baseline = paginator.y + base.size * BASELINE_FACTOR;
                     paginator.text_line(
@@ -1099,6 +1101,7 @@ pub(super) fn layout_blocks(
                     pieces: vec![(label.to_string(), Style::default())],
                     formulas: vec![],
                     width: 0.0,
+                    bidi_rtl: None,
                 };
                 let title_flow = Flow {
                     color: accent,
@@ -1152,6 +1155,7 @@ pub(super) fn layout_blocks(
                         pieces: vec![(format!("{num}."), Style::default())],
                         formulas: vec![],
                         width: 0.0,
+                        bidi_rtl: None,
                     };
                     let baseline = paginator.y + fn_size * BASELINE_FACTOR;
                     paginator.text_line(

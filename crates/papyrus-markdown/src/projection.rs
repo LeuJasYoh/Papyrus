@@ -1680,4 +1680,35 @@ mod tests {
         assert!(fn_def.display().starts_with("[^1]: 世界上最好的语言。"));
         assert!(fn_def.styles().iter().any(|s| s.style == Style::Strong));
     }
+
+    #[test]
+    fn cross_event_highlight_spans_nested_bold_and_inline_math() {
+        let text = "> 续行中有 ==在纸面上跨越多个视觉行的重点，包含 **中英混排 OpenType**、温度 23 ℃、反应 ⇌ 与行内 $x_i^2$，接下来继续写到足以在窄窗口自动换行的位置。==\n";
+        let dialect = papyrus_config::DialectOptions {
+            enable_highlight: true,
+            enable_inline_math: true,
+            ..Default::default()
+        };
+        let doc = Document::new(text);
+        let parsed = crate::parse_with_dialect(&doc.snapshot(), &dialect, &AtomicBool::new(false))
+            .expect("parse");
+        let projection = project_with_dialect(&parsed, text, &dialect, &AtomicBool::new(false))
+            .expect("project");
+        assert_invariants(text, &projection);
+
+        let b0 = &projection.blocks[0];
+        assert!(
+            !b0.display().contains("=="),
+            "paired cross-event == delimiters must be hidden in display: {:?}",
+            b0.display()
+        );
+        assert!(
+            b0.styles().iter().any(|s| s.style == Style::Highlight),
+            "cross-event highlight must emit Style::Highlight"
+        );
+        assert!(
+            b0.styles().iter().any(|s| s.style == Style::Strong),
+            "nested strong formatting inside highlight must be preserved"
+        );
+    }
 }

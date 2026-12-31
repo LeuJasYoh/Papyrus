@@ -655,10 +655,16 @@ impl Editor {
         if self.composition.is_some() {
             return;
         }
+        self.reflow_row = None;
         self.link_target = Some(pos.clamp(0., self.document.len() as f64));
         self.pin = None;
         self.follow_caret = false;
         cx.notify();
+    }
+    #[cfg(feature = "native-smoke")]
+    pub fn visible_row_anchor(&self) -> Option<(u64, f32)> {
+        self.visible_source()
+            .map(|(start, dy)| (start, f32::from(dy)))
     }
     pub fn reveal(&mut self, range: Range<u64>, window: &mut Window, cx: &mut Context<Self>) {
         if self.document.read(range.clone()).is_err() {
@@ -1553,6 +1559,8 @@ fn strip_inline_markdown_markers(input: &str) -> String {
     s
 }
 
+#[cfg(test)]
+mod m6_tests;
 #[cfg(test)]
 mod tests {
     use super::{
