@@ -53,13 +53,38 @@ pub use theme::PdfThemeId;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use layout::{Flow, LayoutCtx, Paginator, layout_blocks};
+use native::{NativePdfConfig, PdfFontBinding, TextPaintStyle};
 use parse::{Block, document_title, parse_with_options};
 use text::{Measurer, system_fontdb};
 use theme::PdfTheme;
-use writer::{StreamingPdf, render_page};
+use writer::{StreamingPdf, render_page_on_bg};
+
+use crate::render_snapshot::{ExportContext, ExportDiagnostic, OffscreenContext};
+
+/// Metadata describing one subsetted CIDFont embedded in the exported native PDF.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PdfEmbeddedFontInfo {
+    pub pdf_name: String,
+    pub family: String,
+    pub postscript: String,
+    pub bundled_asset_id: Option<String>,
+}
+
+/// Structured report returned by [`export_with_context_report_cancellable`].
+#[derive(Debug, Clone, Default)]
+pub struct PdfExportReport {
+    pub page_count: usize,
+    pub used_fonts: Vec<PdfEmbeddedFontInfo>,
+    pub diagnostics: Vec<ExportDiagnostic>,
+    pub used_paper_pattern_xobject: bool,
+    pub native_vector_math_count: usize,
+    pub native_vector_diagram_count: usize,
+    pub used_raster_fallback: bool,
+}
 
 /// Configurable print layout options for native PDF export.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -238,13 +263,13 @@ where
     )
 }
 
-/// Export PDF using a frozen M5a [`crate::render_snapshot::ExportContext`].
+/// Export PDF using a frozen M5a/M5c [`ExportContext`], consuming the frozen
+/// theme tokens, M1 bundled font library, paper pattern, and M4a/M4b vector math
+/// and diagram pipelines.
 ///
 /// Validates strict font requirements BEFORE creating or modifying `target`.
-/// In M5a this entry point preserves existing native PDF output while freezing
-/// theme, font bundle, and presentation options cleanly for M5c's font-binding work.
 pub fn export_with_context_cancellable<F>(
-    ctx: &crate::render_snapshot::ExportContext,
+    ctx: &ExportContext,
     target: &Path,
     cancel: &AtomicBool,
     on_progress: F,
@@ -252,16 +277,82 @@ pub fn export_with_context_cancellable<F>(
 where
     F: FnMut(usize, usize),
 {
+    export_with_context_report_cancellable(ctx, target, cancel, on_progress).map(|_| ())
+}
+
+/// Export PDF using a frozen [`ExportContext`] and return a structured
+/// [`PdfExportReport`] listing embedded subsetted fonts, diagnostics, vector
+/// math/diagram counts, and paper-pattern Form XObject reuse.
+pub fn export_with_context_report_cancellable<F>(
+    ctx: &ExportContext,
+    target: &Path,
+    cancel: &AtomicBool,
+    on_progress: F,
+) -> io::Result<PdfExportReport>
+where
+    F: FnMut(usize, usize),
+{
+    // Validate frozen font assets & library build BEFORE touching `target`.
     ctx.validate()?;
-    export_with_pdf_options_cancellable(
+    let page_size = PageSize::from_name(&ctx.pdf_paper);
+    let theme = PdfTheme::from_export_context(ctx);
+    let binding = PdfFontBinding::from_export_context(ctx);
+    let default_family = ctx
+        .theme
+        .body_role
+        .families
+        .first()
+        .map(String::as_str)
+        .unwrap_or("Microsoft YaHei");
+    let offscreen = if ctx.presentation.style == crate::render_snapshot::ExportStyleMode::PrintLight
+        && ctx.theme.is_dark
+    {
+        let mut light_theme = crate::render_snapshot::ExportThemeSnapshot::fallback(false);
+        light_theme.body_role = ctx.theme.body_role.clone();
+        light_theme.code_role = ctx.theme.code_role.clone();
+        light_theme.diagram_role = ctx.theme.diagram_role.clone();
+        light_theme.typography = ctx.theme.typography.clone();
+        light_theme.font_generation = ctx.theme.font_generation;
+        let diagram_font = crate::render_snapshot::diagram_font_spec_from_frozen(
+            &light_theme.diagram_role,
+            &ctx.fonts,
+        );
+        let light_palette = light_theme.diagram_style.palette;
+        light_theme.diagram_style = crate::render_style::RenderStyle::new(
+            false,
+            &ctx.theme.id,
+            light_palette,
+            diagram_font,
+        );
+        OffscreenContext::from_theme_and_fonts(
+            &light_theme,
+            &ctx.fonts,
+            RENDER_SCALE,
+            None,
+            ctx.presentation.strict_fonts,
+        )
+    } else {
+        ctx.offscreen_context(RENDER_SCALE, None)
+    };
+    let mut report = export_core(
         &ctx.source,
         ctx.document_path.as_deref(),
         target,
         &ctx.dialect,
-        ctx.effective_pdf_options(),
+        page_size,
+        theme,
+        ctx.fonts.fontdb.clone(),
+        binding,
+        default_family,
+        Some(offscreen),
+        ctx.presentation.strict_fonts,
         cancel,
         on_progress,
-    )
+    )?;
+    let mut all_diagnostics = ctx.diagnostics.clone();
+    all_diagnostics.extend(report.diagnostics);
+    report.diagnostics = all_diagnostics;
+    Ok(report)
 }
 
 pub fn export_with_pdf_options_cancellable<F>(
@@ -271,8 +362,47 @@ pub fn export_with_pdf_options_cancellable<F>(
     dialect: &papyrus_config::DialectOptions,
     pdf_options: PdfOptions,
     cancel: &AtomicBool,
-    mut on_progress: F,
+    on_progress: F,
 ) -> io::Result<()>
+where
+    F: FnMut(usize, usize),
+{
+    let theme = PdfTheme::resolve(pdf_options.theme, pdf_options.show_page_numbers);
+    let fontdb = system_fontdb();
+    export_core(
+        source,
+        document,
+        target,
+        dialect,
+        pdf_options.page_size,
+        theme,
+        fontdb,
+        PdfFontBinding::default(),
+        "Microsoft YaHei",
+        None,
+        false,
+        cancel,
+        on_progress,
+    )
+    .map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn export_core<F>(
+    source: &str,
+    document: Option<&Path>,
+    target: &Path,
+    dialect: &papyrus_config::DialectOptions,
+    page_size: PageSize,
+    theme: PdfTheme,
+    fontdb: Arc<resvg::usvg::fontdb::Database>,
+    font_binding: PdfFontBinding,
+    default_family: &str,
+    offscreen: Option<OffscreenContext>,
+    strict_fonts: bool,
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> io::Result<PdfExportReport>
 where
     F: FnMut(usize, usize),
 {
@@ -286,7 +416,6 @@ where
         Ok(())
     }
 
-    let page_size = pdf_options.page_size;
     check_cancel(cancel)?;
     if source.len() > MAX_SOURCE_BYTES {
         return Err(invalid_input("markdown source exceeds the size limit"));
@@ -295,14 +424,52 @@ where
     check_cancel(cancel)?;
     let title = document_title(&blocks);
 
-    let fontdb = system_fontdb();
-    let mut measurer = Measurer::new(std::sync::Arc::clone(&fontdb));
+    let mut measurer = Measurer::new_with_binding(
+        Arc::clone(&fontdb),
+        font_binding.clone(),
+        default_family,
+        &theme.body_families_css,
+        &theme.mono_families_css,
+    );
+    if strict_fonts && !measurer.has_fonts() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "严格字体模式中止 PDF 导出：未找到可嵌入的 TrueType 字体",
+        ));
+    }
+
     let doc_dir = document
         .and_then(|doc| doc.parent())
         .and_then(|dir| fs::canonicalize(dir).ok());
 
-    let (pages, page_ops) =
-        paginate_with_options_and_ops(&blocks, &mut measurer, doc_dir, pdf_options)?;
+    let build_svg_body = !measurer.has_fonts();
+    let paper_bg = theme.paper_bg.clone();
+    let paper_bg_rgb = theme.paper_bg_rgb;
+    let native_config = NativePdfConfig {
+        paper_bg_rgb,
+        margin_x: theme.margin_x,
+        margin_top: theme.margin_top,
+        margin_bottom: theme.margin_bottom,
+        paper_pattern: theme.paper_pattern.clone(),
+        text_paint: TextPaintStyle {
+            highlight_rgb: theme.highlight_rgb,
+            highlight_opacity: theme.highlight_opacity,
+            highlight_fg_rgb: theme.highlight_fg_rgb,
+            link_rgb: theme.link_rgb,
+        },
+        font_binding,
+        strict_fonts,
+    };
+
+    let paginated = paginate_core(
+        &blocks,
+        &mut measurer,
+        doc_dir,
+        page_size,
+        theme,
+        offscreen,
+        build_svg_body,
+    )?;
     check_cancel(cancel)?;
 
     if target.exists() {
@@ -311,25 +478,36 @@ where
             "target PDF already exists",
         ));
     }
-    let total_pages = pages.len();
+    let total_pages = paginated.page_ops.len();
     on_progress(0, total_pages);
 
     // Primary path: genuine native PDF 1.4 vector text + subsetted TrueType CIDFonts
-    // + `/ToUnicode` CMaps + vector graphics + local PNG XObjects for math/diagrams/images.
-    if native::write_native_pdf(
-        &page_ops,
+    // + `/ToUnicode` CMaps + native vector graphics (math, diagrams, paper pattern, highlights).
+    let outcome = native::write_native_pdf(
+        &paginated.page_ops,
         page_size,
         &title,
         target,
         &fontdb,
         measurer.take_font_registry(),
+        &native_config,
         cancel,
         &mut on_progress,
-    )? {
-        return Ok(());
+    )?;
+    if outcome.written {
+        return Ok(PdfExportReport {
+            page_count: total_pages,
+            used_fonts: outcome.used_fonts,
+            diagnostics: outcome.diagnostics,
+            used_paper_pattern_xobject: outcome.used_paper_pattern_xobject,
+            native_vector_math_count: paginated.native_vector_math,
+            native_vector_diagram_count: paginated.native_vector_diagrams,
+            used_raster_fallback: false,
+        });
     }
 
-    // Graceful fallback if the host OS has zero embeddable TrueType fonts.
+    // Graceful fallback if the host OS has zero embeddable TrueType fonts (non-strict mode only).
+    let pages = &paginated.svg_pages;
     let mut pdf = StreamingPdf::create_temp_for(target, page_size)?;
     let mut total: usize = 0;
     let mut done_pages: usize = 0;
@@ -339,9 +517,10 @@ where
         .unwrap_or(4)
         .clamp(1, 8);
     if pages.len() <= 1 || batch_size <= 1 {
-        for body in &pages {
+        for body in pages {
             check_cancel(cancel)?;
-            let (jpeg, width, height) = render_page(body, options, page_size)?;
+            let (jpeg, width, height) =
+                render_page_on_bg(body, options, page_size, &paper_bg, paper_bg_rgb)?;
             total = total.saturating_add(jpeg.len());
             if total > MAX_PDF_BYTES {
                 return Err(invalid_input("PDF output exceeds the size limit"));
@@ -353,10 +532,15 @@ where
     } else {
         for chunk in pages.chunks(batch_size) {
             check_cancel(cancel)?;
+            let paper_bg_ref = paper_bg.as_str();
             let rendered: Vec<io::Result<(Vec<u8>, u32, u32)>> = std::thread::scope(|scope| {
                 let handles: Vec<_> = chunk
                     .iter()
-                    .map(|body| scope.spawn(move || render_page(body, options, page_size)))
+                    .map(|body| {
+                        scope.spawn(move || {
+                            render_page_on_bg(body, options, page_size, paper_bg_ref, paper_bg_rgb)
+                        })
+                    })
                     .collect();
                 handles
                     .into_iter()
@@ -380,7 +564,16 @@ where
         }
     }
     check_cancel(cancel)?;
-    pdf.finish_and_commit(&title, target)
+    pdf.finish_and_commit(&title, target)?;
+    Ok(PdfExportReport {
+        page_count: total_pages,
+        used_fonts: Vec::new(),
+        diagnostics: outcome.diagnostics,
+        used_paper_pattern_xobject: false,
+        native_vector_math_count: paginated.native_vector_math,
+        native_vector_diagram_count: paginated.native_vector_diagrams,
+        used_raster_fallback: true,
+    })
 }
 
 /// Lay out `source` into paginated A4 SVG page bodies (one entry per PDF page)
@@ -430,41 +623,71 @@ fn paginate(
     )
 }
 
+struct PaginatedPages {
+    svg_pages: Vec<String>,
+    page_ops: Vec<Vec<native::PdfOp>>,
+    native_vector_math: usize,
+    native_vector_diagrams: usize,
+}
+
 fn paginate_with_options(
     blocks: &[Block],
     measurer: &mut Measurer,
     doc_dir: Option<PathBuf>,
     pdf_options: PdfOptions,
 ) -> io::Result<Vec<String>> {
-    paginate_with_options_and_ops(blocks, measurer, doc_dir, pdf_options).map(|(svgs, _)| svgs)
+    let theme = PdfTheme::resolve(pdf_options.theme, pdf_options.show_page_numbers);
+    paginate_core(
+        blocks,
+        measurer,
+        doc_dir,
+        pdf_options.page_size,
+        theme,
+        None,
+        true,
+    )
+    .map(|p| p.svg_pages)
 }
 
-fn paginate_with_options_and_ops(
+fn paginate_core(
     blocks: &[Block],
     measurer: &mut Measurer,
     doc_dir: Option<PathBuf>,
-    pdf_options: PdfOptions,
-) -> io::Result<(Vec<String>, Vec<Vec<native::PdfOp>>)> {
-    let theme = PdfTheme::resolve(pdf_options.theme, pdf_options.show_page_numbers);
-    let mut paginator = Paginator::new(pdf_options.page_size, theme);
-    {
+    page_size: PageSize,
+    theme: PdfTheme,
+    offscreen: Option<OffscreenContext>,
+    build_svg_body: bool,
+) -> io::Result<PaginatedPages> {
+    let flow = Flow {
+        x: theme.margin_x,
+        width: page_size.width - 2.0 * theme.margin_x,
+        color: theme.body_color.clone(),
+        bar_x: None,
+        bar_color: theme.quote_bar.clone(),
+        bg_fill: None,
+        font_scale: 1.0,
+    };
+    let mut paginator = Paginator::new(page_size, theme);
+    let (native_vector_math, native_vector_diagrams) = {
         let mut ctx = LayoutCtx {
             measurer,
             doc_dir,
             images: 0,
+            offscreen,
+            build_svg_body,
+            native_vector_math: 0,
+            native_vector_diagrams: 0,
         };
-        let flow = Flow {
-            x: theme.margin_x,
-            width: pdf_options.page_size.width - 2.0 * theme.margin_x,
-            color: theme.body_color,
-            bar_x: None,
-            bar_color: theme.quote_bar,
-            bg_fill: None,
-            font_scale: 1.0,
-        };
-        layout_blocks(&mut paginator, &mut ctx, flow, blocks)?;
-    }
-    paginator.finish_with_ops()
+        layout_blocks(&mut paginator, &mut ctx, &flow, blocks)?;
+        (ctx.native_vector_math, ctx.native_vector_diagrams)
+    };
+    let (svg_pages, page_ops) = paginator.finish_with_ops()?;
+    Ok(PaginatedPages {
+        svg_pages,
+        page_ops,
+        native_vector_math,
+        native_vector_diagrams,
+    })
 }
 
 pub(super) fn invalid_input(message: &str) -> io::Error {

@@ -695,6 +695,22 @@ pub(crate) fn render_display_math_with_split_tags(
     source: &str,
     ink: [u8; 3],
 ) -> Option<(RgbaImage, Vec<(String, f32)>)> {
+    let [r, g, b] = ink.map(|v| f32::from(v) / 255.);
+    render_display_math_with_split_tags_inner(source, [r, g, b, 1.0], None)
+}
+
+pub(crate) fn render_display_math_with_split_tags_with_context(
+    source: &str,
+    ctx: &crate::render_snapshot::OffscreenContext,
+) -> Option<(RgbaImage, Vec<(String, f32)>)> {
+    render_display_math_with_split_tags_inner(source, ctx.math_default_ink, Some(ctx))
+}
+
+fn render_display_math_with_split_tags_inner(
+    source: &str,
+    default_ink: [f32; 4],
+    offscreen: Option<&crate::render_snapshot::OffscreenContext>,
+) -> Option<(RgbaImage, Vec<(String, f32)>)> {
     let trimmed = source.trim();
     if trimmed.is_empty() || trimmed.len() > 65536 || !trimmed.contains(r"\tag{") {
         return None;
@@ -706,15 +722,33 @@ pub(crate) fn render_display_math_with_split_tags(
     crate::math::check_source(&stripped).ok()?;
     let prepared = crate::math::katex_ext::preprocess(&stripped).ok()?;
     let nodes = ratex_parser::parse(&prepared.source).ok()?;
-    let [r, g, b] = ink.map(|v| f32::from(v) / 255.);
-    let default_ink = [r, g, b, 1.0];
     let base_options = ratex_layout::LayoutOptions {
         style: MathStyle::Display,
         color: Color::BLACK,
         ..Default::default()
     };
     let alt_options = base_options.with_color(crate::math::ALT_PROBE_COLOR);
-    let fallback = fallback_metrics_for(&stripped);
+    let fallback = if let Some(ctx) = offscreen {
+        let mut families = Vec::with_capacity(1 + ctx.language_fallbacks.len());
+        if !ctx.default_font_family.trim().is_empty() {
+            families.push(ctx.default_font_family.clone());
+        }
+        for fb in &ctx.language_fallbacks {
+            if !fb.trim().is_empty() && !families.iter().any(|f| f == fb) {
+                families.push(fb.clone());
+            }
+        }
+        fallback_metrics_for_context(
+            &stripped,
+            ctx.font_hash,
+            ctx.font_generation,
+            &ctx.fontdb,
+            &families,
+            ctx.render_style.font.weight,
+        )
+    } else {
+        fallback_metrics_for(&stripped)
+    };
     let root = if let Some(ref fb) = fallback {
         ratex_layout::layout_with_fallback_metrics(&nodes, &base_options, Arc::clone(fb))
     } else {
@@ -792,19 +826,52 @@ pub(crate) fn render_display_math_with_split_tags(
         padding,
         ..Default::default()
     };
-    let outer_svg = render_to_svg_with_color_syntax(&list, &opts, SvgColorSyntax::Rgb);
-    let svg = crate::math::katex_ext::splice_reflected_svgs(
-        outer_svg,
-        &prepared.reflect_boxes,
-        &anchors,
-        &alt_anchors,
-        &base_options,
-        default_ink,
-        fallback.as_ref(),
-        font_size,
-        padding,
-    )?;
-    let img = crate::vector::generated_pixels(&svg, 72. / 96.)?;
+    let (svg, img) = if let Some(ctx) = offscreen {
+        let family_stack = svg_font_family_stack(&ctx.default_font_family, &ctx.language_fallbacks);
+        let weight = ctx.render_style.font.weight;
+        let outer_svg = crate::math::katex_ext::render_display_list_svg_with_fallback_font(
+            &list,
+            &opts,
+            &family_stack,
+            weight,
+        );
+        let svg = crate::math::katex_ext::splice_reflected_svgs_with_fallback_font(
+            outer_svg,
+            &prepared.reflect_boxes,
+            &anchors,
+            &alt_anchors,
+            &base_options,
+            default_ink,
+            fallback.as_ref(),
+            font_size,
+            padding,
+            Some((&family_stack, weight)),
+        )?;
+        let (img, _) = crate::vector::generated_pixels_with_size_fontdb_and_bg(
+            &svg,
+            72. / 96.,
+            ctx.fontdb.clone(),
+            &ctx.default_font_family,
+            ctx.target_background,
+        )?;
+        (svg, img)
+    } else {
+        let outer_svg = render_to_svg_with_color_syntax(&list, &opts, SvgColorSyntax::Rgb);
+        let svg = crate::math::katex_ext::splice_reflected_svgs(
+            outer_svg,
+            &prepared.reflect_boxes,
+            &anchors,
+            &alt_anchors,
+            &base_options,
+            default_ink,
+            fallback.as_ref(),
+            font_size,
+            padding,
+        )?;
+        let img = crate::vector::generated_pixels(&svg, 72. / 96.)?;
+        (svg, img)
+    };
+    let _ = svg;
     Some((img, positioned))
 }
 

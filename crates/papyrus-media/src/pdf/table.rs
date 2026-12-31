@@ -14,7 +14,7 @@ use super::text::{FontSpec, Line, Measurer, Piece, wrap_pieces};
 pub(super) fn layout_table(
     paginator: &mut Paginator,
     ctx: &mut LayoutCtx<'_>,
-    flow: Flow,
+    flow: &Flow,
     aligns: &[Alignment],
     header_rows: usize,
     grid: &[Vec<GridSlot>],
@@ -26,7 +26,7 @@ pub(super) fn layout_table(
     if total_rows == 0 || cols == 0 {
         return Ok(());
     }
-    let theme = paginator.theme();
+    let theme = paginator.theme().clone();
     let pad_x = theme.table_pad_x;
     let pad_y = theme.table_pad_y;
     let table_lh = theme.table_lh;
@@ -51,6 +51,7 @@ pub(super) fn layout_table(
                     let pieces = tokenize_with_inline_math(
                         &cell.inlines,
                         ctx,
+                        &theme,
                         font,
                         flow.width,
                         table_lh * 1.4,
@@ -218,10 +219,10 @@ pub(super) fn layout_table(
         pad_x,
         pad_y,
         table_lh,
-        header_bg: theme.table_header_bg,
-        border_color: theme.table_border,
-        header_rule_color: theme.table_header_rule,
-        text_color: theme.body_color,
+        header_bg: &theme.table_header_bg,
+        border_color: &theme.table_border,
+        header_rule_color: &theme.table_header_rule,
+        text_color: &theme.body_color,
         three_line,
     };
 
@@ -350,10 +351,10 @@ struct TableRenderCtx<'a> {
     pad_x: f32,
     pad_y: f32,
     table_lh: f32,
-    header_bg: &'static str,
-    border_color: &'static str,
-    header_rule_color: &'static str,
-    text_color: &'static str,
+    header_bg: &'a str,
+    border_color: &'a str,
+    header_rule_color: &'a str,
+    text_color: &'a str,
     three_line: bool,
 }
 

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use image::{ImageFormat, ImageReader};
 
 use crate::export::{MAX_SVG_EXPORT_PIXELS, MAX_SVG_EXPORT_SIDE, looks_like_svg, rasterize_svg};
+use crate::render_snapshot::OffscreenContext;
 
 use super::{
     MAX_IMAGE_DECODE_BYTES, MAX_IMAGE_FILE_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_IMAGES,
@@ -27,7 +28,20 @@ pub(super) enum ResolvedImage {
 ///
 /// Remote references and directory escapes are hard errors; missing files,
 /// unsupported formats and decode failures degrade to a placeholder.
+#[cfg(test)]
 pub(super) fn resolve_image(doc_dir: Option<&Path>, dest: &str) -> io::Result<ResolvedImage> {
+    resolve_image_with_context(doc_dir, dest, None, [255, 255, 255])
+}
+
+/// Resolve a Markdown image destination against the document directory using an
+/// optional frozen [`OffscreenContext`] (M1 `fontdb` + bounded SVG safety envelope)
+/// and flattening alpha against `bg_rgb` (paper background).
+pub(super) fn resolve_image_with_context(
+    doc_dir: Option<&Path>,
+    dest: &str,
+    offscreen: Option<&OffscreenContext>,
+    bg_rgb: [u8; 3],
+) -> io::Result<ResolvedImage> {
     let dest = dest.trim();
     if dest.is_empty() {
         return Ok(ResolvedImage::Placeholder);
@@ -71,7 +85,19 @@ pub(super) fn resolve_image(doc_dir: Option<&Path>, dest: &str) -> io::Result<Re
     let format = match image::guess_format(&bytes) {
         Ok(format @ (ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Bmp)) => format,
         _ if looks_like_svg(&decoded, &bytes) => {
-            let Ok(rgba) = rasterize_svg(&bytes, MAX_SVG_EXPORT_SIDE, MAX_SVG_EXPORT_PIXELS) else {
+            let rgba_res = if let Some(ctx) = offscreen {
+                crate::vector::audited_pixels_with_size_and_context(
+                    &bytes,
+                    ctx.scale,
+                    MAX_SVG_EXPORT_SIDE.min(MAX_IMAGE_SIDE),
+                    MAX_SVG_EXPORT_SIDE.min(MAX_IMAGE_SIDE),
+                    ctx,
+                )
+                .map(|(img, _)| img)
+            } else {
+                rasterize_svg(&bytes, MAX_SVG_EXPORT_SIDE, MAX_SVG_EXPORT_PIXELS)
+            };
+            let Ok(rgba) = rgba_res else {
                 return Ok(ResolvedImage::Placeholder);
             };
             let (width, height) = rgba.dimensions();
@@ -83,7 +109,7 @@ pub(super) fn resolve_image(doc_dir: Option<&Path>, dest: &str) -> io::Result<Re
             {
                 return Ok(ResolvedImage::Placeholder);
             }
-            let png = encode_flattened_png(&rgba)?;
+            let png = encode_flattened_png_on(&rgba, bg_rgb)?;
             if png.len() as u64 > MAX_IMAGE_FILE_BYTES {
                 return Ok(ResolvedImage::Placeholder);
             }
@@ -131,7 +157,7 @@ pub(super) fn resolve_image(doc_dir: Option<&Path>, dest: &str) -> io::Result<Re
     };
     let rgba = decoded_image.into_rgba8();
     let (width, height) = rgba.dimensions();
-    let png = encode_flattened_png(&rgba)?;
+    let png = encode_flattened_png_on(&rgba, bg_rgb)?;
     Ok(ResolvedImage::Loaded {
         png_base64: base64_encode(&png),
         png_bytes: Arc::new(png),
@@ -140,18 +166,27 @@ pub(super) fn resolve_image(doc_dir: Option<&Path>, dest: &str) -> io::Result<Re
     })
 }
 
-/// Flatten alpha over white and encode as PNG for the page SVG data URI.
-pub(super) fn encode_flattened_png(rgba: &image::RgbaImage) -> io::Result<Vec<u8>> {
+/// Flatten alpha over `bg_rgb` (paper background) and encode as lossless PNG.
+pub(super) fn encode_flattened_png_on(
+    rgba: &image::RgbaImage,
+    bg_rgb: [u8; 3],
+) -> io::Result<Vec<u8>> {
     let (width, height) = rgba.dimensions();
     let mut rgb = image::RgbImage::new(width, height);
     for (x, y, pixel) in rgba.enumerate_pixels() {
         let alpha = u32::from(pixel[3]);
-        let blend =
-            |channel: u8| ((u32::from(channel) * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
+        let inv = 255 - alpha;
+        let blend = |channel: u8, bg: u8| {
+            ((u32::from(channel) * alpha + u32::from(bg) * inv + 127) / 255) as u8
+        };
         rgb.put_pixel(
             x,
             y,
-            image::Rgb([blend(pixel[0]), blend(pixel[1]), blend(pixel[2])]),
+            image::Rgb([
+                blend(pixel[0], bg_rgb[0]),
+                blend(pixel[1], bg_rgb[1]),
+                blend(pixel[2], bg_rgb[2]),
+            ]),
         );
     }
     let mut png = Cursor::new(Vec::new());
@@ -172,24 +207,62 @@ pub(super) fn image_size(max_width: f32, max_height: f32, width: u32, height: u3
     (draw_w, draw_h)
 }
 
-pub(super) fn resolve_rich(
+pub(super) fn resolve_rich_with_context(
     current_images: usize,
     kind: crate::rich::Kind,
     src: &str,
+    offscreen: Option<&OffscreenContext>,
+    bg_rgb: [u8; 3],
 ) -> io::Result<Option<ResolvedImage>> {
     if current_images >= MAX_IMAGES {
         return Ok(None);
     }
-    let Some(img) = crate::rich::render(kind, src, [25; 3]) else {
+    let Some((img, natural_w, natural_h)) = (match (kind, offscreen) {
+        (crate::rich::Kind::Mermaid, Some(ctx)) => {
+            crate::rich::diagram_preview_with_context(src, ctx)
+                .map(|(img, (w, h))| (img, w.ceil().max(1.0) as u32, h.ceil().max(1.0) as u32))
+        }
+        (crate::rich::Kind::Display, Some(ctx)) => {
+            crate::rich::math_preview_with_context(src, true, ctx).map(|img| {
+                let scale = kind.export_scale();
+                let w = (img.width() as f32 * scale).ceil().max(1.0) as u32;
+                let h = (img.height() as f32 * scale).ceil().max(1.0) as u32;
+                (img, w, h)
+            })
+        }
+        (crate::rich::Kind::Inline, Some(ctx)) => {
+            crate::rich::math_preview_with_context(src, false, ctx).map(|img| {
+                let scale = kind.export_scale();
+                let w = (img.width() as f32 * scale).ceil().max(1.0) as u32;
+                let h = (img.height() as f32 * scale).ceil().max(1.0) as u32;
+                (img, w, h)
+            })
+        }
+        (crate::rich::Kind::Svg | crate::rich::Kind::InlineSvg, Some(ctx)) => {
+            crate::rich::standalone_svg_with_context(
+                src,
+                MAX_SVG_EXPORT_SIDE.min(MAX_IMAGE_SIDE),
+                MAX_SVG_EXPORT_SIDE.min(MAX_IMAGE_SIDE),
+                ctx,
+            )
+            .ok()
+            .map(|(img, (w, h))| (img, w.ceil().max(1.0) as u32, h.ceil().max(1.0) as u32))
+        }
+        _ => crate::rich::render(kind, src, [25; 3]).map(|img| {
+            let scale = kind.export_scale();
+            let w = (img.width() as f32 * scale).ceil().max(1.0) as u32;
+            let h = (img.height() as f32 * scale).ceil().max(1.0) as u32;
+            (img, w, h)
+        }),
+    }) else {
         return Ok(None);
     };
-    let scale = kind.export_scale();
-    let png = encode_flattened_png(&img)?;
+    let png = encode_flattened_png_on(&img, bg_rgb)?;
     Ok(Some(ResolvedImage::Loaded {
         png_base64: base64_encode(&png),
         png_bytes: Arc::new(png),
-        width: (img.width() as f32 * scale).ceil() as u32,
-        height: (img.height() as f32 * scale).ceil() as u32,
+        width: natural_w,
+        height: natural_h,
     }))
 }
 

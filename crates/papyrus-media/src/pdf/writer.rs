@@ -7,18 +7,20 @@ use resvg::{tiny_skia, usvg};
 
 use super::{JPEG_QUALITY, PageSize, RENDER_SCALE, invalid_data};
 
-/// Rasterize one page SVG body and JPEG-encode it.
-pub(super) fn render_page(
+/// Rasterize one page SVG body over `paper_bg` (`#RRGGBB`) and JPEG-encode it.
+pub(super) fn render_page_on_bg(
     body: &str,
     options: &usvg::Options<'static>,
     page_size: PageSize,
+    paper_bg: &str,
+    paper_bg_rgb: [u8; 3],
 ) -> io::Result<(Vec<u8>, u32, u32)> {
     let page_w = page_size.width;
     let page_h = page_size.height;
     let svg = format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{page_w:.2}\" height=\"{page_h:.2}\" \
          viewBox=\"0 0 {page_w:.2} {page_h:.2}\">\
-         <rect x=\"0\" y=\"0\" width=\"{page_w:.2}\" height=\"{page_h:.2}\" fill=\"white\"/>{body}</svg>"
+         <rect x=\"0\" y=\"0\" width=\"{page_w:.2}\" height=\"{page_h:.2}\" fill=\"{paper_bg}\"/>{body}</svg>"
     );
     let tree = usvg::Tree::from_str(&svg, options)
         .map_err(|err| invalid_data(&format!("page SVG failed to parse: {err}")))?;
@@ -26,7 +28,12 @@ pub(super) fn render_page(
     let height = (page_h * RENDER_SCALE).ceil() as u32;
     let mut pixmap = tiny_skia::Pixmap::new(width, height)
         .ok_or_else(|| invalid_data("failed to allocate the page raster"))?;
-    pixmap.fill(tiny_skia::Color::WHITE);
+    pixmap.fill(tiny_skia::Color::from_rgba8(
+        paper_bg_rgb[0],
+        paper_bg_rgb[1],
+        paper_bg_rgb[2],
+        255,
+    ));
     resvg::render(
         &tree,
         tiny_skia::Transform::from_scale(RENDER_SCALE, RENDER_SCALE),

@@ -17,8 +17,9 @@ pub(super) struct Style {
     pub(super) strike: bool,
     pub(super) underline: bool,
     pub(super) highlight: bool,
+    pub(super) link: bool,
     pub(super) script: Option<Script>,
-    pub(super) color: Option<&'static str>,
+    pub(super) color: Option<[u8; 3]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -874,8 +875,9 @@ fn inline_run(
                 out.extend(inner);
             }
             Event::Start(Tag::Link { .. }) => {
-                // Links render as their plain text; destinations are dropped.
-                let inner = collect_inlines(events, budget, TagEnd::Link, depth + 1)?;
+                // Links render as their styled plain text; destinations are dropped.
+                let mut inner = collect_inlines(events, budget, TagEnd::Link, depth + 1)?;
+                apply_style(&mut inner, |style| style.link = true);
                 out.extend(inner);
             }
             Event::Start(Tag::Image { dest_url, .. }) => {
@@ -921,7 +923,7 @@ fn inline_run(
                     &num.to_string(),
                     Style {
                         script: Some(Script::Super),
-                        color: Some("#1F5F99"),
+                        link: true,
                         ..Style::default()
                     },
                     budget,
@@ -1033,7 +1035,8 @@ fn collect_inline_html_tag(
                 out.extend(inner);
             }
             Event::Start(Tag::Link { .. }) => {
-                let inner = collect_inlines(events, budget, TagEnd::Link, depth + 1)?;
+                let mut inner = collect_inlines(events, budget, TagEnd::Link, depth + 1)?;
+                apply_style(&mut inner, |style| style.link = true);
                 out.extend(inner);
             }
             Event::Start(Tag::Image { dest_url, .. }) => {
@@ -1068,7 +1071,7 @@ fn collect_inline_html_tag(
                     &num.to_string(),
                     Style {
                         script: Some(Script::Super),
-                        color: Some("#1F5F99"),
+                        link: true,
                         ..Style::default()
                     },
                     budget,

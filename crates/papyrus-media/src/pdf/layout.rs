@@ -2,12 +2,14 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use pulldown_cmark::BlockQuoteKind;
-
 use super::images::{
-    ResolvedImage, base64_encode, encode_flattened_png, image_size, resolve_image, resolve_rich,
+    ResolvedImage, base64_encode, encode_flattened_png_on, image_size, resolve_image_with_context,
+    resolve_rich_with_context,
 };
-use super::native::{LineSegment, PdfOp, TextAnchor, parse_hex_rgb};
+use super::native::{
+    LineSegment, PdfOp, PdfVectorGraphic, TextAnchor, diagram_scene_to_vector_graphic,
+    math_scene_to_vector_graphic, parse_hex_rgb,
+};
 use super::parse::{Block, Inline, Script, Style};
 use super::table::layout_table;
 use super::text::{
@@ -19,18 +21,19 @@ use super::{
     BASELINE_FACTOR, CELL_PAD, CODE_LH, CODE_PAD, LIST_INDENT, MAX_IMAGES, MAX_PAGE_ELEMENTS,
     MAX_PAGES, PageSize, QUOTE_INDENT, TABLE_LH, invalid_input,
 };
+use crate::render_snapshot::OffscreenContext;
 
 /// Horizontal flow context for a block container.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Flow {
     pub(super) x: f32,
     pub(super) width: f32,
-    pub(super) color: &'static str,
+    pub(super) color: String,
     /// Optional vertical accent bar drawn at this x for every line (quotes & alerts).
     pub(super) bar_x: Option<f32>,
-    pub(super) bar_color: &'static str,
+    pub(super) bar_color: String,
     /// Optional subtle background band drawn behind every line (alerts).
-    pub(super) bg_fill: Option<(f32, f32, &'static str)>,
+    pub(super) bg_fill: Option<(f32, f32, String)>,
     /// Font scale multiplier (e.g. `0.86` for footnote definitions).
     pub(super) font_scale: f32,
 }
@@ -39,6 +42,24 @@ pub(super) struct LayoutCtx<'a> {
     pub(super) measurer: &'a mut Measurer,
     pub(super) doc_dir: Option<PathBuf>,
     pub(super) images: usize,
+    pub(super) offscreen: Option<OffscreenContext>,
+    pub(super) build_svg_body: bool,
+    pub(super) native_vector_math: usize,
+    pub(super) native_vector_diagrams: usize,
+}
+
+enum PreparedBlockMedia {
+    Raster(ResolvedImage),
+    Vector {
+        graphic: Arc<PdfVectorGraphic>,
+        natural_w_pt: f32,
+        natural_h_pt: f32,
+        svg_fallback: Option<String>,
+    },
+    DisplayMathTags {
+        rgba: image::RgbaImage,
+        tags: Vec<(String, f32)>,
+    },
 }
 
 /// Accumulates SVG bodies and native vector `PdfOp`s per page while tracking the vertical cursor.
@@ -55,6 +76,7 @@ pub(super) struct Paginator {
 
 impl Paginator {
     pub(super) fn new(page_size: PageSize, theme: PdfTheme) -> Self {
+        let margin_top = theme.margin_top;
         Self {
             page_size,
             theme,
@@ -62,13 +84,13 @@ impl Paginator {
             body: String::new(),
             op_pages: Vec::new(),
             ops: Vec::new(),
-            y: theme.margin_top,
+            y: margin_top,
             elements: 0,
         }
     }
 
-    pub(super) fn theme(&self) -> PdfTheme {
-        self.theme
+    pub(super) fn theme(&self) -> &PdfTheme {
+        &self.theme
     }
 
     pub(super) fn content_top(&self) -> f32 {
@@ -198,6 +220,32 @@ impl Paginator {
         ))
     }
 
+    pub(super) fn vector_graphic(
+        &mut self,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        graphic: Arc<PdfVectorGraphic>,
+        svg_fallback_png_base64: Option<&str>,
+    ) -> io::Result<()> {
+        self.ops.push(PdfOp::VectorGraphic {
+            x,
+            y,
+            width,
+            height,
+            graphic,
+        });
+        if let Some(png_base64) = svg_fallback_png_base64 {
+            self.emit(format!(
+                "<image x=\"{x:.2}\" y=\"{y:.2}\" width=\"{width:.2}\" height=\"{height:.2}\" \
+                 preserveAspectRatio=\"none\" href=\"data:image/png;base64,{png_base64}\"/>"
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
     pub(super) fn anchored_text(
         &mut self,
         x: f32,
@@ -259,22 +307,41 @@ impl Paginator {
         while i < line.pieces.len() {
             if let Some((_, offset, img)) = formulas.next_if(|(index, _, _)| *index == i) {
                 let left = x + offset;
-                let top = baseline - base.size * 0.33 - img.height * 0.5;
-                images.push_str(&format!(
-                    r#"<image x="{left:.2}" y="{top:.2}" width="{:.2}" height="{:.2}" href="data:image/png;base64,{}"/>"#,
-                    img.width, img.height, img.png
-                ));
+                let top = if let Some(ref graphic) = img.vector
+                    && let Some(base_off) = graphic.baseline_offset
+                {
+                    let sy = img.height / graphic.height.max(0.001);
+                    baseline - base_off * sy
+                } else {
+                    baseline - base.size * 0.33 - img.height * 0.5
+                };
+                if !img.png.is_empty() {
+                    images.push_str(&format!(
+                        r#"<image x="{left:.2}" y="{top:.2}" width="{:.2}" height="{:.2}" href="data:image/png;base64,{}"/>"#,
+                        img.width, img.height, img.png
+                    ));
+                }
                 svg.push_str(&format!(
                     r#"<tspan x="{:.2}">&#x200B;</tspan>"#,
                     left + img.width
                 ));
-                segments.push(LineSegment::Formula {
-                    offset_x: *offset,
-                    top_y: top,
-                    width: img.width,
-                    height: img.height,
-                    png_bytes: Arc::clone(&img.png_bytes),
-                });
+                if let Some(ref graphic) = img.vector {
+                    segments.push(LineSegment::VectorFormula {
+                        offset_x: *offset,
+                        top_y: top,
+                        width: img.width,
+                        height: img.height,
+                        graphic: Arc::clone(graphic),
+                    });
+                } else {
+                    segments.push(LineSegment::Formula {
+                        offset_x: *offset,
+                        top_y: top,
+                        width: img.width,
+                        height: img.height,
+                        png_bytes: Arc::clone(&img.png_bytes),
+                    });
+                }
                 i += 1;
                 continue;
             }
@@ -300,6 +367,7 @@ impl Paginator {
                 || style.strike
                 || style.underline
                 || style.highlight
+                || style.link
                 || style.script.is_some()
                 || style.color.is_some();
             if styled {
@@ -338,10 +406,13 @@ impl Paginator {
                 } else if style.underline {
                     svg.push_str(" text-decoration=\"underline\"");
                 }
-                if let Some(color) = style.color {
-                    svg.push_str(&format!(" fill=\"{color}\""));
+                if let Some([r, g, b]) = style.color {
+                    svg.push_str(&format!(" fill=\"#{r:02X}{g:02X}{b:02X}\""));
                 } else if style.highlight {
-                    svg.push_str(" fill=\"#854D0E\"");
+                    let [r, g, b] = self.theme.highlight_fg_rgb;
+                    svg.push_str(&format!(" fill=\"#{r:02X}{g:02X}{b:02X}\""));
+                } else if style.link {
+                    svg.push_str(&format!(" fill=\"{}\"", self.theme.accent_link));
                 }
                 svg.push('>');
             }
@@ -384,7 +455,7 @@ impl Paginator {
                 mono: false,
                 serif: self.theme.serif_body,
             };
-            let rgb = parse_hex_rgb(self.theme.footer_color);
+            let rgb = parse_hex_rgb(&self.theme.footer_color);
             for (idx, (page, ops)) in self.pages.iter_mut().zip(&mut self.op_pages).enumerate() {
                 let label = format!("{} / {}", idx + 1, total);
                 page.push_str(&format!(
@@ -411,10 +482,21 @@ impl Paginator {
 /// Draw one wrapped text line, advancing the cursor by `line_height`.
 fn draw_line(
     paginator: &mut Paginator,
-    flow: Flow,
+    flow: &Flow,
     line: &Line,
     base: FontSpec,
     line_height: f32,
+) -> io::Result<()> {
+    draw_line_aligned(paginator, flow, line, base, line_height, false)
+}
+
+fn draw_line_aligned(
+    paginator: &mut Paginator,
+    flow: &Flow,
+    line: &Line,
+    base: FontSpec,
+    line_height: f32,
+    centered: bool,
 ) -> io::Result<()> {
     let extra = line
         .formulas
@@ -423,55 +505,197 @@ fn draw_line(
         .fold(0.0f32, f32::max);
     let line_height = line_height + extra;
     paginator.ensure_space(line_height)?;
-    if let Some((bg_x, bg_w, bg_color)) = flow.bg_fill {
+    if let Some((bg_x, bg_w, ref bg_color)) = flow.bg_fill {
         paginator.rect(bg_x, paginator.y, bg_w, line_height, bg_color)?;
     }
     if let Some(bar_x) = flow.bar_x {
-        paginator.rect(bar_x, paginator.y, 2.8, line_height, flow.bar_color)?;
+        paginator.rect(bar_x, paginator.y, 2.8, line_height, &flow.bar_color)?;
     }
     let baseline = paginator.y + base.size * BASELINE_FACTOR + extra * 0.5;
-    paginator.text_line(line, flow.x, baseline, base, flow.color)?;
+    let draw_x = if centered {
+        flow.x + ((flow.width - line.width) * 0.5).max(0.0)
+    } else {
+        flow.x
+    };
+    paginator.text_line(line, draw_x, baseline, base, &flow.color)?;
     paginator.y += line_height;
     Ok(())
 }
 
-fn draw_container_spacer(paginator: &mut Paginator, flow: Flow, height: f32) -> io::Result<()> {
+fn draw_container_spacer(paginator: &mut Paginator, flow: &Flow, height: f32) -> io::Result<()> {
     if height <= 0.01 {
         return Ok(());
     }
     if paginator.y + height <= paginator.content_bottom() + 0.01 {
-        if let Some((bg_x, bg_w, bg_color)) = flow.bg_fill {
+        if let Some((bg_x, bg_w, ref bg_color)) = flow.bg_fill {
             paginator.rect(bg_x, paginator.y, bg_w, height, bg_color)?;
         }
         if let Some(bar_x) = flow.bar_x {
-            paginator.rect(bar_x, paginator.y, 2.8, height, flow.bar_color)?;
+            paginator.rect(bar_x, paginator.y, 2.8, height, &flow.bar_color)?;
         }
     }
     paginator.y += height;
     Ok(())
 }
 
-/// Papyrus-branded semantic styling for GFM Alerts (restrained paper-and-ink palette).
-fn alert_style(kind: BlockQuoteKind) -> (&'static str, &'static str, &'static str) {
+fn fit_pt_box(max_w: f32, max_h: f32, natural_w: f32, natural_h: f32) -> (f32, f32) {
+    let nw = natural_w.max(1.0);
+    let nh = natural_h.max(1.0);
+    let scale = (max_w / nw).min(max_h / nh).min(1.0);
+    ((nw * scale).max(1.0), (nh * scale).max(1.0))
+}
+
+fn context_math_font_args(
+    ctx: &LayoutCtx<'_>,
+) -> (Arc<resvg::usvg::fontdb::Database>, Vec<String>, u16) {
+    if let Some(ref off) = ctx.offscreen {
+        let mut families = Vec::with_capacity(1 + off.language_fallbacks.len());
+        if !off.default_font_family.trim().is_empty() {
+            families.push(off.default_font_family.clone());
+        }
+        for fb in &off.language_fallbacks {
+            if !fb.trim().is_empty() && !families.iter().any(|f| f == fb) {
+                families.push(fb.clone());
+            }
+        }
+        (off.fontdb.clone(), families, off.render_style.font.weight)
+    } else {
+        (
+            ctx.measurer.options().fontdb.clone(),
+            vec!["Microsoft YaHei".to_owned()],
+            400,
+        )
+    }
+}
+
+fn prepare_block_rich(
+    ctx: &mut LayoutCtx<'_>,
+    theme: &PdfTheme,
+    kind: crate::rich::Kind,
+    src: &str,
+    font_scale: f32,
+) -> io::Result<Option<PreparedBlockMedia>> {
+    if ctx.images >= MAX_IMAGES {
+        return Ok(None);
+    }
     match kind {
-        BlockQuoteKind::Note => ("Note", "#1F5F99", "#F3F6FA"),
-        BlockQuoteKind::Tip => ("Tip", "#1E6F50", "#F2F8F5"),
-        BlockQuoteKind::Important => ("Important", "#6B46A8", "#F6F3FA"),
-        BlockQuoteKind::Warning => ("Warning", "#9A6314", "#FAF7F0"),
-        BlockQuoteKind::Caution => ("Caution", "#B83232", "#FCF3F3"),
+        crate::rich::Kind::Display => {
+            let split = if let Some(ref off) = ctx.offscreen {
+                crate::rich::render_display_math_with_split_tags_with_context(src, off)
+            } else {
+                crate::rich::render_display_math_with_split_tags(src, [25; 3])
+            };
+            if let Some((rgba, tags)) = split {
+                return Ok(Some(PreparedBlockMedia::DisplayMathTags { rgba, tags }));
+            }
+            let (fontdb, families, weight) = context_math_font_args(ctx);
+            let math_pt = (theme.body_size * font_scale * 1.15).clamp(9.5, 22.0);
+            if let Some(graphic) = math_scene_to_vector_graphic(
+                src,
+                true,
+                math_pt,
+                theme.math_default_ink,
+                fontdb,
+                &families,
+                weight,
+            ) {
+                let svg_fallback = if ctx.build_svg_body {
+                    resolve_rich_with_context(
+                        ctx.images,
+                        kind,
+                        src,
+                        ctx.offscreen.as_ref(),
+                        theme.paper_bg_rgb,
+                    )?
+                    .and_then(|res| match res {
+                        ResolvedImage::Loaded { png_base64, .. } => Some(png_base64),
+                        ResolvedImage::Placeholder => None,
+                    })
+                } else {
+                    None
+                };
+                ctx.native_vector_math += 1;
+                let natural_w_pt = graphic.width;
+                let natural_h_pt = graphic.height;
+                return Ok(Some(PreparedBlockMedia::Vector {
+                    graphic: Arc::new(graphic),
+                    natural_w_pt,
+                    natural_h_pt,
+                    svg_fallback,
+                }));
+            }
+            Ok(resolve_rich_with_context(
+                ctx.images,
+                kind,
+                src,
+                ctx.offscreen.as_ref(),
+                theme.paper_bg_rgb,
+            )?
+            .map(PreparedBlockMedia::Raster))
+        }
+        crate::rich::Kind::Mermaid => {
+            let style = ctx
+                .offscreen
+                .as_ref()
+                .map(|o| o.render_style.clone())
+                .unwrap_or_else(|| crate::render_style::RenderStyle::fallback(theme.is_dark));
+            if let Some(graphic) = diagram_scene_to_vector_graphic(src, &style) {
+                let svg_fallback = if ctx.build_svg_body {
+                    resolve_rich_with_context(
+                        ctx.images,
+                        kind,
+                        src,
+                        ctx.offscreen.as_ref(),
+                        theme.paper_bg_rgb,
+                    )?
+                    .and_then(|res| match res {
+                        ResolvedImage::Loaded { png_base64, .. } => Some(png_base64),
+                        ResolvedImage::Placeholder => None,
+                    })
+                } else {
+                    None
+                };
+                ctx.native_vector_diagrams += 1;
+                // Native `papyrus-diagram` scene units are CSS px -> convert 96px to 72pt.
+                let natural_w_pt = graphic.width * 0.75;
+                let natural_h_pt = graphic.height * 0.75;
+                return Ok(Some(PreparedBlockMedia::Vector {
+                    graphic: Arc::new(graphic),
+                    natural_w_pt,
+                    natural_h_pt,
+                    svg_fallback,
+                }));
+            }
+            Ok(resolve_rich_with_context(
+                ctx.images,
+                kind,
+                src,
+                ctx.offscreen.as_ref(),
+                theme.paper_bg_rgb,
+            )?
+            .map(PreparedBlockMedia::Raster))
+        }
+        _ => Ok(resolve_rich_with_context(
+            ctx.images,
+            kind,
+            src,
+            ctx.offscreen.as_ref(),
+            theme.paper_bg_rgb,
+        )?
+        .map(PreparedBlockMedia::Raster)),
     }
 }
 
 pub(super) fn layout_blocks(
     paginator: &mut Paginator,
     ctx: &mut LayoutCtx<'_>,
-    flow: Flow,
+    flow: &Flow,
     blocks: &[Block],
 ) -> io::Result<()> {
-    let theme = paginator.theme();
+    let theme = paginator.theme().clone();
     let body_lh = theme.body_lh * flow.font_scale;
-    // Keep at most one decoded standalone image for the next paragraph.
-    let mut pending = None;
+    // Keep at most one prepared standalone media item for the next paragraph.
+    let mut pending: Option<PreparedBlockMedia> = None;
     for (index, block) in blocks.iter().enumerate() {
         match block {
             Block::MetaHeader { title, meta_line } => {
@@ -490,16 +714,18 @@ pub(super) fn layout_blocks(
                         style: Style::default(),
                     }];
                     let lines = wrap_pieces(&tokenize(&inlines), base, flow.width, ctx.measurer)?;
+                    let heading_flow = Flow {
+                        color: theme.heading_color.clone(),
+                        ..flow.clone()
+                    };
                     for line in &lines {
-                        draw_line(
+                        draw_line_aligned(
                             paginator,
-                            Flow {
-                                color: theme.heading_color,
-                                ..flow
-                            },
+                            &heading_flow,
                             line,
                             base,
                             lh,
+                            theme.h1_centered && flow.bar_x.is_none(),
                         )?;
                     }
                     paginator.y += 4.0;
@@ -519,17 +745,12 @@ pub(super) fn layout_blocks(
                         style: Style::default(),
                     }];
                     let lines = wrap_pieces(&tokenize(&inlines), base, flow.width, ctx.measurer)?;
+                    let meta_flow = Flow {
+                        color: theme.muted_color.clone(),
+                        ..flow.clone()
+                    };
                     for line in &lines {
-                        draw_line(
-                            paginator,
-                            Flow {
-                                color: theme.muted_color,
-                                ..flow
-                            },
-                            line,
-                            base,
-                            lh,
-                        )?;
+                        draw_line(paginator, &meta_flow, line, base, lh)?;
                     }
                     paginator.y += 6.0;
                 }
@@ -564,8 +785,14 @@ pub(super) fn layout_blocks(
                         other => other.clone(),
                     })
                     .collect();
-                let heading_pieces =
-                    tokenize_with_inline_math(&inlines, ctx, base, flow.width, line_height * 1.4)?;
+                let heading_pieces = tokenize_with_inline_math(
+                    &inlines,
+                    ctx,
+                    &theme,
+                    base,
+                    flow.width,
+                    line_height * 1.4,
+                )?;
                 let lines = wrap_pieces(&heading_pieces, base, flow.width, ctx.measurer)?;
                 let after_gap = match *level {
                     1 => 9.0,
@@ -581,16 +808,25 @@ pub(super) fn layout_blocks(
                                     crate::rich::Kind::Inline | crate::rich::Kind::InlineSvg
                                 ) =>
                             {
-                                resolve_rich(ctx.images, *kind, src)?
+                                prepare_block_rich(ctx, &theme, *kind, src, flow.font_scale)?
                             }
                             [Inline::Image { dest, .. }] => {
-                                Some(resolve_image(ctx.doc_dir.as_deref(), dest)?)
+                                Some(PreparedBlockMedia::Raster(resolve_image_with_context(
+                                    ctx.doc_dir.as_deref(),
+                                    dest,
+                                    ctx.offscreen.as_ref(),
+                                    theme.paper_bg_rgb,
+                                )?))
                             }
                             _ => None,
                         };
                         after_gap
                             + match &pending {
-                                Some(ResolvedImage::Loaded { width, height, .. }) => {
+                                Some(PreparedBlockMedia::Raster(ResolvedImage::Loaded {
+                                    width,
+                                    height,
+                                    ..
+                                })) => {
                                     image_size(
                                         flow.width,
                                         paginator.content_height(),
@@ -598,6 +834,25 @@ pub(super) fn layout_blocks(
                                         *height,
                                     )
                                     .1
+                                }
+                                Some(PreparedBlockMedia::Vector {
+                                    natural_w_pt,
+                                    natural_h_pt,
+                                    ..
+                                }) => {
+                                    fit_pt_box(
+                                        flow.width,
+                                        paginator.content_height(),
+                                        *natural_w_pt,
+                                        *natural_h_pt,
+                                    )
+                                    .1
+                                }
+                                Some(PreparedBlockMedia::DisplayMathTags { rgba, .. }) => {
+                                    let scale = crate::rich::Kind::Display.export_scale();
+                                    let sw = (rgba.width() as f32 * scale).ceil().max(1.0) as u32;
+                                    let sh = (rgba.height() as f32 * scale).ceil().max(1.0) as u32;
+                                    image_size(flow.width, paginator.content_height(), sw, sh).1
                                 }
                                 _ => body_lh * 2.0,
                             }
@@ -619,34 +874,42 @@ pub(super) fn layout_blocks(
                     paginator.ensure_space(needed)?;
                 }
                 let heading_flow = Flow {
-                    color: theme.heading_color,
-                    ..flow
+                    color: theme.heading_color.clone(),
+                    ..flow.clone()
                 };
+                let center_h1 = *level == 1 && theme.h1_centered && flow.bar_x.is_none();
                 for line in &lines {
-                    draw_line(paginator, heading_flow, line, base, line_height)?;
+                    draw_line_aligned(
+                        paginator,
+                        &heading_flow,
+                        line,
+                        base,
+                        line_height,
+                        center_h1,
+                    )?;
                 }
-                // Subtle typographic hairline below H1 and H2 (when not inside quotes/lists).
-                if *level <= 2 && flow.bar_x.is_none() {
+                // Subtle typographic hairline below H1 and H2 (when enabled by theme and top-level).
+                if *level <= 2 && flow.bar_x.is_none() && theme.heading_underline_h1_h2 {
                     let rule_y = paginator.y + 2.5;
                     paginator.line_styled(
                         flow.x,
                         rule_y,
                         flow.x + flow.width,
                         rule_y,
-                        theme.heading_rule_color,
+                        &theme.heading_rule_color,
                         if *level == 1 { 0.85 } else { 0.5 },
                     )?;
                 }
                 paginator.y += after_gap;
             }
             Block::Paragraph(inlines) => {
-                if let (Some(image), [item]) = (pending.take(), inlines.as_slice()) {
+                if let (Some(media), [item]) = (pending.take(), inlines.as_slice()) {
                     let (dest, alt) = match item {
                         Inline::Image { dest, alt } => (dest.as_str(), alt.as_str()),
                         Inline::Rich(_, src) => ("", src.as_str()),
                         _ => unreachable!("only standalone media are prepared ahead"),
                     };
-                    place_resolved(paginator, ctx, flow, image, dest, alt)?;
+                    place_prepared_media(paginator, ctx, flow, media, dest, alt)?;
                 } else {
                     layout_paragraph(paginator, ctx, flow, inlines)?;
                 }
@@ -680,7 +943,7 @@ pub(super) fn layout_blocks(
                             style: Style::default(),
                         }]
                     } else {
-                        highlighted_code_pieces(hl_lang, &source_line, &mut hl_state)
+                        highlighted_code_pieces(hl_lang, &source_line, &mut hl_state, &theme)
                     };
                     let wrapped = wrap_code_pieces(&pieces, base, inner_width, ctx.measurer)?;
                     if wrapped.is_empty() {
@@ -714,13 +977,13 @@ pub(super) fn layout_blocks(
                     };
                     let box_top = paginator.y;
                     let box_h = pad_top + take as f32 * code_lh + pad_bot;
-                    paginator.rect(flow.x, box_top, flow.width, box_h, theme.code_bg)?;
+                    paginator.rect(flow.x, box_top, flow.width, box_h, &theme.code_bg)?;
                     paginator.stroke_rect_styled(
                         flow.x,
                         box_top,
                         flow.width,
                         box_h,
-                        theme.code_border,
+                        &theme.code_border,
                         0.55,
                     )?;
                     paginator.y += pad_top;
@@ -732,7 +995,7 @@ pub(super) fn layout_blocks(
                                 flow.x + theme.code_pad_x,
                                 baseline,
                                 base,
-                                theme.body_color,
+                                &theme.body_color,
                             )?;
                         }
                         paginator.y += code_lh;
@@ -761,7 +1024,7 @@ pub(super) fn layout_blocks(
                         "\u{2022}".to_string()
                     };
                     let item_min_space =
-                        first_item_min_height(item, theme).min(paginator.content_height());
+                        first_item_min_height(item, &theme).min(paginator.content_height());
                     paginator.ensure_space(item_min_space)?;
                     let marker_line = Line {
                         pieces: vec![(marker, Style::default())],
@@ -769,13 +1032,19 @@ pub(super) fn layout_blocks(
                         width: 0.0,
                     };
                     let baseline = paginator.y + base.size * BASELINE_FACTOR;
-                    paginator.text_line(&marker_line, flow.x, baseline, base, theme.muted_color)?;
+                    paginator.text_line(
+                        &marker_line,
+                        flow.x,
+                        baseline,
+                        base,
+                        &theme.muted_color,
+                    )?;
                     let item_flow = Flow {
                         x: flow.x + LIST_INDENT,
                         width: (flow.width - LIST_INDENT).max(40.0),
-                        ..flow
+                        ..flow.clone()
                     };
-                    layout_blocks(paginator, ctx, item_flow, item)?;
+                    layout_blocks(paginator, ctx, &item_flow, item)?;
                     paginator.y += 2.0;
                 }
                 paginator.y += 4.0;
@@ -787,14 +1056,14 @@ pub(super) fn layout_blocks(
                 let quote_flow = Flow {
                     x: flow.x + QUOTE_INDENT,
                     width: (flow.width - QUOTE_INDENT).max(40.0),
-                    color: theme.quote_color,
+                    color: theme.quote_color.clone(),
                     bar_x: Some(flow.x),
-                    bar_color: theme.quote_bar,
-                    bg_fill: flow.bg_fill,
+                    bar_color: theme.quote_bar.clone(),
+                    bg_fill: flow.bg_fill.clone(),
                     font_scale: flow.font_scale * 0.96,
                 };
-                draw_container_spacer(paginator, quote_flow, 2.0)?;
-                layout_blocks(paginator, ctx, quote_flow, inner)?;
+                draw_container_spacer(paginator, &quote_flow, 2.0)?;
+                layout_blocks(paginator, ctx, &quote_flow, inner)?;
                 paginator.y += 5.0;
             }
             Block::Alert {
@@ -804,7 +1073,7 @@ pub(super) fn layout_blocks(
                 if paginator.y > paginator.content_top() + 0.01 {
                     paginator.y += 4.0;
                 }
-                let (label, accent, tint) = alert_style(*kind);
+                let (label, accent, tint) = theme.alert_style(*kind);
                 let title_size = theme.body_size * flow.font_scale * 0.96;
                 let title_lh = title_size * 1.45;
                 // Keep alert header together with at least 2 body lines.
@@ -812,13 +1081,13 @@ pub(super) fn layout_blocks(
                 let alert_flow = Flow {
                     x: flow.x + QUOTE_INDENT,
                     width: (flow.width - QUOTE_INDENT - 8.0).max(40.0),
-                    color: theme.body_color,
+                    color: theme.body_color.clone(),
                     bar_x: Some(flow.x),
-                    bar_color: accent,
+                    bar_color: accent.clone(),
                     bg_fill: Some((flow.x, flow.width, tint)),
                     font_scale: flow.font_scale * 0.96,
                 };
-                draw_container_spacer(paginator, alert_flow, 5.0)?;
+                draw_container_spacer(paginator, &alert_flow, 5.0)?;
                 let title_font = FontSpec {
                     size: title_size,
                     bold: true,
@@ -831,18 +1100,13 @@ pub(super) fn layout_blocks(
                     formulas: vec![],
                     width: 0.0,
                 };
-                draw_line(
-                    paginator,
-                    Flow {
-                        color: accent,
-                        ..alert_flow
-                    },
-                    &title_line,
-                    title_font,
-                    title_lh,
-                )?;
-                draw_container_spacer(paginator, alert_flow, 2.0)?;
-                layout_blocks(paginator, ctx, alert_flow, inner)?;
+                let title_flow = Flow {
+                    color: accent,
+                    ..alert_flow.clone()
+                };
+                draw_line(paginator, &title_flow, &title_line, title_font, title_lh)?;
+                draw_container_spacer(paginator, &alert_flow, 2.0)?;
+                layout_blocks(paginator, ctx, &alert_flow, inner)?;
                 paginator.y += 6.0;
             }
             Block::Table {
@@ -870,7 +1134,7 @@ pub(super) fn layout_blocks(
                     paginator.y,
                     flow.x + rule_w,
                     paginator.y,
-                    theme.rule_color,
+                    &theme.rule_color,
                     0.75,
                 )?;
                 paginator.y += 10.0;
@@ -895,24 +1159,24 @@ pub(super) fn layout_blocks(
                         flow.x,
                         baseline,
                         num_font,
-                        theme.accent_link,
+                        &theme.accent_link,
                     )?;
                     let fn_flow = Flow {
                         x: flow.x + num_indent,
                         width: (flow.width - num_indent).max(40.0),
-                        color: theme.muted_color,
+                        color: theme.muted_color.clone(),
                         bar_x: None,
-                        bar_color: theme.quote_bar,
+                        bar_color: theme.quote_bar.clone(),
                         bg_fill: None,
                         font_scale: fn_scale,
                     };
-                    layout_blocks(paginator, ctx, fn_flow, body)?;
+                    layout_blocks(paginator, ctx, &fn_flow, body)?;
                 }
             }
             Block::Rule => {
                 paginator.ensure_space(16.0)?;
                 let y = paginator.y + 8.0;
-                paginator.line_styled(flow.x, y, flow.x + flow.width, y, theme.rule_color, 0.7)?;
+                paginator.line_styled(flow.x, y, flow.x + flow.width, y, &theme.rule_color, 0.7)?;
                 paginator.y += 16.0;
             }
         }
@@ -933,11 +1197,12 @@ fn expand_code_line(line: &str) -> String {
 }
 
 /// Tokenize a single code block line with `papyrus-typeset::highlight` into
-/// colored PDF pieces aligned with Papyrus's light syntax palette.
+/// colored PDF pieces aligned with the active theme's syntax palette.
 fn highlighted_code_pieces(
     lang: papyrus_typeset::highlight::Language,
     line: &str,
     state: &mut papyrus_typeset::highlight::LineState,
+    theme: &PdfTheme,
 ) -> Vec<Piece> {
     use papyrus_typeset::highlight::{TokenKind, highlight_line};
     let spans = highlight_line(lang, line, state);
@@ -967,7 +1232,7 @@ fn highlighted_code_pieces(
         }
         let style = Style {
             italic: span.kind == TokenKind::Comment,
-            color: syntax_token_hex(span.kind),
+            color: theme.syntax_token_rgb(span.kind),
             ..Style::default()
         };
         pieces.push(Piece::Text {
@@ -985,34 +1250,15 @@ fn highlighted_code_pieces(
     pieces
 }
 
-fn syntax_token_hex(kind: papyrus_typeset::highlight::TokenKind) -> Option<&'static str> {
-    use papyrus_typeset::highlight::TokenKind;
-    match kind {
-        TokenKind::Plain => None,
-        TokenKind::Keyword => Some("#CF222E"),
-        TokenKind::Type => Some("#953800"),
-        TokenKind::String => Some("#0A3069"),
-        TokenKind::Number => Some("#0550AE"),
-        TokenKind::Comment => Some("#6E7781"),
-        TokenKind::Function => Some("#8250DF"),
-        TokenKind::Attribute => Some("#116329"),
-        TokenKind::Operator => Some("#CF222E"),
-        TokenKind::Punctuation => Some("#57606A"),
-        TokenKind::Constant => Some("#0550AE"),
-        TokenKind::Tag => Some("#116329"),
-        TokenKind::Variable => Some("#953800"),
-    }
-}
-
 /// Lay out a paragraph, placing standalone media as centered blocks and keeping
 /// inline math + inline SVG seamlessly within the text flow.
 fn layout_paragraph(
     paginator: &mut Paginator,
     ctx: &mut LayoutCtx<'_>,
-    flow: Flow,
+    flow: &Flow,
     inlines: &[Inline],
 ) -> io::Result<()> {
-    let theme = paginator.theme();
+    let theme = paginator.theme().clone();
     let base = FontSpec {
         size: theme.body_size * flow.font_scale,
         bold: false,
@@ -1026,28 +1272,11 @@ fn layout_paragraph(
             Inline::Rich(crate::rich::Kind::Inline | crate::rich::Kind::InlineSvg, _) => {
                 run.push(inline.clone())
             }
-            Inline::Rich(crate::rich::Kind::Display, src) => {
-                if let Some((rgba, tags)) =
-                    crate::rich::render_display_math_with_split_tags(src, [25; 3])
-                {
-                    flush_paragraph_run(paginator, ctx, flow, &run, base)?;
-                    run.clear();
-                    place_display_math_with_tags(paginator, ctx, flow, &rgba, &tags)?;
-                } else if let Some(image) =
-                    resolve_rich(ctx.images, crate::rich::Kind::Display, src)?
-                {
-                    flush_paragraph_run(paginator, ctx, flow, &run, base)?;
-                    run.clear();
-                    place_resolved(paginator, ctx, flow, image, "", src)?;
-                } else {
-                    run.push(inline.clone());
-                }
-            }
             Inline::Rich(kind, src) => {
-                if let Some(image) = resolve_rich(ctx.images, *kind, src)? {
+                if let Some(media) = prepare_block_rich(ctx, &theme, *kind, src, flow.font_scale)? {
                     flush_paragraph_run(paginator, ctx, flow, &run, base)?;
                     run.clear();
-                    place_resolved(paginator, ctx, flow, image, "", src)?;
+                    place_prepared_media(paginator, ctx, flow, media, "", src)?;
                 } else {
                     run.push(inline.clone());
                 }
@@ -1063,7 +1292,7 @@ fn layout_paragraph(
     flush_paragraph_run(paginator, ctx, flow, &run, base)
 }
 
-fn first_item_min_height(item: &[Block], theme: PdfTheme) -> f32 {
+fn first_item_min_height(item: &[Block], theme: &PdfTheme) -> f32 {
     match item.first() {
         Some(Block::Heading { level, .. }) => {
             theme.heading_sizes[usize::from(level.saturating_sub(1)).min(5)] * 1.35 + 6.0
@@ -1083,6 +1312,7 @@ fn first_item_min_height(item: &[Block], theme: PdfTheme) -> f32 {
 pub(super) fn tokenize_with_inline_math(
     run: &[Inline],
     ctx: &mut LayoutCtx<'_>,
+    theme: &PdfTheme,
     base: FontSpec,
     max_width: f32,
     max_height: f32,
@@ -1090,13 +1320,72 @@ pub(super) fn tokenize_with_inline_math(
     let mut pieces = Vec::new();
     let mut start = 0;
     for (i, item) in run.iter().enumerate() {
-        if let Inline::Rich(
-            kind @ (crate::rich::Kind::Inline | crate::rich::Kind::InlineSvg),
-            source,
-        ) = item
-            && ctx.images < MAX_IMAGES
-            && let Some(image) = crate::rich::render(*kind, source, [25; 3])
-        {
+        let Inline::Rich(kind @ (crate::rich::Kind::Inline | crate::rich::Kind::InlineSvg), source) =
+            item
+        else {
+            continue;
+        };
+        if ctx.images >= MAX_IMAGES {
+            continue;
+        }
+        if *kind == crate::rich::Kind::Inline {
+            let (fontdb, families, weight) = context_math_font_args(ctx);
+            if let Some(graphic) = math_scene_to_vector_graphic(
+                source,
+                false,
+                base.size,
+                theme.inline_math_default_ink,
+                fontdb,
+                &families,
+                weight,
+            ) {
+                pieces.extend(tokenize(&run[start..i]));
+                let (draw_w, draw_h) =
+                    fit_pt_box(max_width, max_height, graphic.width, graphic.height);
+                let (png, png_bytes) = if ctx.build_svg_body {
+                    let img_opt = if let Some(ref off) = ctx.offscreen {
+                        crate::rich::math_preview_with_context(source, false, off)
+                    } else {
+                        crate::rich::render(*kind, source, [25; 3])
+                    };
+                    if let Some(img) = img_opt {
+                        let bytes = encode_flattened_png_on(&img, theme.paper_bg_rgb)?;
+                        let b64 = base64_encode(&bytes);
+                        (b64, Arc::new(bytes))
+                    } else {
+                        (String::new(), Arc::new(Vec::new()))
+                    }
+                } else {
+                    (String::new(), Arc::new(Vec::new()))
+                };
+                pieces.push(Piece::Formula(Arc::new(FormulaImage {
+                    width: draw_w,
+                    height: draw_h,
+                    png,
+                    png_bytes,
+                    vector: Some(Arc::new(graphic)),
+                })));
+                start = i + 1;
+                ctx.images += 1;
+                ctx.native_vector_math += 1;
+                continue;
+            }
+        }
+        let img_opt = match (kind, ctx.offscreen.as_ref()) {
+            (crate::rich::Kind::Inline, Some(off)) => {
+                crate::rich::math_preview_with_context(source, false, off)
+            }
+            (crate::rich::Kind::InlineSvg, Some(off)) => crate::rich::standalone_svg_with_context(
+                source,
+                crate::export::MAX_SVG_EXPORT_SIDE.min(super::MAX_IMAGE_SIDE),
+                crate::export::MAX_SVG_EXPORT_SIDE.min(super::MAX_IMAGE_SIDE),
+                off,
+            )
+            .ok()
+            .map(|(img, _)| img),
+            _ => crate::rich::render(*kind, source, [25; 3]),
+        };
+        if let Some(image) = img_opt {
             pieces.extend(tokenize(&run[start..i]));
             let target_scale = if *kind == crate::rich::Kind::Inline {
                 base.size / 48.
@@ -1106,13 +1395,14 @@ pub(super) fn tokenize_with_inline_math(
             let scale = target_scale
                 .min(max_width / image.width().max(1) as f32)
                 .min(max_height / image.height().max(1) as f32);
-            let png_bytes = encode_flattened_png(&image)?;
+            let png_bytes = encode_flattened_png_on(&image, theme.paper_bg_rgb)?;
             let png = base64_encode(&png_bytes);
             pieces.push(Piece::Formula(Arc::new(FormulaImage {
                 width: image.width() as f32 * scale,
                 height: image.height() as f32 * scale,
                 png,
                 png_bytes: Arc::new(png_bytes),
+                vector: None,
             })));
             start = i + 1;
             ctx.images += 1;
@@ -1137,17 +1427,23 @@ fn line_total_height(line: &Line, base_lh: f32) -> f32 {
 fn flush_paragraph_run(
     paginator: &mut Paginator,
     ctx: &mut LayoutCtx<'_>,
-    flow: Flow,
+    flow: &Flow,
     run: &[Inline],
     base: FontSpec,
 ) -> io::Result<()> {
     if run.is_empty() {
         return Ok(());
     }
-    let theme = paginator.theme();
+    let theme = paginator.theme().clone();
     let base_lh = theme.body_lh * flow.font_scale;
-    let pieces =
-        tokenize_with_inline_math(run, ctx, base, flow.width, paginator.content_height() - 8.)?;
+    let pieces = tokenize_with_inline_math(
+        run,
+        ctx,
+        &theme,
+        base,
+        flow.width,
+        paginator.content_height() - 8.,
+    )?;
     let lines = wrap_pieces(&pieces, base, flow.width, ctx.measurer)?;
     if lines.is_empty() {
         return Ok(());
@@ -1187,23 +1483,70 @@ fn flush_paragraph_run(
 fn place_image(
     paginator: &mut Paginator,
     ctx: &mut LayoutCtx<'_>,
-    flow: Flow,
+    flow: &Flow,
     dest: &str,
     alt: &str,
 ) -> io::Result<()> {
-    let image = resolve_image(ctx.doc_dir.as_deref(), dest)?;
+    let bg_rgb = paginator.theme().paper_bg_rgb;
+    let image =
+        resolve_image_with_context(ctx.doc_dir.as_deref(), dest, ctx.offscreen.as_ref(), bg_rgb)?;
     place_resolved(paginator, ctx, flow, image, dest, alt)
+}
+
+fn place_prepared_media(
+    paginator: &mut Paginator,
+    ctx: &mut LayoutCtx<'_>,
+    flow: &Flow,
+    media: PreparedBlockMedia,
+    dest: &str,
+    alt: &str,
+) -> io::Result<()> {
+    match media {
+        PreparedBlockMedia::Raster(image) => place_resolved(paginator, ctx, flow, image, dest, alt),
+        PreparedBlockMedia::DisplayMathTags { rgba, tags } => {
+            place_display_math_with_tags(paginator, ctx, flow, &rgba, &tags)
+        }
+        PreparedBlockMedia::Vector {
+            graphic,
+            natural_w_pt,
+            natural_h_pt,
+            svg_fallback,
+        } => {
+            ctx.images += 1;
+            if ctx.images > MAX_IMAGES {
+                return Err(invalid_input("rendered image count exceeds the limit"));
+            }
+            let (draw_w, draw_h) = fit_pt_box(
+                flow.width,
+                paginator.content_height(),
+                natural_w_pt,
+                natural_h_pt,
+            );
+            paginator.ensure_space(draw_h)?;
+            let x = flow.x + ((flow.width - draw_w) / 2.0).max(0.0);
+            paginator.vector_graphic(
+                x,
+                paginator.y,
+                draw_w,
+                draw_h,
+                graphic,
+                svg_fallback.as_deref(),
+            )?;
+            paginator.y += draw_h + 10.0;
+            Ok(())
+        }
+    }
 }
 
 fn place_resolved(
     paginator: &mut Paginator,
     ctx: &mut LayoutCtx<'_>,
-    flow: Flow,
+    flow: &Flow,
     image: ResolvedImage,
     dest: &str,
     alt: &str,
 ) -> io::Result<()> {
-    let theme = paginator.theme();
+    let theme = paginator.theme().clone();
     match image {
         ResolvedImage::Placeholder => {
             let label = if alt.trim().is_empty() { dest } else { alt };
@@ -1254,7 +1597,7 @@ fn place_resolved(
 fn place_display_math_with_tags(
     paginator: &mut Paginator,
     ctx: &mut LayoutCtx<'_>,
-    flow: Flow,
+    flow: &Flow,
     rgba: &image::RgbaImage,
     tags: &[(String, f32)],
 ) -> io::Result<()> {
@@ -1262,7 +1605,7 @@ fn place_display_math_with_tags(
     if ctx.images > MAX_IMAGES {
         return Err(invalid_input("rendered image count exceeds the limit"));
     }
-    let theme = paginator.theme();
+    let theme = paginator.theme().clone();
     let tag_font = FontSpec {
         size: theme.body_size * flow.font_scale,
         bold: false,
@@ -1292,7 +1635,7 @@ fn place_display_math_with_tags(
     let centered_x = flow.x + ((flow.width - draw_w) * 0.5).max(0.0);
     let max_x = (flow.x + flow.width - tag_reserve - draw_w).max(flow.x);
     let x = centered_x.min(max_x);
-    let png_bytes = encode_flattened_png(rgba)?;
+    let png_bytes = encode_flattened_png_on(rgba, theme.paper_bg_rgb)?;
     let png_base64 = base64_encode(&png_bytes);
     paginator.image_png(x, img_y, draw_w, draw_h, &png_base64, Arc::new(png_bytes))?;
 
@@ -1304,7 +1647,7 @@ fn place_display_math_with_tags(
             baseline,
             TextAnchor::End,
             tag_font,
-            theme.body_color,
+            &theme.body_color,
             label,
         )?;
     }

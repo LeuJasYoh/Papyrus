@@ -7,12 +7,33 @@ use unicode_bidi::BidiInfo;
 use unicode_script::Script as UniScript;
 use unicode_segmentation::UnicodeSegmentation;
 
+use super::LineSegment;
 use super::cid::encode_utf16be_hex_with_bom;
 use super::fonts::{FontRegistry, LoadedFont, cluster_primary_script};
 use super::writer::rgb_f32;
-use super::{LineSegment, parse_hex_rgb};
 use crate::pdf::parse::{Script, Style};
 use crate::pdf::text::FontSpec;
+
+/// Theme-resolved text paint tokens passed to inline span emission for
+/// links and translucent highlight bands (`==highlight==`).
+#[derive(Clone, Copy, Debug)]
+pub(in crate::pdf) struct TextPaintStyle {
+    pub(in crate::pdf) highlight_rgb: [u8; 3],
+    pub(in crate::pdf) highlight_opacity: f32,
+    pub(in crate::pdf) highlight_fg_rgb: [u8; 3],
+    pub(in crate::pdf) link_rgb: [u8; 3],
+}
+
+impl Default for TextPaintStyle {
+    fn default() -> Self {
+        Self {
+            highlight_rgb: [254, 240, 138],
+            highlight_opacity: 0.72,
+            highlight_fg_rgb: [133, 77, 14],
+            link_rgb: [0x1F, 0x5F, 0x99],
+        }
+    }
+}
 
 enum ResolvedCluster {
     Tab,
@@ -208,7 +229,7 @@ pub(in crate::pdf) fn measure_text_width(
 /// across segment boundaries, complete-grapheme-cluster font fallback, and `rustybuzz`
 /// OpenType shaping (`GSUB`/`GPOS`).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn emit_styled_text_span(
+pub(super) fn emit_styled_text_span<G>(
     stream: &mut String,
     fonts: &mut FontRegistry<'_>,
     page_fonts: &mut Vec<usize>,
@@ -218,7 +239,12 @@ pub(super) fn emit_styled_text_span(
     page_h: f32,
     base: FontSpec,
     default_rgb: [u8; 3],
-) -> io::Result<f32> {
+    paint: TextPaintStyle,
+    alloc_alpha_gs: &mut G,
+) -> io::Result<f32>
+where
+    G: FnMut(f32) -> String,
+{
     struct StyleSpan {
         byte_range: std::ops::Range<usize>,
         style: Style,
@@ -276,10 +302,12 @@ pub(super) fn emit_styled_text_span(
 
             for (piece_range, style) in styled_pieces {
                 let spec = base.with_style(style);
-                let run_rgb = if let Some(hex) = style.color {
-                    parse_hex_rgb(hex)
+                let run_rgb = if let Some(rgb) = style.color {
+                    rgb
                 } else if style.highlight {
-                    parse_hex_rgb("#854D0E")
+                    paint.highlight_fg_rgb
+                } else if style.link {
+                    paint.link_rgb
                 } else {
                     default_rgb
                 };
@@ -290,9 +318,9 @@ pub(super) fn emit_styled_text_span(
                 };
                 let piece_start_x = cursor_x;
                 let logical_start = piece_range.start;
-                let mut piece_buf = String::new();
+                let mut text_buf = String::new();
                 let adv = emit_shaped_run(
-                    &mut piece_buf,
+                    &mut text_buf,
                     fonts,
                     page_fonts,
                     &full_text[piece_range],
@@ -303,6 +331,20 @@ pub(super) fn emit_styled_text_span(
                     is_rtl,
                 )?;
                 cursor_x += adv;
+                let mut piece_buf = String::with_capacity(text_buf.len() + 128);
+                if style.highlight && adv > 0.2 && paint.highlight_opacity > 0.01 {
+                    let pad_x = (spec.size * 0.12).min(1.5);
+                    let hl_x = piece_start_x - pad_x;
+                    let hl_w = adv + pad_x * 2.0;
+                    let hl_h = spec.size * 1.18;
+                    let hl_y = (page_h - eff_baseline) - spec.size * 0.24;
+                    let gs_name = alloc_alpha_gs(paint.highlight_opacity);
+                    let (hr, hg, hb) = rgb_f32(paint.highlight_rgb);
+                    piece_buf.push_str(&format!(
+                        "q /{gs_name} gs {hr:.4} {hg:.4} {hb:.4} rg {hl_x:.2} {hl_y:.2} {hl_w:.2} {hl_h:.2} re f Q\n"
+                    ));
+                }
+                piece_buf.push_str(&text_buf);
                 if style.underline && adv > 0.2 {
                     let uy = page_h - (eff_baseline + spec.size * 0.14);
                     let lw = (spec.size * 0.065).max(0.45);
@@ -460,6 +502,7 @@ fn emit_shaped_run(
                 font_idx,
                 text: missing,
             } => {
+                fonts.record_missing_cluster(font_idx, &missing);
                 if !page_fonts.contains(&font_idx) {
                     page_fonts.push(font_idx);
                 }

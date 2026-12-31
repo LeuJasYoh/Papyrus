@@ -8,7 +8,9 @@ use unicode_segmentation::UnicodeSegmentation;
 
 #[cfg(test)]
 use super::BODY_SIZE;
-use super::native::{FontRegistry, is_emoji_cluster, measure_text_width};
+use super::native::{
+    FontRegistry, PdfFontBinding, PdfVectorGraphic, is_emoji_cluster, measure_text_width,
+};
 use super::parse::{Inline, Style};
 use super::{
     MAX_MEASUREMENTS, MONO_FAMILIES, SANS_FAMILIES, SERIF_FAMILIES, WIDTH_SAFETY, invalid_input,
@@ -79,6 +81,8 @@ impl FontSpec {
 pub(super) struct Measurer {
     options: usvg::Options<'static>,
     fonts: Option<FontRegistry<'static>>,
+    body_families_css: String,
+    mono_families_css: String,
     cache: HashMap<(String, u32, u8), f32>,
     mid_cache: HashMap<(u32, u8), f32>,
     parses: usize,
@@ -86,18 +90,54 @@ pub(super) struct Measurer {
 
 impl Measurer {
     pub(super) fn new(fontdb: Arc<usvg::fontdb::Database>) -> Self {
-        let fonts = FontRegistry::new_owned(Arc::clone(&fontdb));
+        Self::new_with_binding(
+            fontdb,
+            PdfFontBinding::default(),
+            "Microsoft YaHei",
+            SANS_FAMILIES,
+            MONO_FAMILIES,
+        )
+    }
+
+    pub(super) fn new_with_binding(
+        fontdb: Arc<usvg::fontdb::Database>,
+        binding: PdfFontBinding,
+        default_family: &str,
+        body_families_css: &str,
+        mono_families_css: &str,
+    ) -> Self {
+        let fonts = FontRegistry::new_owned_with_binding(Arc::clone(&fontdb), binding);
         let options = usvg::Options {
             fontdb,
-            font_family: "Microsoft YaHei".to_string(),
+            font_family: if default_family.trim().is_empty() {
+                "Microsoft YaHei".to_owned()
+            } else {
+                default_family.to_owned()
+            },
             ..usvg::Options::default()
         };
         Self {
             options,
             fonts,
+            body_families_css: body_families_css.to_owned(),
+            mono_families_css: mono_families_css.to_owned(),
             cache: HashMap::new(),
             mid_cache: HashMap::new(),
             parses: 0,
+        }
+    }
+
+    fn families_for(&self, spec: FontSpec) -> &str {
+        if spec.mono {
+            if !self.mono_families_css.is_empty() {
+                &self.mono_families_css
+            } else {
+                spec.families()
+            }
+        } else if !self.body_families_css.is_empty() {
+            &self.body_families_css
+        } else {
+            spec.families()
         }
     }
 
@@ -118,7 +158,7 @@ impl Measurer {
             "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1000\" height=\"200\">\
              <text x=\"0\" y=\"100\" font-family=\"{}\" font-size=\"{}\" font-weight=\"{}\" \
              font-style=\"{}\" xml:space=\"preserve\">中文Hg</text></svg>",
-            spec.families(),
+            self.families_for(spec),
             spec.size,
             if spec.bold { "bold" } else { "normal" },
             if spec.italic { "italic" } else { "normal" },
@@ -142,6 +182,10 @@ impl Measurer {
 
     pub(super) fn options(&self) -> &usvg::Options<'static> {
         &self.options
+    }
+
+    pub(super) fn has_fonts(&self) -> bool {
+        self.fonts.is_some()
     }
 
     pub(super) fn take_font_registry(&mut self) -> Option<FontRegistry<'static>> {
@@ -223,7 +267,7 @@ impl Measurer {
             "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100000\" height=\"200\">\
              <text x=\"0\" y=\"100\" font-family=\"{}\" font-size=\"{}\" font-weight=\"{}\" \
              font-style=\"{}\" xml:space=\"preserve\">{}</text></svg>",
-            spec.families(),
+            self.families_for(spec),
             spec.size,
             if spec.bold { "bold" } else { "normal" },
             if spec.italic { "italic" } else { "normal" },
@@ -279,10 +323,11 @@ pub(super) fn escape_xml(text: &str) -> String {
 // Unified CJK Kinsoku Tokenization & Wrapping
 // ---------------------------------------------------------------------------
 
-/// A wrappable piece: styled text, inline formula image, or forced line break.
+/// A wrappable piece: styled text, inline formula (native vector or PNG), or forced break.
 pub(super) struct FormulaImage {
     pub(super) png: String,
     pub(super) png_bytes: Arc<Vec<u8>>,
+    pub(super) vector: Option<Arc<PdfVectorGraphic>>,
     pub(super) width: f32,
     pub(super) height: f32,
 }

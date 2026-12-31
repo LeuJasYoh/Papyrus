@@ -1077,15 +1077,23 @@ impl Papyrus {
                             });
                         }
                     }
-                    Format::Pdf => papyrus_media::pdf::export_with_context_cancellable(
-                        &export_ctx,
-                        &path,
-                        &worker_cancel,
-                        |done, total| {
-                            worker_done.store(done, Ordering::Release);
-                            worker_total.store(total, Ordering::Release);
-                        },
-                    )?,
+                    Format::Pdf => {
+                        let report = papyrus_media::pdf::export_with_context_report_cancellable(
+                            &export_ctx,
+                            &path,
+                            &worker_cancel,
+                            |done, total| {
+                                worker_done.store(done, Ordering::Release);
+                                worker_total.store(total, Ordering::Release);
+                            },
+                        )?;
+                        if report.diagnostics.iter().any(|d| {
+                            d.severity == ExportDiagnosticSeverity::Warning
+                                && (d.code.contains("font") || d.code.contains("glyph"))
+                        }) {
+                            had_font_fallback = true;
+                        }
+                    }
                     Format::Pandoc => papyrus_media::export::pandoc_with_options_cancellable(
                         &export_ctx.source,
                         &path,

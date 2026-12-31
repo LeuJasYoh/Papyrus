@@ -1,7 +1,7 @@
 //! TrueType font discovery, complete-grapheme dynamic fallback, subsetting, and
 //! PDF Type0/CIDFontType2 serialization.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::ops::Deref;
 use std::sync::Arc;
@@ -15,6 +15,145 @@ use super::cid::{CidTable, build_cid_widths_array, build_tounicode_cmap};
 use super::writer::{RawPdfWriter, zlib_compress};
 use crate::pdf::invalid_data;
 use crate::pdf::text::FontSpec;
+use crate::render_snapshot::{ExportDiagnostic, ExportDiagnosticSeverity, FrozenFontAsset};
+
+/// Frozen font binding configuration injected into [`FontRegistry`] so PDF text
+/// measurement, shaping, and CID subsetting bind directly to verified M1 bundled
+/// font assets (by asset ID, `bytes`, `face_index`, `postscript`, and `sha256`)
+/// ahead of any host system font sharing the same family name.
+#[derive(Clone, Debug, Default)]
+pub(in crate::pdf) struct PdfFontBinding {
+    pub(in crate::pdf) bundled_assets: Vec<FrozenFontAsset>,
+    pub(in crate::pdf) body_asset_ids: Vec<String>,
+    pub(in crate::pdf) body_families: Vec<String>,
+    pub(in crate::pdf) code_asset_ids: Vec<String>,
+    pub(in crate::pdf) code_families: Vec<String>,
+    pub(in crate::pdf) strict_fonts: bool,
+}
+
+impl PdfFontBinding {
+    pub(in crate::pdf) fn from_export_context(ctx: &crate::render_snapshot::ExportContext) -> Self {
+        if matches!(
+            ctx.presentation.style,
+            crate::render_snapshot::ExportStyleMode::ExistingPreset { .. }
+        ) {
+            return Self {
+                strict_fonts: ctx.presentation.strict_fonts,
+                ..Self::default()
+            };
+        }
+        Self {
+            bundled_assets: ctx.fonts.assets.clone(),
+            body_asset_ids: ctx.theme.body_role.face_ids.clone(),
+            body_families: ctx.theme.body_role.families.clone(),
+            code_asset_ids: ctx.theme.code_role.face_ids.clone(),
+            code_families: ctx.theme.code_role.families.clone(),
+            strict_fonts: ctx.presentation.strict_fonts,
+        }
+    }
+}
+
+/// Embedding & licensing audit result for a single font face (`fsType`, TrueType `glyf`, OFL).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::pdf) struct FontEmbeddingCheck {
+    pub(in crate::pdf) family: String,
+    pub(in crate::pdf) postscript: String,
+    pub(in crate::pdf) embeddable: bool,
+    pub(in crate::pdf) reason: Option<String>,
+}
+
+/// Audit a single TrueType face for PDF `/CIDFontType2` embedding eligibility
+/// (`glyf` outlines + `fsType` subsetting/outline/restricted checks) plus optional
+/// license verification when loaded from a bundled [`FrozenFontAsset`].
+pub(in crate::pdf) fn audit_font_embedding(
+    bytes: &[u8],
+    face_index: u32,
+    license_path: Option<&str>,
+    require_known_license: bool,
+) -> FontEmbeddingCheck {
+    let Ok(face) = ttf_parser::Face::parse(bytes, face_index) else {
+        return FontEmbeddingCheck {
+            family: String::new(),
+            postscript: String::new(),
+            embeddable: false,
+            reason: Some("invalid TrueType face data".to_owned()),
+        };
+    };
+    let family = face
+        .names()
+        .into_iter()
+        .find(|n| n.name_id == ttf_parser::name_id::FAMILY && n.is_unicode())
+        .and_then(|n| n.to_string())
+        .unwrap_or_default();
+    let postscript = face
+        .names()
+        .into_iter()
+        .find(|n| n.name_id == ttf_parser::name_id::POST_SCRIPT_NAME && n.is_unicode())
+        .and_then(|n| n.to_string())
+        .unwrap_or_default();
+
+    if face.tables().glyf.is_none() {
+        return FontEmbeddingCheck {
+            family,
+            postscript,
+            embeddable: false,
+            reason: Some(
+                "missing TrueType glyf table (CFF/OTF not embeddable as CIDFontType2)".to_owned(),
+            ),
+        };
+    }
+    if matches!(
+        face.permissions(),
+        Some(ttf_parser::Permissions::Restricted)
+    ) {
+        return FontEmbeddingCheck {
+            family,
+            postscript,
+            embeddable: false,
+            reason: Some("OS/2 fsType prohibits embedding (Restricted License)".to_owned()),
+        };
+    }
+    if !face.is_subsetting_allowed() {
+        return FontEmbeddingCheck {
+            family,
+            postscript,
+            embeddable: false,
+            reason: Some(
+                "OS/2 fsType prohibits font subsetting (No Subsetting bit set)".to_owned(),
+            ),
+        };
+    }
+    if !face.is_outline_embedding_allowed() {
+        return FontEmbeddingCheck {
+            family,
+            postscript,
+            embeddable: false,
+            reason: Some("OS/2 fsType restricts font to bitmap-only embedding".to_owned()),
+        };
+    }
+    if require_known_license {
+        let verified = license_path
+            .and_then(crate::export::assets::verified_ofl_license)
+            .is_some();
+        if !verified {
+            return FontEmbeddingCheck {
+                family,
+                postscript,
+                embeddable: false,
+                reason: Some(format!(
+                    "unknown or unverified font license ({})",
+                    license_path.unwrap_or("none")
+                )),
+            };
+        }
+    }
+    FontEmbeddingCheck {
+        family,
+        postscript,
+        embeddable: true,
+        reason: None,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum FontSlot {
@@ -140,7 +279,10 @@ impl FontSlot {
 pub(super) struct LoadedFont {
     pub(super) raw_data: Vec<u8>,
     pub(super) face_index: u32,
-    pdf_name: String,
+    pub(super) family_name: String,
+    pub(super) postscript_name: String,
+    pub(super) bundled_asset_id: Option<String>,
+    pub(super) pdf_name: String,
     pub(super) units_per_em: u16,
     pub(super) notdef_w_1000: u16,
     ascent_1000: i32,
@@ -159,7 +301,12 @@ pub(super) struct LoadedFont {
 }
 
 impl LoadedFont {
-    fn from_bytes(raw_data: Vec<u8>, face_index: u32, tag_index: usize) -> Option<Self> {
+    fn from_bytes(
+        raw_data: Vec<u8>,
+        face_index: u32,
+        tag_index: usize,
+        bundled_meta: Option<&FrozenFontAsset>,
+    ) -> Option<Self> {
         let face = ttf_parser::Face::parse(&raw_data, face_index).ok()?;
         // TrueType (`glyf`) outlines are required for `/CIDFontType2` + `/FontFile2`.
         face.tables().glyf?;
@@ -172,11 +319,25 @@ impl LoadedFont {
             .capital_height()
             .map(scale)
             .unwrap_or((ascent_1000 * 80) / 100);
-        let raw_ps = face
-            .names()
-            .into_iter()
-            .find(|n| n.name_id == ttf_parser::name_id::POST_SCRIPT_NAME && n.is_unicode())
-            .and_then(|n| n.to_string())
+        let family_name = bundled_meta
+            .filter(|m| !m.family.is_empty())
+            .map(|m| m.family.clone())
+            .or_else(|| {
+                face.names()
+                    .into_iter()
+                    .find(|n| n.name_id == ttf_parser::name_id::FAMILY && n.is_unicode())
+                    .and_then(|n| n.to_string())
+            })
+            .unwrap_or_else(|| format!("PapyrusFont{tag_index}"));
+        let raw_ps = bundled_meta
+            .filter(|m| !m.postscript.is_empty())
+            .map(|m| m.postscript.clone())
+            .or_else(|| {
+                face.names()
+                    .into_iter()
+                    .find(|n| n.name_id == ttf_parser::name_id::POST_SCRIPT_NAME && n.is_unicode())
+                    .and_then(|n| n.to_string())
+            })
             .unwrap_or_else(|| format!("PapyrusFont{tag_index}"));
         let safe_ps: String = raw_ps
             .chars()
@@ -198,12 +359,18 @@ impl LoadedFont {
             .unwrap_or(500);
 
         let italic_angle = face.italic_angle();
-        let is_bold = face.is_bold();
-        let is_italic = face.is_italic();
+        // Bundled JetBrains Mono Bold declares OS/2 weight 558 (`jb.bold`); treat
+        // bundled weights >= 550 as native bold so shaping never double-strokes it.
+        let is_bold = face.is_bold()
+            || bundled_meta.is_some_and(|m| m.weight >= 550 || m.id.ends_with(".bold"));
+        let is_italic = face.is_italic() || bundled_meta.is_some_and(|m| m.italic);
 
         Some(Self {
             raw_data,
             face_index,
+            family_name,
+            postscript_name: raw_ps,
+            bundled_asset_id: bundled_meta.map(|m| m.id.clone()),
             pdf_name,
             units_per_em: upem,
             notdef_w_1000,
@@ -562,15 +729,18 @@ struct DbCandidate {
 /// (`pdf/text.rs`) and PDF content-stream emission (`pdf/native/`).
 pub(in crate::pdf) struct FontRegistry<'a> {
     db: FontDbRef<'a>,
-    /// Deduplicated TrueType faces loaded from `fontdb`.
+    binding: PdfFontBinding,
+    /// Deduplicated TrueType faces loaded from bundled assets and `fontdb`.
     pub(super) fonts: Vec<LoadedFont>,
     /// Whether `fonts[i]` is an emoji-oriented face (e.g. Segoe UI Emoji).
     font_is_emoji: Vec<bool>,
     /// `(fontdb::ID) -> index in self.fonts`.
     by_db_id: HashMap<fontdb::ID, usize>,
+    /// `asset_id -> index in self.fonts` for directly bound verified bundled assets.
+    by_bundled_id: HashMap<String, usize>,
     /// Resolved `FontSlot -> index in self.fonts`.
     slots: HashMap<FontSlot, usize>,
-    /// Ordered static fallback indices for missing glyphs (CJK + Symbol).
+    /// Ordered static fallback indices for missing glyphs (bundled body -> CJK -> Symbol).
     fallback_chain: Vec<usize>,
     /// System faces dynamically discovered from `fontdb` during this export.
     dynamic_fallbacks: Vec<usize>,
@@ -578,18 +748,35 @@ pub(in crate::pdf) struct FontRegistry<'a> {
     db_candidates: Vec<DbCandidate>,
     /// Cache: `(cluster_string, style_key) -> Option<font_idx>`.
     cluster_cache: HashMap<(String, u8), Option<usize>>,
+    /// Per-family / per-asset diagnostics collected during binding & emission.
+    pub(in crate::pdf) diagnostics: Vec<ExportDiagnostic>,
+    /// Unmapped clusters recorded per primary family name during emission.
+    pub(in crate::pdf) missing_clusters: BTreeMap<String, Vec<String>>,
+    /// Bundled assets rejected due to `fsType`, outline type, or unverified license.
+    pub(in crate::pdf) restricted_assets: Vec<String>,
 }
 
 impl<'a> FontRegistry<'a> {
+    #[cfg(test)]
     pub(super) fn new_borrowed(db: &'a fontdb::Database) -> Option<Self> {
-        Self::new_inner(FontDbRef::Borrowed(db))
+        Self::new_inner(FontDbRef::Borrowed(db), PdfFontBinding::default())
     }
 
-    pub(in crate::pdf) fn new_owned(db: Arc<fontdb::Database>) -> Option<FontRegistry<'static>> {
-        FontRegistry::new_inner(FontDbRef::Owned(db))
+    pub(super) fn new_borrowed_with_binding(
+        db: &'a fontdb::Database,
+        binding: PdfFontBinding,
+    ) -> Option<Self> {
+        Self::new_inner(FontDbRef::Borrowed(db), binding)
     }
 
-    fn new_inner(db: FontDbRef<'a>) -> Option<Self> {
+    pub(in crate::pdf) fn new_owned_with_binding(
+        db: Arc<fontdb::Database>,
+        binding: PdfFontBinding,
+    ) -> Option<FontRegistry<'static>> {
+        FontRegistry::new_inner(FontDbRef::Owned(db), binding)
+    }
+
+    fn new_inner(db: FontDbRef<'a>, binding: PdfFontBinding) -> Option<Self> {
         let mut db_candidates = Vec::new();
         for face in db.faces() {
             let fam_lower = face
@@ -619,15 +806,28 @@ impl<'a> FontRegistry<'a> {
 
         let mut reg = Self {
             db,
+            binding,
             fonts: Vec::new(),
             font_is_emoji: Vec::new(),
             by_db_id: HashMap::new(),
+            by_bundled_id: HashMap::new(),
             slots: HashMap::new(),
             fallback_chain: Vec::new(),
             dynamic_fallbacks: Vec::new(),
             db_candidates,
             cluster_cache: HashMap::new(),
+            diagnostics: Vec::new(),
+            missing_clusters: BTreeMap::new(),
+            restricted_assets: Vec::new(),
         };
+
+        // Pass 0: Load & audit every verified bundled font asset DIRECTLY by its frozen
+        // bytes + face_index + PostScript metadata BEFORE consulting any system font name.
+        let bundled = reg.binding.bundled_assets.clone();
+        for asset in &bundled {
+            reg.load_bundled_asset(asset);
+        }
+
         for slot in [
             FontSlot::SansRegular,
             FontSlot::SansBold,
@@ -668,9 +868,160 @@ impl<'a> FontRegistry<'a> {
         (!reg.fonts.is_empty()).then_some(reg)
     }
 
+    fn load_bundled_asset(&mut self, asset: &FrozenFontAsset) -> Option<usize> {
+        if let Some(&idx) = self.by_bundled_id.get(&asset.id) {
+            return Some(idx);
+        }
+        let audit = audit_font_embedding(
+            &asset.bytes,
+            asset.face_index,
+            asset.license_path.as_deref(),
+            true,
+        );
+        if !audit.embeddable {
+            let reason = audit
+                .reason
+                .unwrap_or_else(|| "not embeddable in PDF".to_owned());
+            self.restricted_assets.push(asset.id.clone());
+            self.diagnostics.push(ExportDiagnostic {
+                code: "pdf_font_embedding_restricted",
+                severity: if self.binding.strict_fonts {
+                    ExportDiagnosticSeverity::Error
+                } else {
+                    ExportDiagnosticSeverity::Warning
+                },
+                message: format!(
+                    "字体资产 `{}` ({}) 无法嵌入 PDF：{}",
+                    asset.id,
+                    if !asset.family.is_empty() {
+                        asset.family.as_str()
+                    } else {
+                        audit.family.as_str()
+                    },
+                    reason
+                ),
+            });
+            return None;
+        }
+        let loaded = LoadedFont::from_bytes(
+            asset.bytes.as_ref().clone(),
+            asset.face_index,
+            self.fonts.len(),
+            Some(asset),
+        )?;
+        let idx = self.fonts.len();
+        self.fonts.push(loaded);
+        self.font_is_emoji.push(false);
+        self.by_bundled_id.insert(asset.id.clone(), idx);
+        Some(idx)
+    }
+
+    fn resolve_bundled_for_slot(&self, slot: FontSlot) -> Option<usize> {
+        if self.by_bundled_id.is_empty() {
+            return None;
+        }
+        match slot {
+            FontSlot::SansRegular | FontSlot::SerifRegular => {
+                for id in &self.binding.body_asset_ids {
+                    if let Some(&idx) = self.by_bundled_id.get(id) {
+                        return Some(idx);
+                    }
+                }
+                self.by_bundled_id.get("wenkai.regular").copied()
+            }
+            FontSlot::SansBold | FontSlot::SerifBold => {
+                // Prefer a dedicated bold bundled body face if present; otherwise keep
+                // the bundled body face so Vellum headings/bold stay in WenKai (with
+                // controlled faux-bold) rather than jumping to an unrelated system font.
+                for id in &self.binding.body_asset_ids {
+                    if let Some(&idx) = self.by_bundled_id.get(id)
+                        && self.fonts[idx].is_bold
+                    {
+                        return Some(idx);
+                    }
+                }
+                for id in &self.binding.body_asset_ids {
+                    if let Some(&idx) = self.by_bundled_id.get(id) {
+                        return Some(idx);
+                    }
+                }
+                self.by_bundled_id.get("wenkai.regular").copied()
+            }
+            FontSlot::MonoRegular => {
+                for id in &self.binding.code_asset_ids {
+                    if let Some(&idx) = self.by_bundled_id.get(id)
+                        && !self.fonts[idx].is_bold
+                        && !self.fonts[idx].is_italic
+                    {
+                        return Some(idx);
+                    }
+                }
+                self.by_bundled_id.get("jb.regular").copied()
+            }
+            FontSlot::MonoBold => {
+                for id in &self.binding.code_asset_ids {
+                    if let Some(&idx) = self.by_bundled_id.get(id)
+                        && self.fonts[idx].is_bold
+                    {
+                        return Some(idx);
+                    }
+                }
+                self.by_bundled_id
+                    .get("jb.bold")
+                    .or_else(|| self.by_bundled_id.get("jb.regular"))
+                    .copied()
+            }
+            FontSlot::MonoItalic => {
+                for id in &self.binding.code_asset_ids {
+                    if let Some(&idx) = self.by_bundled_id.get(id)
+                        && self.fonts[idx].is_italic
+                    {
+                        return Some(idx);
+                    }
+                }
+                self.by_bundled_id
+                    .get("jb.italic")
+                    .or_else(|| self.by_bundled_id.get("jb.regular"))
+                    .copied()
+            }
+            FontSlot::Symbol => None,
+        }
+    }
+
     fn resolve_slot(&mut self, slot: FontSlot) -> Option<usize> {
-        let (families, weight, style) = slot.query_candidates();
-        for &family in families {
+        // 1. Verified bundled assets from `ExportContext.fonts` ALWAYS win over system names.
+        if let Some(idx) = self.resolve_bundled_for_slot(slot) {
+            return Some(idx);
+        }
+
+        // 2. Theme-specified family candidates from `ExportThemeSnapshot` (in order).
+        let (default_families, weight, style) = slot.query_candidates();
+        let theme_families: Vec<String> = match slot {
+            FontSlot::MonoRegular | FontSlot::MonoBold | FontSlot::MonoItalic => {
+                self.binding.code_families.clone()
+            }
+            FontSlot::SansRegular
+            | FontSlot::SansBold
+            | FontSlot::SerifRegular
+            | FontSlot::SerifBold => self.binding.body_families.clone(),
+            FontSlot::Symbol => Vec::new(),
+        };
+        for family in &theme_families {
+            let query = fontdb::Query {
+                families: &[fontdb::Family::Name(family.as_str())],
+                weight,
+                stretch: fontdb::Stretch::Normal,
+                style,
+            };
+            if let Some(id) = self.db.query(&query)
+                && let Some(idx) = self.load_face_id(id)
+            {
+                return Some(idx);
+            }
+        }
+
+        // 3. Built-in CJK / Latin system candidate chain (preserves Technical & Classic).
+        for &family in default_families {
             let query = fontdb::Query {
                 families: &[fontdb::Family::Name(family)],
                 weight,
@@ -684,6 +1035,71 @@ impl<'a> FontRegistry<'a> {
             }
         }
         None
+    }
+
+    /// Record a missing/unmapped grapheme cluster during emission so callers receive
+    /// structured per-family diagnostics and strict mode can abort before commit.
+    pub(super) fn record_missing_cluster(&mut self, font_idx: usize, cluster: &str) {
+        let fam = self
+            .fonts
+            .get(font_idx)
+            .map(|f| f.family_name.clone())
+            .unwrap_or_else(|| "default".to_owned());
+        let entry = self.missing_clusters.entry(fam).or_default();
+        if entry.len() < 32 && !entry.iter().any(|existing| existing == cluster) {
+            entry.push(cluster.to_owned());
+        }
+    }
+
+    /// Validate embedding restrictions and missing glyphs against strict policy.
+    pub(in crate::pdf) fn validate_strict_policy(&self) -> io::Result<()> {
+        if !self.binding.strict_fonts {
+            return Ok(());
+        }
+        if !self.restricted_assets.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "严格字体模式中止 PDF 导出：字体嵌入权限或授权校验失败 [{}]",
+                    self.restricted_assets.join(", ")
+                ),
+            ));
+        }
+        if !self.missing_clusters.is_empty() {
+            let summary: Vec<String> = self
+                .missing_clusters
+                .iter()
+                .map(|(fam, chars)| format!("{fam}: {}", chars.join("")))
+                .collect();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "严格字体模式中止 PDF 导出：存在无法映射字形的字符 [{}]",
+                    summary.join("; ")
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Collect all per-family binding, embedding, and missing-glyph diagnostics.
+    pub(in crate::pdf) fn collect_diagnostics(&self) -> Vec<ExportDiagnostic> {
+        let mut out = self.diagnostics.clone();
+        for (family, clusters) in &self.missing_clusters {
+            out.push(ExportDiagnostic {
+                code: "pdf_missing_glyphs",
+                severity: if self.binding.strict_fonts {
+                    ExportDiagnosticSeverity::Error
+                } else {
+                    ExportDiagnosticSeverity::Warning
+                },
+                message: format!(
+                    "PDF 字体族 `{family}` 及全部可用回退字体缺少字形：[{}]，已保留 /ToUnicode 并以 .notdef 占位",
+                    clusters.join("、")
+                ),
+            });
+        }
+        out
     }
 
     fn load_face_id(&mut self, id: fontdb::ID) -> Option<usize> {
@@ -702,7 +1118,7 @@ impl<'a> FontRegistry<'a> {
                 if !is_embeddable_face(&parsed) {
                     return None;
                 }
-                LoadedFont::from_bytes(bytes.to_vec(), face_index, self.fonts.len())
+                LoadedFont::from_bytes(bytes.to_vec(), face_index, self.fonts.len(), None)
             })
             .flatten()?;
         let idx = self.fonts.len();
@@ -939,5 +1355,224 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Patch the OS/2 `fsType` field (offset +8 inside the `OS/2` sfnt table) on an
+    /// in-memory TrueType font copy so we can verify real binary `fsType` restrictions
+    /// without shipping restricted third-party fonts in the repo.
+    fn patch_os2_fstype(ttf: &[u8], new_fstype: u16) -> Vec<u8> {
+        let mut out = ttf.to_vec();
+        let num_tables = u16::from_be_bytes([out[4], out[5]]) as usize;
+        for i in 0..num_tables {
+            let rec = 12 + i * 16;
+            if &out[rec..rec + 4] == b"OS/2" {
+                let table_off =
+                    u32::from_be_bytes([out[rec + 8], out[rec + 9], out[rec + 10], out[rec + 11]])
+                        as usize;
+                let fs_off = table_off + 8;
+                let bytes = new_fstype.to_be_bytes();
+                out[fs_off] = bytes[0];
+                out[fs_off + 1] = bytes[1];
+                return out;
+            }
+        }
+        panic!("OS/2 table not found in bundled TrueType font");
+    }
+
+    #[test]
+    fn audit_font_embedding_rejects_restricted_nosubset_bitmap_and_unknown_license() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let jb_asset = crate::font_assets::Catalog::default()
+            .acquire(&root, "jb.regular")
+            .expect("acquire jb.regular");
+        let jb_bytes = jb_asset.data.as_slice();
+
+        // 1. Valid bundled OFL font passes all checks.
+        let ok = audit_font_embedding(jb_bytes, 0, Some("jetbrains-mono/OFL.txt"), true);
+        assert!(
+            ok.embeddable,
+            "bundled OFL JetBrains Mono must be embeddable: {ok:?}"
+        );
+        assert!(ok.reason.is_none());
+
+        // 2. Unknown / missing license fails bundled audit.
+        let bad_lic = audit_font_embedding(jb_bytes, 0, Some("proprietary/EULA.txt"), true);
+        assert!(!bad_lic.embeddable);
+        assert!(
+            bad_lic
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("license"))
+        );
+
+        // 3. OS/2 fsType = 0x0002 (Restricted License) is rejected.
+        let restricted = patch_os2_fstype(jb_bytes, 0x0002);
+        let res_audit = audit_font_embedding(&restricted, 0, Some("jetbrains-mono/OFL.txt"), true);
+        assert!(!res_audit.embeddable);
+        assert!(
+            res_audit
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("Restricted"))
+        );
+
+        // 4. OS/2 fsType = 0x0100 (No Subsetting) is rejected.
+        let no_sub = patch_os2_fstype(jb_bytes, 0x0100);
+        let nosub_audit = audit_font_embedding(&no_sub, 0, Some("jetbrains-mono/OFL.txt"), true);
+        assert!(!nosub_audit.embeddable);
+        assert!(
+            nosub_audit
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("subsetting"))
+        );
+
+        // 5. OS/2 fsType = 0x0200 (Bitmap Embedding Only) is rejected.
+        let bmp_only = patch_os2_fstype(jb_bytes, 0x0200);
+        let bmp_audit = audit_font_embedding(&bmp_only, 0, Some("jetbrains-mono/OFL.txt"), true);
+        assert!(!bmp_audit.embeddable);
+        assert!(
+            bmp_audit
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("bitmap"))
+        );
+
+        // 6. Verify FontRegistry strict policy rejects a restricted bundled asset before commit,
+        // while non-strict emits a structured warning diagnostic and safely falls back.
+        let bad_asset = FrozenFontAsset {
+            id: "jb.restricted".to_owned(),
+            family: "JetBrains Mono".to_owned(),
+            postscript: "JetBrainsMono-Regular".to_owned(),
+            weight: 400,
+            italic: false,
+            face_index: 0,
+            sha256: "0".repeat(64),
+            license_path: Some("jetbrains-mono/OFL.txt".to_owned()),
+            bytes: Arc::new(restricted),
+        };
+        let strict_reg = FontRegistry::new_owned_with_binding(
+            system_fontdb(),
+            PdfFontBinding {
+                bundled_assets: vec![bad_asset.clone()],
+                code_asset_ids: vec!["jb.restricted".to_owned()],
+                strict_fonts: true,
+                ..PdfFontBinding::default()
+            },
+        )
+        .expect("registry initializes with system fallback");
+        assert!(
+            strict_reg.validate_strict_policy().is_err(),
+            "strict_fonts=true must reject restricted bundled font before writing PDF"
+        );
+        let relaxed_reg = FontRegistry::new_owned_with_binding(
+            system_fontdb(),
+            PdfFontBinding {
+                bundled_assets: vec![bad_asset],
+                code_asset_ids: vec!["jb.restricted".to_owned()],
+                strict_fonts: false,
+                ..PdfFontBinding::default()
+            },
+        )
+        .expect("relaxed registry");
+        assert!(relaxed_reg.validate_strict_policy().is_ok());
+        assert!(
+            relaxed_reg
+                .collect_diagnostics()
+                .iter()
+                .any(|d| d.code == "pdf_font_embedding_restricted"),
+            "non-strict mode must record per-asset embedding restriction diagnostic"
+        );
+    }
+
+    #[test]
+    fn bundled_asset_beats_decoy_same_name_system_font_and_respects_jb_bold_weight() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let catalog = crate::font_assets::Catalog::default();
+        let ids: Vec<String> = ["wenkai.regular", "jb.regular", "jb.italic", "jb.bold"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        // Build isolated bundle with zero system fonts (simulates host without WenKai installed).
+        let bundle =
+            crate::render_snapshot::FrozenFontBundle::from_catalog(&root, &catalog, &ids, 1, false);
+        assert!(bundle.missing_asset_ids.is_empty());
+
+        // Inject a decoy fontdb containing ONLY system fonts (or renamed family collision)
+        // while binding the verified bundled assets.
+        let binding = PdfFontBinding {
+            bundled_assets: bundle.assets.clone(),
+            body_asset_ids: vec!["wenkai.regular".to_owned()],
+            body_families: vec!["LXGW WenKai".to_owned()],
+            code_asset_ids: vec![
+                "jb.regular".to_owned(),
+                "jb.italic".to_owned(),
+                "jb.bold".to_owned(),
+            ],
+            code_families: vec!["JetBrains Mono".to_owned()],
+            strict_fonts: true,
+        };
+        let mut reg = FontRegistry::new_owned_with_binding(bundle.fontdb.clone(), binding)
+            .expect("isolated bundled FontRegistry");
+
+        let body_spec = FontSpec {
+            size: 12.75,
+            bold: false,
+            italic: false,
+            mono: false,
+            serif: true,
+        };
+        let body_idx = reg
+            .resolve_cluster_font("墨", body_spec)
+            .expect("wenkai glyph");
+        assert_eq!(
+            reg.fonts[body_idx].bundled_asset_id.as_deref(),
+            Some("wenkai.regular")
+        );
+
+        let jb_bold_spec = FontSpec {
+            size: 11.25,
+            bold: true,
+            italic: false,
+            mono: true,
+            serif: false,
+        };
+        let bold_idx = reg
+            .resolve_cluster_font("A", jb_bold_spec)
+            .expect("jb bold glyph");
+        assert_eq!(
+            reg.fonts[bold_idx].bundled_asset_id.as_deref(),
+            Some("jb.bold")
+        );
+        assert!(
+            reg.fonts[bold_idx].is_bold,
+            "bundled jb.bold (OS/2 weight 558) must be recognized as native bold without faux-bold stroke"
+        );
+
+        let jb_italic_spec = FontSpec {
+            size: 11.25,
+            bold: false,
+            italic: true,
+            mono: true,
+            serif: false,
+        };
+        let italic_idx = reg
+            .resolve_cluster_font("A", jb_italic_spec)
+            .expect("jb italic glyph");
+        assert_eq!(
+            reg.fonts[italic_idx].bundled_asset_id.as_deref(),
+            Some("jb.italic")
+        );
+        assert!(reg.fonts[italic_idx].is_italic);
     }
 }
