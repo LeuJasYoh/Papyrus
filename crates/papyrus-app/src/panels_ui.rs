@@ -1417,15 +1417,7 @@ impl Papyrus {
                             div()
                                 .text_xs()
                                 .text_color(muted)
-                                .child("Copyright © 2026 LeuJasYoh"),
-                        )
-                        .child(div().text_xs().text_color(muted).child("MIT 许可协议"))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .text_center()
-                                .child("隐私说明：零遥测 · 不上传任何文档 · 配置与日志仅存本地"),
+                                .child("Copyright © 2026 LeuJasYoh · MIT"),
                         )
                         .child(
                             div()
