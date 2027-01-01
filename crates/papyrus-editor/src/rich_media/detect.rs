@@ -211,6 +211,39 @@ mod tests {
     }
 
     #[test]
+    fn multi_line_matrix_with_standalone_equals_is_detected_as_block_math() {
+        let formula = concat!(
+            "$$\n",
+            "\\begin{pmatrix}\n",
+            "\\cos\\theta & -\\sin\\theta \\\\\n",
+            "\\sin\\theta & \\cos\\theta\n",
+            "\\end{pmatrix}\n",
+            "\\begin{pmatrix}x\\\\y\\end{pmatrix}\n",
+            "=\n",
+            "\\begin{pmatrix}x'\\\\y'\\end{pmatrix}\n",
+            "$$\n",
+        );
+        let text = format!("前文\n\n{formula}\nSetext 标题\n===\n");
+        let parsed = with_math(&text);
+        let start = text.find("$$").unwrap() as u64;
+        let span = start..start + formula.len() as u64;
+        let block = parsed
+            .blocks
+            .iter()
+            .find(|b| b.source.start == start)
+            .expect("math paragraph block");
+        assert_eq!(block.kind, BlockKind::Container(TagEnd::Paragraph));
+        assert_eq!(block.source, span);
+        let expected_body = &formula[2..formula.len() - 3];
+        let expected = Some((span.clone(), BlockMedia::Math(expected_body.to_owned())));
+        for at in [start, text.find("\n=\n").unwrap() as u64 + 1, span.end - 1] {
+            assert_eq!(block_media(&parsed, at), expected, "at {at}");
+        }
+        let heading_pos = text.find("Setext 标题").unwrap() as u64;
+        assert_eq!(block_media(&parsed, heading_pos), None);
+    }
+
+    #[test]
     fn paragraph_with_inline_math_is_not_a_block_formula() {
         let text = "普通段落，含行内 $x^2$ 与中文。\n";
         let parsed = with_math(text);

@@ -469,9 +469,7 @@ fn parse_with_options_raw(
         ));
     }
 
-    let input = dialect
-        .map(|d| math_input::input(text, options, d))
-        .unwrap_or(std::borrow::Cow::Borrowed(text));
+    let input = math_input::prepare_input(text, options, dialect);
     let mut parser = Parser::new_ext(&input, options).into_offset_iter();
     let mut events = Vec::new();
     let mut blocks = Vec::new();
@@ -485,11 +483,7 @@ fn parse_with_options_raw(
             check_cancel(cancel)?;
         }
         validate_range(&range, text)?;
-        let event = if let Some(d) = dialect {
-            math_input::adapt(text, d, event, range.clone())
-        } else {
-            event
-        };
+        let event = math_input::adapt_event(text, dialect, event, range.clone());
         if matches!(
             &event,
             Event::Start(pulldown_cmark::Tag::FootnoteDefinition(_)) | Event::FootnoteReference(_)

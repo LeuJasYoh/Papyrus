@@ -794,6 +794,12 @@ impl Editor {
             .or(active_inline_preview);
         let mut float_y = height + 4.;
         if let Some((math_src, body_start, math_span, math_ink)) = active_math {
+            // When the closing line of an expanded multiline display-math block is visible,
+            // replace any earlier caret-line card for the same block so only one preview
+            // card renders cleanly below the closing `$$` without obscuring edited lines.
+            if next >= math_span.end {
+                state.floating_media.retain(|m| m.source != math_span);
+            }
             let syn_diag =
                 rich_media::diagnose_formula_span(&math_src, body_start, math_span.clone());
             if let Some(diag) = syn_diag {

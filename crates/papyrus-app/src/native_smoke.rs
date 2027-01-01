@@ -506,6 +506,9 @@ fn theme_case(case: String, index: papyrus_theme::Catalog, safe: bool) {
     if case == "m6-bench" {
         return m6_bench_case(index, safe);
     }
+    if case == "v071-math" {
+        return v071_math_case(index, safe);
+    }
     let prefs = if safe {
         Default::default()
     } else {
@@ -2210,6 +2213,149 @@ fn m6_bench_case(index: papyrus_theme::Catalog, safe: bool) {
                         assert!(done.load(Ordering::Acquire), "bench phase {name} timed out");
                     }
                     eprintln!("THEME_PASS m6-bench");
+                    cx.update(|_, c| c.quit()).unwrap();
+                })
+                .detach();
+            });
+            view
+        })
+        .unwrap();
+        cx.activate(true);
+    });
+}
+
+fn v071_math_case(index: papyrus_theme::Catalog, safe: bool) {
+    assert!(
+        std::env::var_os("PAPYRUS_CONFIG_DIR").is_some()
+            && std::env::var_os("PAPYRUS_DATA_DIR").is_some()
+    );
+    let shot_dir = std::env::var_os("PAPYRUS_SHOT_DIR").map(std::path::PathBuf::from);
+    let sample = concat!(
+        "普通 Setext 一级标题\n",
+        "===\n\n",
+        "以下为旋转矩阵的多行块级公式（含独立 `=` 行），移出光标后应正常渲染：\n\n",
+        "$$\n",
+        "\\begin{pmatrix}\n",
+        "\\cos\\theta & -\\sin\\theta \\\\\n",
+        "\\sin\\theta & \\cos\\theta\n",
+        "\\end{pmatrix}\n",
+        "\\begin{pmatrix}x\\\\y\\end{pmatrix}\n",
+        "=\n",
+        "\\begin{pmatrix}x'\\\\y'\\end{pmatrix}\n",
+        "$$\n\n",
+        "单行等价形式对比：\n\n",
+        "$$\\begin{pmatrix}\\cos\\theta & -\\sin\\theta \\\\ \\sin\\theta & \\cos\\theta\\end{pmatrix}\\begin{pmatrix}x\\\\y\\end{pmatrix} = \\begin{pmatrix}x'\\\\y'\\end{pmatrix}$$\n\n",
+        "后文正文结束。\n",
+    );
+    let eq_offset = sample.find("\n=\n").unwrap() as u64 + 1;
+    let eof_offset = sample.len() as u64;
+    let prefs = AppSettings::default();
+    gpui_platform::application().run(move |cx| {
+        papyrus_editor::bind_keys(cx);
+        theme_catalog::install(index, &prefs, cx);
+        let opts = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                gpui::point(px(60.), px(40.)),
+                gpui::size(px(960.), px(780.)),
+            ))),
+            ..WindowOptions::default()
+        };
+        cx.open_window(opts, move |w, cx| {
+            let view = cx.new(|c| Papyrus::new(w, c, None, safe));
+            view.update(cx, |app, c| {
+                app.editor.update(c, |e, c| {
+                    e.replace_document(Document::new(sample), w, c);
+                    e.set_preview(true, c);
+                    e.reveal(eof_offset..eof_offset, w, c);
+                });
+                app.preview_snapshot_variant("Vellum", false, c);
+                app.request_fonts(true, c);
+                c.spawn_in(w, async move |weak, cx| {
+                    for _ in 0..300 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(30))
+                            .await;
+                        let ready = cx
+                            .update(|_, c| {
+                                weak.update(c, |app, _| !app.font_request.pending)
+                                    .unwrap_or(true)
+                            })
+                            .unwrap_or(true);
+                        if ready {
+                            break;
+                        }
+                    }
+                    let stages: [(&str, bool, u64); 3] = [
+                        ("v071-light-rendered", false, eof_offset),
+                        ("v071-dark-rendered", true, eof_offset),
+                        ("v071-light-expanded", false, eq_offset),
+                    ];
+                    for (tag, dark, caret_pos) in stages {
+                        cx.update(|w, c| {
+                            weak.update(c, |app, c| {
+                                app.preview_snapshot_variant("Vellum", dark, c);
+                                app.editor.update(c, |e, c| {
+                                    e.set_preview(true, c);
+                                    e.reveal(caret_pos..caret_pos, w, c);
+                                });
+                                w.refresh();
+                            })
+                            .unwrap();
+                        })
+                        .unwrap();
+                        cx.background_executor()
+                            .timer(Duration::from_millis(650))
+                            .await;
+                        cx.update(|w, c| {
+                            weak.update(c, |app, c| {
+                                let e = app.editor.read(c);
+                                assert_eq!(
+                                    e.document.read(0..e.document.len()).unwrap(),
+                                    sample,
+                                    "{tag}: source bytes must remain unchanged"
+                                );
+                                assert!(
+                                    e.math_diagnostics().is_empty(),
+                                    "{tag}: expected zero math diagnostics, got {:?}",
+                                    e.math_diagnostics()
+                                );
+                                let outline = papyrus_workspace::outline(
+                                    &e.document.snapshot(),
+                                    &AtomicBool::new(false),
+                                )
+                                .unwrap();
+                                assert_eq!(
+                                    outline.len(),
+                                    1,
+                                    "{tag}: outline must contain only the real Setext heading, got {outline:?}"
+                                );
+                                assert_eq!(outline[0].title, "普通 Setext 一级标题");
+                                eprintln!(
+                                    "V071_MATH_SHOT {tag} dark={dark} caret={} diagnostics=0 outline_headings={} scale={}",
+                                    e.caret_offset(),
+                                    outline.len(),
+                                    w.scale_factor()
+                                );
+                            })
+                            .unwrap();
+                            if let Some(dir) = &shot_dir {
+                                let _ = fs::write(dir.join(format!("{tag}.ready")), "1");
+                            }
+                        })
+                        .unwrap();
+                        if let Some(dir) = &shot_dir {
+                            let done = dir.join(format!("{tag}.done"));
+                            for _ in 0..80 {
+                                if done.exists() {
+                                    break;
+                                }
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(50))
+                                    .await;
+                            }
+                        }
+                    }
+                    eprintln!("THEME_PASS v071-math");
                     cx.update(|_, c| c.quit()).unwrap();
                 })
                 .detach();

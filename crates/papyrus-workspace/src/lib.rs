@@ -35,7 +35,7 @@ pub use papyrus_links as links;
 pub use papyrus_search as index;
 
 use papyrus_core::{LARGE_THRESHOLD, Snapshot};
-use papyrus_markdown::parse;
+use papyrus_markdown::parse_with_math;
 use pulldown_cmark::{Event, Tag, TagEnd};
 use regex::RegexBuilder;
 use std::fs;
@@ -264,7 +264,7 @@ fn search_literal_chunked(
 ///
 pub fn outline(snapshot: &Snapshot, cancel: &AtomicBool) -> io::Result<Vec<Heading>> {
     check_cancel(cancel)?;
-    let parsed = parse(snapshot, cancel)?;
+    let parsed = parse_with_math(snapshot, cancel)?;
     outline_from_parse(&parsed, cancel)
 }
 
@@ -859,6 +859,30 @@ mod tests {
     fn outline_survives_verbatim_container() {
         let doc = snapshot("> ## 标题\n>\n> | a | b |\n> |---|---|\n> | 1 | 2 |\n");
         assert_eq!(outline(&doc, &running()).unwrap()[0].title, "标题");
+    }
+
+    #[test]
+    fn outline_ignores_standalone_equals_inside_multiline_display_math() {
+        let text = concat!(
+            "# 章节标题\n\n",
+            "$$\n",
+            "\\begin{pmatrix}\n",
+            "\\cos\\theta & -\\sin\\theta \\\\\n",
+            "\\sin\\theta & \\cos\\theta\n",
+            "\\end{pmatrix}\n",
+            "\\begin{pmatrix}x\\\\y\\end{pmatrix}\n",
+            "=\n",
+            "\\begin{pmatrix}x'\\\\y'\\end{pmatrix}\n",
+            "$$\n\n",
+            "Setext 正常标题\n",
+            "===\n",
+        );
+        let headings = outline(&snapshot(text), &running()).unwrap();
+        let titles: Vec<_> = headings
+            .iter()
+            .map(|h| (h.level, h.title.as_str()))
+            .collect();
+        assert_eq!(titles, vec![(1, "章节标题"), (1, "Setext 正常标题")]);
     }
     #[test]
     fn outline_empty_large_and_cancel() {

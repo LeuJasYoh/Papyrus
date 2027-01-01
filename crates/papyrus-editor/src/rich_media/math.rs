@@ -1589,6 +1589,97 @@ mod tests {
     }
 
     #[gpui::test]
+    fn multiline_matrix_with_standalone_equals_renders_and_expands_on_caret_enter(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{AppContext, Bounds, point, px, size};
+        let formula = concat!(
+            "$$\n",
+            "\\begin{pmatrix}\n",
+            "\\cos\\theta & -\\sin\\theta \\\\\n",
+            "\\sin\\theta & \\cos\\theta\n",
+            "\\end{pmatrix}\n",
+            "\\begin{pmatrix}x\\\\y\\end{pmatrix}\n",
+            "=\n",
+            "\\begin{pmatrix}x'\\\\y'\\end{pmatrix}\n",
+            "$$\n",
+        );
+        let md = format!("普通 Setext 标题\n===\n\n{formula}\n后文段落。\n");
+        let formula_start = md.find("$$").unwrap() as u64;
+        let formula_end = formula_start + formula.len() as u64;
+        let eq_offset = md.find("\n=\n").unwrap() as u64 + 1;
+        let faces = crate::DocumentFonts {
+            body: true,
+            code: true,
+            italic: true,
+            bold: true,
+            coverage: Arc::new(Vec::new()),
+        };
+
+        let cx = cx.add_empty_window();
+        cx.update(|w, cx| {
+            let editor = cx.new(|cx| crate::Editor::new(Document::new(&md), cx));
+            editor.update(cx, |e, cx| {
+                for dark in [false, true, false] {
+                    e.install_snapshot(vellum_snapshot(dark), faces.clone(), cx);
+                    // 1. Move caret OUTSIDE the formula (to EOF) -> must fold and render as MathScene!
+                    let eof = e.document.len();
+                    e.move_to(eof, false, w, cx);
+                    e.request_parse(w, cx);
+                    assert!(
+                        e.math_diagnostics().is_empty(),
+                        "dark={dark}: valid matrix formula must emit zero diagnostics"
+                    );
+                    let bounds = Bounds::new(point(px(0.), px(0.)), size(px(900.), px(1200.)));
+                    let state = e.layout_surface(bounds, w, cx);
+                    let folded_math = state.media.iter().find(|m| {
+                        m.source == (formula_start..formula_end)
+                            && m.shapes
+                                .iter()
+                                .any(|d| matches!(d, crate::rich_media::Draw::MathScene(..)))
+                    });
+                    assert!(
+                        folded_math.is_some(),
+                        "dark={dark}: caret outside formula must render folded MathScene covering {formula_start}..{formula_end}, got media={:?}",
+                        state.media.iter().map(|m| &m.source).collect::<Vec<_>>()
+                    );
+                }
+
+                // 2. Move caret INSIDE the formula onto the standalone `=` line ->
+                //    must expand raw multiline source and show live floating math preview!
+                e.move_to(eq_offset, false, w, cx);
+                let bounds = Bounds::new(point(px(0.), px(0.)), size(px(900.), px(1200.)));
+                let expanded = e.layout_surface(bounds, w, cx);
+                assert!(
+                    !expanded
+                        .media
+                        .iter()
+                        .any(|m| m.source == (formula_start..formula_end)),
+                    "caret inside formula must expand raw source rather than folding block media"
+                );
+                assert_eq!(
+                    expanded.floating_media.len(),
+                    1,
+                    "caret inside multiline formula must show exactly one live floating math preview card"
+                );
+
+                // 3. Move caret back OUTSIDE -> folds right back and original bytes are intact.
+                let eof = e.document.len();
+                e.move_to(eof, false, w, cx);
+                let refolded = e.layout_surface(bounds, w, cx);
+                assert!(
+                    refolded
+                        .media
+                        .iter()
+                        .any(|m| m.source == (formula_start..formula_end)),
+                    "caret moved back outside must re-fold the multiline matrix formula"
+                );
+                assert_eq!(e.document.read(0..e.document.len()).unwrap(), md);
+            });
+        });
+    }
+
+    #[gpui::test]
     fn math_geometry_and_paint_cache_keys_separate_themes_and_preserve_reuse(
         cx: &mut gpui::TestAppContext,
     ) {
