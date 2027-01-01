@@ -61,7 +61,7 @@ impl Drop for Lease {
     }
 }
 
-struct LiveDraft {
+pub(super) struct LiveDraft {
     lease: Arc<Lease>,
     last_content_id: Option<u64>,
     in_flight: bool,
@@ -82,6 +82,15 @@ impl Recovery {
         if let Some(entry) = self.live.remove(&id) {
             entry.lease.remove.store(true, Ordering::Release);
         }
+    }
+    /// Extract a live draft lease for cross-window tab transfer WITHOUT marking
+    /// the on-disk draft for removal.
+    pub(super) fn take_live_draft(&mut self, id: gpui::EntityId) -> Option<LiveDraft> {
+        self.live.remove(&id)
+    }
+    /// Install a previously extracted live draft lease into the destination window.
+    pub(super) fn install_live_draft(&mut self, id: gpui::EntityId, draft: LiveDraft) {
+        self.live.insert(id, draft);
     }
     pub(super) fn clear(&mut self) {
         for entry in self.live.values() {

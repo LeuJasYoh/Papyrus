@@ -97,6 +97,12 @@ impl Render for Papyrus {
             .on_drop::<gpui::ExternalPaths>(cx.listener(|this, paths, w, c| {
                 this.handle_external_drop(paths, w, c);
             }))
+            .on_mouse_move(|_, _, c| {
+                workspace_ui::tab_drag::TabDragController::schedule_mouse_move(c);
+            })
+            .on_mouse_up(gpui::MouseButton::Left, |_, _, c| {
+                workspace_ui::tab_drag::TabDragController::schedule_mouse_up(c);
+            })
             .on_action(cx.listener(|this, _: &DismissOverlay, w, cx| {
                 this.dismiss_active_overlay(w, cx);
             }))
@@ -297,7 +303,7 @@ impl Render for Papyrus {
                 this.navigate(Navigation::Close, window, cx)
             }))
             .child(self.menu_bar(cx))
-            .when(!self.tabs.is_empty(), |d| d.child(self.tab_bar(cx)))
+            .child(self.tab_bar(window, cx))
             .child(self.workspace_body(window, cx))
             .when(self.settings.show_status_bar, |d| {
                 let is_en = self.lang() == papyrus_commands::ResolvedLang::En;

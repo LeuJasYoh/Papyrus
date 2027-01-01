@@ -1,6 +1,7 @@
 pub(crate) mod index;
 pub(crate) mod knowledge_ui;
 pub(crate) mod registry;
+pub(crate) mod tab_drag;
 mod tabs;
 mod tree;
 mod watcher;
@@ -16,11 +17,36 @@ use std::{ops::Range, path::Path, time::Duration};
 /// caches; older inactive tabs have their derived caches evicted via LRU.
 const MAX_WARM_INACTIVE_TABS: usize = 2;
 
+/// Process-unique stable identifier for an editing tab across reordering and
+/// cross-window migration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct TabId(pub u64);
+
+pub(crate) fn next_tab_id() -> TabId {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    TabId(NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
 pub(super) struct Tab {
+    pub id: TabId,
     pub editor: Entity<Editor>,
     pub file: FileSession,
     pub status: String,
     pub last_active: u64,
+    pub subscriptions: Vec<gpui::Subscription>,
+}
+
+/// Complete, window-independent editing session bundle used for lossless
+/// cross-window tab migration and rollback.
+pub(crate) struct DetachedTab {
+    pub id: TabId,
+    pub editor: Entity<Editor>,
+    pub file: FileSession,
+    pub status: String,
+    pub last_active: u64,
+    pub last_auto_attempt: Option<AutoSaveAttempt>,
+    pub live_draft: Option<recovery::LiveDraft>,
+    pub zoom: ViewZoom,
 }
 struct SearchRequest {
     snapshot: papyrus_core::Snapshot,

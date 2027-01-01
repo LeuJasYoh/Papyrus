@@ -248,11 +248,14 @@ impl Papyrus {
                     .await;
                 file = session;
                 let Ok(Ok(Some(next))) = cx.update(|_, cx| {
-                    view.update(cx, |this, cx| {
-                        let queued = this.saving.remove(&id)?;
+                    let saved_ok = result.is_ok();
+                    let delivered = view.update(cx, |this, cx| {
+                        let queued = this.saving.remove(&id);
+                        let owns_here = this.owns_editor(id);
                         let active = this.editor == editor;
-                        if let Err(err) = result {
-                            let transient = is_transient_save_error(&err);
+                        let mut failed_msg = None;
+                        if let Err(ref err) = result {
+                            let transient = is_transient_save_error(err);
                             if transient {
                                 this.last_auto_attempt.insert(
                                     id,
@@ -265,14 +268,22 @@ impl Papyrus {
                                     },
                                 );
                             }
-                            this.status =
-                                format!("自动保存失败 · {} · {err}", file.path()?.display());
+                            let msg = format!(
+                                "自动保存失败 · {} · {err}",
+                                file.path()
+                                    .map(|p| p.display().to_string())
+                                    .unwrap_or_default()
+                            );
+                            if owns_here {
+                                this.status = msg.clone();
+                            }
+                            failed_msg = Some(msg);
                         } else {
                             editor.update(cx, |e, cx| {
                                 e.document.mark_saved(saved);
                                 cx.notify();
                             });
-                            if !editor.read(cx).document.is_dirty() {
+                            if owns_here && !editor.read(cx).document.is_dirty() {
                                 this.recovery.forget(id);
                             }
                             if active {
@@ -280,22 +291,63 @@ impl Papyrus {
                                 this.workspace.synced_active_sig = None;
                                 this.sync_active_buffer_to_index(cx);
                             }
-                            if let Some(next) = queued
+                            if let Some(Some(next)) = queued
+                                && owns_here
                                 && next.content_id() != saved
                             {
                                 this.saving.insert(id, None);
-                                return Some(next);
+                                return (true, Some(next), None);
                             }
                         }
                         if active {
                             this.file = std::mem::take(&mut file);
+                            cx.notify();
+                            (true, None, None)
                         } else if let Some(tab) = this.tabs.iter_mut().find(|t| t.editor == editor)
                         {
                             tab.file = std::mem::take(&mut file);
+                            cx.notify();
+                            (true, None, None)
+                        } else {
+                            let note = if saved_ok {
+                                Some("已自动保存".to_owned())
+                            } else {
+                                failed_msg
+                            };
+                            (false, None, note)
                         }
-                        cx.notify();
-                        None
-                    })
+                    });
+                    match delivered {
+                        Ok((true, next, _)) => Ok(next),
+                        Ok((false, _, note)) => {
+                            window_registry::WindowRegistry::deliver_autosave_file(
+                                cx,
+                                id,
+                                std::mem::take(&mut file),
+                                saved_ok,
+                                note,
+                            );
+                            Ok(None)
+                        }
+                        Err(err) => {
+                            // Source window closed while auto-save ran; still deliver updated
+                            // FileSession to whichever window currently owns this editor.
+                            if saved_ok {
+                                editor.update(cx, |e, cx| {
+                                    e.document.mark_saved(saved);
+                                    cx.notify();
+                                });
+                            }
+                            window_registry::WindowRegistry::deliver_autosave_file(
+                                cx,
+                                id,
+                                std::mem::take(&mut file),
+                                saved_ok,
+                                saved_ok.then(|| "已自动保存".to_owned()),
+                            );
+                            Err(err)
+                        }
+                    }
                 }) else {
                     break;
                 };

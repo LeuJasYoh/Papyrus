@@ -5,6 +5,7 @@ pub mod http;
 pub mod single_instance;
 pub mod spellcheck;
 pub mod trash;
+pub mod window_drag;
 
 use std::fs::{self, File};
 use std::io;

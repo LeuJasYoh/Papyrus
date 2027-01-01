@@ -134,6 +134,8 @@ struct Papyrus {
     saving: std::collections::HashMap<gpui::EntityId, Option<papyrus_core::Snapshot>>,
     last_auto_attempt: std::collections::HashMap<gpui::EntityId, AutoSaveAttempt>,
     recovery: recovery::Recovery,
+    active_tab_id: workspace_ui::TabId,
+    active_editor_subs: Vec<gpui::Subscription>,
     editor: Entity<Editor>,
     file: FileSession,
     busy: bool,
@@ -143,6 +145,9 @@ struct Papyrus {
     tabs: Vec<Tab>,
     active_slot: usize,
     tab_clock: u64,
+    tab_scroll_handle: gpui::ScrollHandle,
+    tab_bar_layout: std::rc::Rc<std::cell::RefCell<workspace_ui::tab_drag::TabBarLayout>>,
+    vacated_for_drag: bool,
     sidebar: Sidebar,
     workspace: WorkspaceIndexState,
     knowledge: KnowledgeUiState,
@@ -187,7 +192,7 @@ impl Papyrus {
         theme_catalog::initialize(safe_mode, cx);
         let editor = cx.new(|cx| Editor::new(Document::new(""), cx));
         editor.read(cx).focus_handle(cx).focus(window, cx);
-        Self::attach_editor_subscriptions(&editor, window, cx);
+        let active_editor_subs = Self::attach_editor_subscriptions(&editor, window, cx);
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             // GPUI owns the HWND. Letting DefWindowProc handle WM_CLOSE would
@@ -270,6 +275,8 @@ impl Papyrus {
             saving: Default::default(),
             last_auto_attempt: Default::default(),
             recovery: Default::default(),
+            active_tab_id: workspace_ui::next_tab_id(),
+            active_editor_subs,
             editor,
             file: FileSession::new(),
             busy: false,
@@ -283,6 +290,11 @@ impl Papyrus {
             tabs: vec![],
             active_slot: 0,
             tab_clock: 0,
+            tab_scroll_handle: gpui::ScrollHandle::new(),
+            tab_bar_layout: std::rc::Rc::new(std::cell::RefCell::new(
+                workspace_ui::tab_drag::TabBarLayout::default(),
+            )),
+            vacated_for_drag: false,
             sidebar: Sidebar::new(window, cx),
             workspace,
             knowledge,
@@ -348,6 +360,164 @@ impl Papyrus {
         }
         if let Some(message) = initial_issue {
             this.status = message;
+        }
+        if !this.active_theme.roles.embedded().is_empty() {
+            this.request_fonts(true, cx);
+        }
+        this
+    }
+
+    /// Construct a new standalone Papyrus window that directly hosts a migrated
+    /// [`workspace_ui::DetachedTab`] without creating a throwaway blank document
+    /// or re-reading the file from disk.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_detached_host(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        payload: workspace_ui::DetachedTab,
+        safe_mode: bool,
+        mut settings: AppSettings,
+        session_state: std::rc::Rc<std::cell::RefCell<SessionState>>,
+        record_history: std::rc::Rc<std::cell::Cell<bool>>,
+    ) -> Self {
+        theme_catalog::initialize(safe_mode, cx);
+        let workspace_ui::DetachedTab {
+            id: active_tab_id,
+            editor,
+            file,
+            status,
+            last_active,
+            last_auto_attempt,
+            live_draft,
+            zoom,
+        } = payload;
+        let editor_id = editor.entity_id();
+        let active_editor_subs = Self::attach_editor_subscriptions(&editor, window, cx);
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                this.navigate(Navigation::CloseWindow, window, cx);
+            });
+            false
+        });
+        let is_dark_window = matches!(
+            window.appearance(),
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+        );
+        let service = cx.global::<theme_catalog::Themes>();
+        service.prefs.apply(&mut settings);
+        let themes = service.index.clone();
+        let active_theme = service.resolve(&settings, is_dark_window);
+        let search_drawer = SearchDrawerState::new(window, cx);
+        let quick_open = QuickOpenState::new(window, cx);
+        let prefs_panel = PreferencesPanelState::new(cx);
+        let workspace = WorkspaceIndexState::new(window, cx);
+        let knowledge = KnowledgeUiState::new(window, cx);
+        let mut recovery = recovery::Recovery::default();
+        if let Some(draft) = live_draft {
+            recovery.install_live_draft(editor_id, draft);
+        }
+        let mut auto_attempts = std::collections::HashMap::new();
+        if let Some(attempt) = last_auto_attempt {
+            auto_attempts.insert(editor_id, attempt);
+        }
+        let mut this = Self {
+            saving: Default::default(),
+            last_auto_attempt: auto_attempts,
+            recovery,
+            active_tab_id,
+            active_editor_subs,
+            editor,
+            file,
+            busy: false,
+            status,
+            indexing: None,
+            export_cancel: None,
+            tabs: vec![],
+            active_slot: 0,
+            tab_clock: last_active,
+            tab_scroll_handle: gpui::ScrollHandle::new(),
+            tab_bar_layout: std::rc::Rc::new(std::cell::RefCell::new(
+                workspace_ui::tab_drag::TabBarLayout::default(),
+            )),
+            vacated_for_drag: false,
+            sidebar: Sidebar::new(window, cx),
+            workspace,
+            knowledge,
+            pending_opens: std::collections::VecDeque::new(),
+            pending_reveal: None,
+            watching: false,
+            external_reload: None,
+            record_history,
+            settings,
+            session_state,
+            font_request: Default::default(),
+            active_theme,
+            themes,
+            dark_window: is_dark_window,
+            zoom,
+            zoom_hint_rev: 0,
+            zoom_hint_visible: false,
+            open_menu: None,
+            theme_menu: Default::default(),
+            recent_submenu_open: false,
+            context_menu_pos: None,
+            overlays: OverlayManager::new(),
+            search_drawer,
+            quick_open,
+            prefs_panel,
+            about_open: false,
+            shortcuts_open: false,
+            export_dialog: None,
+            safe_mode,
+            last_export: None,
+            sidebar_before_source: None,
+            pending_close_after_save: None,
+        };
+        let ed = this.editor.clone();
+        this.sync_editor_settings(&ed, cx);
+        this.editor.update(cx, |e, c| {
+            e.zoom = zoom;
+            e.install_snapshot(
+                this.active_theme.clone(),
+                this.font_request.faces.clone(),
+                c,
+            );
+        });
+        this.sync_auxiliary_editor_themes(cx);
+        cx.observe_global_in::<theme_catalog::Themes>(window, |app, w, c| {
+            app.dark_window = theme_catalog::dark(w);
+            app.sync_snapshot(c);
+        })
+        .detach();
+        cx.observe_window_appearance(window, |app, w, c| {
+            app.dark_window = theme_catalog::dark(w);
+            app.sync_snapshot(c);
+        })
+        .detach();
+        cx.observe_window_activation(window, |_, w, cx| {
+            if w.is_window_active() {
+                window_registry::WindowRegistry::mark_active(cx, w.window_handle().window_id(), w);
+            }
+        })
+        .detach();
+        let init_dark = this.active_theme.is_dark;
+        cx.on_next_frame(window, move |_, _, _| {
+            papyrus_platform::sync_window_dark_titlebar(init_dark);
+        });
+        if this.file.path().is_some() {
+            this.attach_implicit_parent(window, cx);
+        }
+        this.sync_active_buffer_to_index(cx);
+        if !safe_mode {
+            this.start_watcher(window, cx);
+            this.start_recovery(window, cx);
+        }
+        if this.editor.read(cx).document.is_large()
+            && this.editor.read(cx).read_only
+            && !this.file.is_read_only()
+        {
+            this.start_index(window, cx);
         }
         if !this.active_theme.roles.embedded().is_empty() {
             this.request_fonts(true, cx);
@@ -995,7 +1165,12 @@ impl Papyrus {
     }
 
     fn dismiss_active_overlay(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.open_menu.is_some() || self.context_menu_pos.is_some() {
+        if workspace_ui::tab_drag::TabDragController::is_dragging(cx) {
+            cx.defer(|cx| {
+                workspace_ui::tab_drag::TabDragController::cancel_active(cx);
+            });
+            cx.notify();
+        } else if self.open_menu.is_some() || self.context_menu_pos.is_some() {
             self.close_menus(cx);
         } else if self.knowledge.rename.open {
             self.close_rename_modal(w, cx);
@@ -1669,6 +1844,7 @@ fn main() {
         theme_catalog::install(catalog, &startup_settings, cx);
         bind_all_keybindings(&startup_settings.custom_keybindings, cx);
         cx.on_window_closed(|cx, id| {
+            workspace_ui::tab_drag::TabDragController::on_window_closed(id, cx);
             window_registry::WindowRegistry::unregister(cx, id);
             log::info!("Closed {id:?}, {} windows remaining", cx.windows().len());
             if cx.windows().is_empty() {

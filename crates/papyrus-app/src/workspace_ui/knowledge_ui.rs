@@ -132,50 +132,54 @@ impl KnowledgeUiState {
 impl Papyrus {
     /// Attach shared editor subscriptions (zoom, context menu, WikiLink
     /// completion & follow, and live completion refresh on edit).
+    ///
+    /// Returned subscriptions are owned per-tab so moving or closing a tab
+    /// cleanly unsubscribes the old window before re-attaching in a new window.
     pub(crate) fn attach_editor_subscriptions(
         editor: &Entity<Editor>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        cx.observe(editor, |this, ed, cx| {
-            if this.editor == ed {
-                this.refresh_wikilink_completion(cx);
-            }
-            cx.notify();
-        })
-        .detach();
-        cx.subscribe_in(
-            editor,
-            window,
-            |this, _, event: &papyrus_editor::ZoomChanged, w, cx| {
-                this.apply_zoom(event.0, w, cx);
-            },
-        )
-        .detach();
-        cx.subscribe_in(
-            editor,
-            window,
-            |this, _, event: &papyrus_editor::ContextMenuRequested, _, cx| {
-                this.open_context_menu(event.0, cx);
-            },
-        )
-        .detach();
-        cx.subscribe_in(editor, window, |this, ed, event: &CompletionKey, w, cx| {
-            if this.editor == *ed {
-                this.handle_wikilink_completion_key(event.0, w, cx);
-            }
-        })
-        .detach();
-        cx.subscribe_in(
-            editor,
-            window,
-            |this, ed, event: &LinkFollowRequested, w, cx| {
-                if this.editor == *ed {
-                    this.follow_wikilink_at_offset(event.offset, w, cx);
+    ) -> Vec<gpui::Subscription> {
+        vec![
+            cx.observe(editor, |this, ed, cx| {
+                if this.editor == ed {
+                    this.refresh_wikilink_completion(cx);
                 }
-            },
-        )
-        .detach();
+                cx.notify();
+            }),
+            cx.subscribe_in(
+                editor,
+                window,
+                |this, ed, event: &papyrus_editor::ZoomChanged, w, cx| {
+                    if this.editor == *ed {
+                        this.apply_zoom(event.0, w, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                editor,
+                window,
+                |this, ed, event: &papyrus_editor::ContextMenuRequested, _, cx| {
+                    if this.editor == *ed {
+                        this.open_context_menu(event.0, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(editor, window, |this, ed, event: &CompletionKey, w, cx| {
+                if this.editor == *ed {
+                    this.handle_wikilink_completion_key(event.0, w, cx);
+                }
+            }),
+            cx.subscribe_in(
+                editor,
+                window,
+                |this, ed, event: &LinkFollowRequested, w, cx| {
+                    if this.editor == *ed {
+                        this.follow_wikilink_at_offset(event.offset, w, cx);
+                    }
+                },
+            ),
+        ]
     }
 
     pub(crate) fn dismiss_wikilink_completion(&mut self, cx: &mut Context<Self>) {

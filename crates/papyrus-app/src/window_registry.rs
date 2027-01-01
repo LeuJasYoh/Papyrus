@@ -85,6 +85,78 @@ impl WindowRegistry {
             .collect()
     }
 
+    pub fn handle_for(cx: &App, window_id: WindowId) -> Option<WindowHandle<Papyrus>> {
+        cx.try_global::<Self>()?
+            .entries
+            .get(&window_id)
+            .map(|e| e.handle)
+    }
+
+    pub fn hwnd_for(cx: &App, window_id: WindowId) -> Option<isize> {
+        cx.try_global::<Self>()?
+            .entries
+            .get(&window_id)
+            .and_then(|e| e.hwnd)
+    }
+
+    pub fn all_windows_with_hwnd(cx: &App) -> Vec<(WindowId, WindowHandle<Papyrus>, isize)> {
+        Self::mru_handles(cx)
+            .into_iter()
+            .filter_map(|(id, handle, hwnd, _)| hwnd.map(|h| (id, handle, h)))
+            .collect()
+    }
+
+    /// Reconcile an asynchronous auto-save completion for an editor that may have
+    /// been moved to a different window while the background save was in flight.
+    pub fn deliver_autosave_file(
+        cx: &mut App,
+        editor_id: gpui::EntityId,
+        mut file: papyrus_vfs::FileSession,
+        saved_ok: bool,
+        status_note: Option<String>,
+    ) {
+        for (_, handle, _, _) in Self::mru_handles(cx) {
+            let owned = handle
+                .read_with(cx, |app, _| app.owns_editor(editor_id))
+                .unwrap_or(false);
+            if !owned {
+                continue;
+            }
+            let _ = handle.update(cx, |app, _, cx| {
+                app.saving.remove(&editor_id);
+                if saved_ok {
+                    let is_dirty = app
+                        .editor_by_id(editor_id)
+                        .is_some_and(|e| e.read(cx).document.is_dirty());
+                    if !is_dirty {
+                        app.recovery.forget(editor_id);
+                    }
+                }
+                if app.editor.entity_id() == editor_id {
+                    app.file = std::mem::take(&mut file);
+                    if let Some(msg) = status_note.clone() {
+                        app.status = msg;
+                    }
+                    if saved_ok {
+                        app.workspace.synced_active_sig = None;
+                        app.sync_active_buffer_to_index(cx);
+                    }
+                } else if let Some(tab) = app
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.editor.entity_id() == editor_id)
+                {
+                    tab.file = std::mem::take(&mut file);
+                    if let Some(msg) = status_note.clone() {
+                        tab.status = msg;
+                    }
+                }
+                cx.notify();
+            });
+            return;
+        }
+    }
+
     /// Return the preferred regular (non-safe-mode) window handle, or any live window.
     pub fn preferred_target(cx: &App) -> Option<(WindowId, WindowHandle<Papyrus>, Option<isize>)> {
         let list = Self::mru_handles(cx);
@@ -270,6 +342,44 @@ pub(crate) fn bring_window_to_front(window: &Window, cached_hwnd: Option<isize>)
         papyrus_platform::single_instance::activate_hwnd(hwnd);
     }
     window.activate_window();
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_detached_tab_window(
+    payload: crate::workspace_ui::DetachedTab,
+    logical_bounds: Bounds<gpui::Pixels>,
+    safe_mode: bool,
+    settings: papyrus_config::AppSettings,
+    history: std::rc::Rc<std::cell::RefCell<papyrus_config::SessionState>>,
+    recording: std::rc::Rc<std::cell::Cell<bool>>,
+    focus: bool,
+    cx: &mut App,
+) -> Option<(WindowId, WindowHandle<Papyrus>, Option<isize>)> {
+    let mut payload = Some(payload);
+    let handle = cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(logical_bounds)),
+                focus,
+                show: true,
+                ..Default::default()
+            },
+            move |window, cx| {
+                let payload = payload.take().expect("detached tab payload consumed once");
+                cx.new(|cx| {
+                    Papyrus::new_detached_host(
+                        window, cx, payload, safe_mode, settings, history, recording,
+                    )
+                })
+            },
+        )
+        .ok()?;
+    let mut out_hwnd = None;
+    let _ = handle.update(cx, |_, window, cx| {
+        out_hwnd = native_hwnd(window);
+        WindowRegistry::register(cx, handle, window, safe_mode);
+    });
+    Some((handle.window_id(), handle, out_hwnd))
 }
 
 pub(crate) fn open_standalone_window(

@@ -509,6 +509,37 @@ impl Editor {
             cx.notify();
         }
     }
+    /// Detach window-scoped GPUI subscriptions and GPU textures before moving
+    /// this `Editor` entity into a different `Window`, while preserving the
+    /// complete editing session (unsaved document, undo/redo history, caret,
+    /// selection, scroll anchor, zoom, preview mode, parsed tree, and table grids).
+    pub fn detach_from_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.paper_tile.get_mut().discard(window);
+        let was_composing = self.composition.is_some();
+        self.cancel();
+        self.cancel_parse();
+        self.pictures.release_bitmaps(window);
+        self.rows.clear();
+        self.image_hits.clear();
+        self.selecting = false;
+        self.scrollbar_drag = None;
+        self.focus_subscription = None;
+        self.activation = None;
+        if was_composing {
+            papyrus_platform::cancel_active_ime_composition();
+            self.changed(window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+    /// Current caret/selection range in UTF-8 byte offsets `(anchor, caret)`.
+    pub fn selection_offsets(&self) -> (u64, u64) {
+        (self.anchor, self.caret)
+    }
+    /// Current scroll anchor `(top_byte_offset, pixel_skip)`.
+    pub fn scroll_anchor(&self) -> (u64, f32) {
+        (self.top, self.skip)
+    }
     /// Evict heavy derived caches (parsed tree, projection, table grids, syntax
     /// highlights, laid-out rows, and decoded image bitmaps) for an inactive or
     /// closed tab while preserving document text, caret, and scroll position.
