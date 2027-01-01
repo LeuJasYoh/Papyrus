@@ -735,6 +735,8 @@ impl Papyrus {
                                 .items_center()
                                 .justify_center()
                                 .text_xs()
+                                .line_height(px(12.))
+                                .pb(px(1.))
                                 .text_color(muted)
                                 .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
                                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
@@ -885,6 +887,8 @@ impl Papyrus {
                                 .items_center()
                                 .justify_center()
                                 .text_xs()
+                                .line_height(px(12.))
+                                .pb(px(1.))
                                 .text_color(muted)
                                 .child("×"),
                         ),
