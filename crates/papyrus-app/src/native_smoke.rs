@@ -23,7 +23,15 @@ fn sample_frames(w: &mut Window, mut samples: Vec<u128>) {
     w.refresh();
 }
 
+#[cfg(all(windows, feature = "frame-budget"))]
+#[path = "native_smoke/frame_budget.rs"]
+mod frame_budget;
+
 pub(super) fn run(index: papyrus_theme::Catalog, safe: bool) {
+    #[cfg(all(windows, feature = "frame-budget"))]
+    if std::env::var_os("PAPYRUS_FRAME_BUDGET").is_some() {
+        return frame_budget::run(index, safe);
+    }
     if let Ok(case) = std::env::var("PAPYRUS_THEME_CASE") {
         return theme_case(case, index, safe);
     }

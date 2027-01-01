@@ -379,15 +379,17 @@ impl TabDragController {
             synthetic_test: false,
             generation,
         });
-        Self::spawn_watchdog(generation, cx);
+        let cadence = window
+            .refresh_interval(cx)
+            .unwrap_or(Duration::from_micros(16_667))
+            .clamp(Duration::from_millis(4), Duration::from_micros(16_667));
+        Self::spawn_watchdog(generation, cadence, cx);
     }
 
-    fn spawn_watchdog(generation: u64, cx: &mut App) {
+    fn spawn_watchdog(generation: u64, cadence: Duration, cx: &mut App) {
         cx.spawn(async move |cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
+                cx.background_executor().timer(cadence).await;
                 let (keep_going, ops) = cx.update(|cx| {
                     let Some(s) = cx
                         .try_global::<Self>()

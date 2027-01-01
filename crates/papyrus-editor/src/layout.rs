@@ -724,8 +724,16 @@ impl Editor {
             let mut y = origin.y - px(self.skip);
             let overscan = if self.single_line {
                 base_row_h
+            } else if follow || self.pin.is_some() || restore.is_some() || target.is_some() {
+                // Editing may reflow the viewport multiple times to hold the
+                // caret in place. Only modest lookahead is needed for that pass.
+                (base_row_h * 3.).clamp(48., 144.)
             } else {
-                (f32::from(bounds.size.height).max(600.) * 2.5).min(2600.)
+                // Layout the visible viewport plus a bounded forward buffer.
+                // The previous 2.5 extra screens repeatedly shaped and laid out
+                // content that could not be painted; scrolling fills the newly
+                // exposed area on each frame and distant caret jumps re-anchor.
+                (f32::from(bounds.size.height) * 0.65).clamp(240., 1000.)
             };
             let mut reached_eof = false;
             while y < bounds.bottom() + px(overscan) {
@@ -827,8 +835,14 @@ impl Editor {
             {
                 let diff = f32::from(row.origin.y - bounds.top() - dy);
                 if diff.abs() > 0.1 {
-                    self.skip += diff;
-                    continue;
+                    let next = self.skip + diff;
+                    let next = if self.top == 0 { next.max(0.) } else { next };
+                    // At document start a negative offset is clamped back to
+                    // zero on every pass; do not lay out the same viewport again.
+                    if (next - self.skip).abs() > 0.1 {
+                        self.skip = next;
+                        continue;
+                    }
                 }
             }
             if pass < 2
@@ -888,7 +902,12 @@ impl Editor {
                 if delta.abs() < px(0.5) {
                     break;
                 }
-                self.skip += f32::from(delta);
+                let next = self.skip + f32::from(delta);
+                let next = if self.top == 0 { next.max(0.) } else { next };
+                if (next - self.skip).abs() < 0.5 {
+                    break;
+                }
+                self.skip = next;
             } else if (follow || self.pin.is_some()) && pass == 0 {
                 self.top = self.line_start(caret);
                 self.skip = -self.pin.map_or((self.viewport * 0.4).min(208.), |(_, y)| {

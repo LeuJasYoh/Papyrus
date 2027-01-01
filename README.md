@@ -51,6 +51,8 @@ pwsh -NoProfile -File scripts/test_quality_gates.ps1
 
 性能采样使用 [measure_m7.ps1](scripts/measure_m7.ps1)，默认采用 `perf` 配置。正式发行使用 [package_release.ps1](scripts/package_release.ps1)，版本号取自根目录 `Cargo.toml` 的 `[workspace.package].version`。
 
+可用 `pwsh -NoProfile -File scripts/measure_frame_budget.ps1` 进行独立于屏幕刷新等待的 120 Hz 帧工作预算测试：使用真实 GPUI 场景及 Direct3D 渲染回读，常规滚动、编辑、结构编辑、缩放和标签排序各采样 120 次，P95 目标为 8.33 ms。该指标不等同于显示器实际呈现帧率；正式版仍跟随显示刷新节奏，空闲按需重绘。
+
 ## 文档主题
 
 外观偏好中的「主题」支持选择 Vellum、跟随界面或单独指定浅色和深色。纸张可按主题记忆纯色、点阵、横线，点击「恢复主题默认」清除该项覆盖。Vellum 主题（v1）已可用，内置霞鹜文楷与 JetBrains Mono（Regular/Italic/Bold），支持点阵/横线纸纹、引用与分割线细笔触、跨行荧光笔，以及脚注参考与定义双向点击跳转和离线 HTML/PDF 导出。快捷打开中输入 `>` 可以搜索主题操作。

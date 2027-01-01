@@ -725,18 +725,30 @@ impl Editor {
     /// Collect all document-level (`MathDiagnostic`) and formula-level (`diagnose_syntax`)
     /// math diagnostics in source order.
     pub fn math_diagnostics(&self) -> Vec<MathDiagnosticEntry> {
+        self.math_diagnostics_in(None)
+    }
+
+    // The status bar only needs the formula containing the caret. Do not parse
+    // every formula in the document on every scroll, redraw or tab-drag frame.
+    fn math_diagnostics_in(&self, caret: Option<u64>) -> Vec<MathDiagnosticEntry> {
+        let overlaps =
+            |range: &Range<u64>| caret.is_none_or(|at| range.start <= at && at <= range.end);
         let Some((_, parsed, _)) = &self.parsed else {
             return Vec::new();
         };
         let mut out: Vec<MathDiagnosticEntry> = parsed
             .math_diagnostics
             .iter()
+            .filter(|d| overlaps(&d.source))
             .map(|d| MathDiagnosticEntry {
                 source: d.source.clone(),
                 message: d.message.clone(),
             })
             .collect();
         for block in &parsed.blocks {
+            if !overlaps(&block.source) {
+                continue;
+            }
             if let Some((span, body_start, rich_media::BlockMedia::Math(src))) =
                 rich_media::block_media_with_body(parsed, block.source.start, &self.dialect)
             {
@@ -746,6 +758,9 @@ impl Editor {
                 continue;
             }
             for ev in &parsed.events[block.events.clone()] {
+                if !overlaps(&ev.source) {
+                    continue;
+                }
                 match &ev.event {
                     pulldown_cmark::Event::InlineMath(src)
                     | pulldown_cmark::Event::DisplayMath(src) => {
@@ -783,7 +798,7 @@ impl Editor {
     /// Return the first math diagnostic overlapping the current caret, if any.
     pub fn math_diagnostic_at_caret(&self) -> Option<MathDiagnosticEntry> {
         let caret = self.caret;
-        self.math_diagnostics()
+        self.math_diagnostics_in(Some(caret))
             .into_iter()
             .find(|d| d.source.start <= caret && caret <= d.source.end)
     }
@@ -1334,6 +1349,22 @@ impl Editor {
         let theme = self.theme();
         (self.effective_font_size_px() * theme.line_height).max(10.)
     }
+    /// Ensures a background preview has caught up to the current edited document.
+    #[cfg(feature = "native-smoke")]
+    pub fn probe_parse_is_current(&self) -> bool {
+        self.parsed.as_ref().is_some_and(|(_, parsed, _)| {
+            parsed.version == self.document.version()
+                && parsed.content_id == self.document.content_id()
+        })
+    }
+
+    /// Drives the real scroll path for the opt-in native frame-work benchmark.
+    #[cfg(feature = "native-smoke")]
+    pub fn probe_scroll_pixels(&mut self, delta_y: f32, cx: &mut Context<Self>) {
+        self.scroll_pixels(delta_y);
+        cx.notify();
+    }
+
     fn scroll_pixels(&mut self, delta_y: f32) {
         self.preview_anchor = None;
         self.cancel();

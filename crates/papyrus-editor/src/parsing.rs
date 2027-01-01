@@ -195,7 +195,15 @@ impl Editor {
         self.cancel_parse();
         let previous = self.parsed.as_ref().cloned();
 
-        if snapshot.len() <= SYNC_PARSE_THRESHOLD {
+        // A richly structured document can require a full parse after an edit
+        // even when its byte size is modest. Keep the last stable projection
+        // and the edited source row responsive while complex reparses run on
+        // the cancellable worker. Small/simple edits keep the synchronous path.
+        let complex_reparse = self.pending_edits.is_some()
+            && previous
+                .as_ref()
+                .is_some_and(|(_, parsed, _)| parsed.blocks.len() > 128);
+        if snapshot.len() <= SYNC_PARSE_THRESHOLD && !complex_reparse {
             let never_cancel = AtomicBool::new(false);
             let result = build_preview(&snapshot, previous, &dialect, &never_cancel);
             match result {
@@ -213,7 +221,14 @@ impl Editor {
         let cancel = Arc::new(AtomicBool::new(false));
         self.parsing = Some((version, id, cancel.clone()));
         let worker_cancel = cancel.clone();
-        let task = cx.background_executor().spawn(async move {
+        let executor = cx.background_executor().clone();
+        let timer = executor.clone();
+        let task = executor.spawn(async move {
+            // Coalesce repeated structural edits before performing expensive
+            // work: cancellation is checked again by build_preview.
+            if complex_reparse {
+                timer.timer(std::time::Duration::from_millis(16)).await;
+            }
             let result = build_preview(&snapshot, previous, &dialect, &worker_cancel);
             (snapshot, result)
         });

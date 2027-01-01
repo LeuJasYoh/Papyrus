@@ -136,6 +136,8 @@ struct Papyrus {
     recovery: recovery::Recovery,
     active_tab_id: workspace_ui::TabId,
     active_editor_subs: Vec<gpui::Subscription>,
+    rendered_title: String,
+    word_stats_cache: Option<(gpui::EntityId, u64, papyrus_app::WordStats)>,
     editor: Entity<Editor>,
     file: FileSession,
     busy: bool,
@@ -277,6 +279,8 @@ impl Papyrus {
             recovery: Default::default(),
             active_tab_id: workspace_ui::next_tab_id(),
             active_editor_subs,
+            rendered_title: String::new(),
+            word_stats_cache: None,
             editor,
             file: FileSession::new(),
             busy: false,
@@ -427,6 +431,8 @@ impl Papyrus {
             recovery,
             active_tab_id,
             active_editor_subs,
+            rendered_title: String::new(),
+            word_stats_cache: None,
             editor,
             file,
             busy: false,
@@ -2633,6 +2639,100 @@ mod cli_tests {
         cx.update(|cx| {
             assert_eq!(workspace_ui::WorkspaceRegistry::workspace_count(cx), 0);
         });
+    }
+
+    #[gpui::test]
+    fn shared_scan_survives_origin_close_and_discard_restores_disk_links(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::EntityInputHandler;
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.md");
+        std::fs::write(&a, "# Original\n\n[[b]] #original\n").unwrap();
+        std::fs::write(dir.path().join("b.md"), "# B\n").unwrap();
+        let first = cx.open_window(size(px(1024.), px(720.)), |w, cx| {
+            Papyrus::new(w, cx, None, true)
+        });
+        let second = cx.open_window(size(px(1024.), px(720.)), |w, cx| {
+            Papyrus::new(w, cx, None, true)
+        });
+        first
+            .update(cx, |app, w, cx| {
+                app.install(papyrus_vfs::load(&a).unwrap(), w, cx);
+                app.open_folder_workspace(dir.path().to_path_buf(), w, cx);
+            })
+            .unwrap();
+        second
+            .update(cx, |app, w, cx| {
+                app.open_folder_workspace(dir.path().to_path_buf(), w, cx)
+            })
+            .unwrap();
+        // Close the initiating window before the background completion runs.
+        first
+            .update(cx, |app, w, cx| {
+                app.detach_workspace(cx);
+                w.remove_window();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        second
+            .update(cx, |app, _, cx| {
+                let key = app.workspace.registry_key.as_ref().unwrap();
+                let registry = cx.global::<workspace_ui::WorkspaceRegistry>();
+                let entry = registry.get(key).unwrap();
+                assert!(
+                    !entry.scanning,
+                    "shared scan must finish without its origin window"
+                );
+                assert!(!entry.index.read().unwrap().backlinks("b.md").is_empty());
+            })
+            .unwrap();
+        let third = cx.open_window(size(px(1024.), px(720.)), |w, cx| {
+            Papyrus::new(w, cx, None, true)
+        });
+        third
+            .update(cx, |app, w, cx| {
+                app.install(papyrus_vfs::load(&a).unwrap(), w, cx);
+                app.editor.update(cx, |e, cx| {
+                    e.select_all(w, cx);
+                    e.replace_text_in_range(None, "# Changed\n\nNo links", w, cx);
+                });
+                app.sync_all_open_tabs_to_index(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        second
+            .update(cx, |app, _, _| {
+                assert!(
+                    app.workspace
+                        .index
+                        .read()
+                        .unwrap()
+                        .backlinks("b.md")
+                        .is_empty()
+                );
+            })
+            .unwrap();
+        third
+            .update(cx, |app, w, cx| {
+                app.detach_workspace(cx);
+                w.remove_window();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        second
+            .update(cx, |app, _, _| {
+                assert!(
+                    !app.workspace
+                        .index
+                        .read()
+                        .unwrap()
+                        .backlinks("b.md")
+                        .is_empty(),
+                    "discard must restore disk links in surviving window"
+                );
+            })
+            .unwrap();
     }
 
     #[gpui::test]

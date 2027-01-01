@@ -130,7 +130,7 @@ impl Papyrus {
     /// ownership and freeing the shared index if no other windows remain.
     pub(crate) fn detach_workspace(&mut self, cx: &mut Context<Self>) {
         self.workspace.cancel_search();
-        let Some(old_key) = self.workspace.registry_key.take() else {
+        let Some(old_key) = self.workspace.registry_key.clone() else {
             return;
         };
         let open_tabs: Vec<(gpui::EntityId, Option<PathBuf>)> =
@@ -145,17 +145,21 @@ impl Papyrus {
             if let Some(path) = path
                 && let Some(rel) = self.workspace_rel_path(&path)
             {
-                let (no_other_owner, _) =
+                let dirty = self
+                    .workspace
+                    .index
+                    .read()
+                    .is_ok_and(|guard| guard.is_dirty_overlay(&rel));
+                if dirty {
+                    // Restore actual disk metadata asynchronously: never substitute an
+                    // empty Markdown document for a discarded dirty overlay.
+                    self.release_closed_tab_overlay(editor_id, path, cx);
+                } else {
                     WorkspaceRegistry::release_editor_dirty_owner(cx, &old_key, editor_id, &rel);
-                if no_other_owner
-                    && let Ok(mut guard) = self.workspace.index.write()
-                    && guard.is_dirty_overlay(&rel)
-                {
-                    let is_md = classify_extension(&path).unwrap_or(true);
-                    guard.release_live_buffer_metadata_only(&rel, Some(("", is_md)));
                 }
             }
         }
+        self.workspace.registry_key = None;
         WorkspaceRegistry::detach(cx, &old_key, self.workspace.window_id);
         self.workspace.root = None;
         self.workspace.mode = WorkspaceMode::None;
@@ -389,7 +393,12 @@ impl Papyrus {
                 // Re-check on the UI thread before writing to the shared FolderIndex so
                 // a tab migrated into another window sharing this workspace is never
                 // overwritten by stale on-disk text.
-                if WorkspaceRegistry::has_dirty_owners(cx, &key, &rel_path) {
+                if WorkspaceRegistry::has_dirty_owners(cx, &key, &rel_path)
+                    || !cx
+                        .default_global::<WorkspaceRegistry>()
+                        .get(&key)
+                        .is_some_and(|entry| Arc::ptr_eq(&entry.index, &index))
+                {
                     return;
                 }
                 let stats = if let Ok(mut guard) = index.write() {
@@ -445,7 +454,6 @@ impl Papyrus {
             )
         };
         self.workspace.scanning = true;
-        let generation = self.workspace.generation;
         let worker_cancel = cancel.clone();
         let opts = match target_scope {
             WorkspaceScanScope::None | WorkspaceScanScope::ShallowParent => {
@@ -490,11 +498,23 @@ impl Papyrus {
             (res.is_ok(), watch, total_discovered, stats)
         });
 
-        cx.spawn(async move |view, cx| {
+        cx.spawn(async move |_, cx| {
             let (ok, watch, discovered, stats) = worker.await;
-            let _ = view.update(cx, |this, cx| {
-                let mut requeue = false;
-                if let Some(entry) = cx.default_global::<WorkspaceRegistry>().get_mut(&key) {
+            // Completing a shared scan belongs to the registry, not the window
+            // that happened to start it. That window may already be closed.
+            cx.update(|cx| {
+                let (members, requeue) = {
+                    let reg = cx.default_global::<WorkspaceRegistry>();
+                    let Some(entry) = reg.get_mut(&key) else {
+                        return;
+                    };
+                    if !entry
+                        .scan_cancel
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &cancel))
+                    {
+                        return;
+                    }
                     entry.scanning = false;
                     entry.scan_cancel = None;
                     if ok {
@@ -508,29 +528,46 @@ impl Papyrus {
                             entry.completed_scope = target_scope;
                         }
                     }
-                    requeue = std::mem::take(&mut entry.scan_queued)
+                    let requeue = std::mem::take(&mut entry.scan_queued)
                         || (ok && entry.completed_scope < entry.target_scope);
+                    (entry.members.iter().copied().collect::<Vec<_>>(), requeue)
+                };
+                let mut queued = false;
+                for id in members {
+                    let Some(handle) = cx
+                        .windows()
+                        .into_iter()
+                        .find(|w| w.window_id() == id)
+                        .and_then(|w| w.downcast::<Papyrus>())
+                    else {
+                        continue;
+                    };
+                    let start = requeue && !queued;
+                    let triggered = handle
+                        .update(cx, |this, _, cx| {
+                            if this.workspace.registry_key.as_deref() != Some(key.as_str()) {
+                                return false;
+                            }
+                            this.refresh_workspace_mirror(cx);
+                            if start {
+                                this.trigger_workspace_scan(cx);
+                                return true;
+                            }
+                            if this.quick_open.open {
+                                this.refresh_quick_open(cx);
+                            }
+                            if this.sidebar.visible
+                                && this.sidebar.tab == SidebarTab::Search
+                                && !this.workspace.last_query.is_empty()
+                            {
+                                this.schedule_workspace_search(cx);
+                            }
+                            cx.notify();
+                            false
+                        })
+                        .unwrap_or(false);
+                    queued |= triggered;
                 }
-                if this.workspace.generation != generation
-                    || this.workspace.registry_key.as_deref() != Some(key.as_str())
-                {
-                    return;
-                }
-                this.refresh_workspace_mirror(cx);
-                if requeue {
-                    this.trigger_workspace_scan(cx);
-                    return;
-                }
-                if this.quick_open.open {
-                    this.refresh_quick_open(cx);
-                }
-                if this.sidebar.visible
-                    && this.sidebar.tab == SidebarTab::Search
-                    && !this.workspace.last_query.is_empty()
-                {
-                    this.schedule_workspace_search(cx);
-                }
-                cx.notify();
             });
         })
         .detach();

@@ -13,7 +13,10 @@ impl Render for Papyrus {
         let dirty = editor.document.is_dirty();
         let size = editor.document.len();
         let title = format!("{}{} — Papyrus", name, if dirty { " •" } else { "" });
-        window.set_window_title(&title);
+        if self.rendered_title != title {
+            window.set_window_title(&title);
+            self.rendered_title = title;
+        }
         let english = self.lang() == papyrus_commands::ResolvedLang::En;
         let session_status = if english
             && matches!(
@@ -78,13 +81,26 @@ impl Render for Papyrus {
         let is_source_mode = !editor.is_preview();
         let preview_available = editor.preview_available();
         let word_info = if !is_source_mode && size <= 256 * 1024 {
-            editor.document.prefix(size).ok().map(|s| {
-                let stats = papyrus_app::count_words_cjk(&s);
+            let entity_id = self.editor.entity_id();
+            let content_id = editor.document.content_id();
+            if !self
+                .word_stats_cache
+                .as_ref()
+                .is_some_and(|(entity, content, _)| *entity == entity_id && *content == content_id)
+            {
+                self.word_stats_cache = editor
+                    .document
+                    .prefix(size)
+                    .ok()
+                    .map(|text| (entity_id, content_id, papyrus_app::count_words_cjk(&text)));
+            }
+            self.word_stats_cache.as_ref().map(|(_, _, stats)| {
                 let rt =
                     papyrus_app::reading_time_label(stats.words, self.settings.words_per_minute);
                 format!("{} 词 · {}", stats.words, rt)
             })
         } else {
+            self.word_stats_cache = None;
             None
         };
         div()

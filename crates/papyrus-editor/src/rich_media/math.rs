@@ -1289,6 +1289,25 @@ mod tests {
                     "missing unresolved reference diagnostic: {diags:?}"
                 );
 
+                // The fast status-bar lookup must agree with the full diagnostics
+                // list at every UTF-8 edit boundary, including formula delimiters.
+                for at in md
+                    .char_indices()
+                    .map(|(i, _)| i as u64)
+                    .chain(std::iter::once(md.len() as u64))
+                {
+                    e.caret = at;
+                    let expected = diags
+                        .iter()
+                        .find(|d| d.source.start <= at && at <= d.source.end);
+                    let actual = e.math_diagnostic_at_caret();
+                    assert_eq!(
+                        actual.as_ref().map(|d| (&d.source, &d.message)),
+                        expected.map(|d| (&d.source, &d.message)),
+                        "caret byte {at}"
+                    );
+                }
+                e.caret = 0;
                 // Jump to the first diagnostic (broken syntax formula) and lay out surface.
                 assert!(e.jump_to_next_math_diagnostic(w, cx));
                 assert!(e.math_diagnostic_at_caret().is_some());
