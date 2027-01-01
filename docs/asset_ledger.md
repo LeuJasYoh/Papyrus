@@ -85,3 +85,15 @@ JetBrainsMono-Bold 的 name 2 为 Bold，OS/2.usWeightClass 原值为 558。清�
 | `themes/papyrus-tex-nd/theme.json` | `da425492b6e70c6dce3bcf8f0af8412c6e58d268fae18b3015990684c0e96aeb` |
 | `themes/papyrus-tex-nl/theme.json` | `8edd47330262e1752063250e989ff28c4447ca992862cc6c392fcc2113a9e604` |
 | `themes/Vellum/theme.json` | `266fcd701d1625aaf83384fadf0e106e6696e318d91a89af14d041c72cd5c67b` |
+
+## README 展示资产
+
+以下 5 项视觉展示文件仅用于仓库 `README.md` 产品介绍与实测说明，不进入构建暂存目录（`release-staging`）与发行安装包白名单。全部文件均由本机隔离配置的 Papyrus 原生窗口实拍、同源导出渲染或原创纯矢量绘制生成，不含任何本机隐私路径或第三方未授权素材，采用 MIT 许可（截图内呈现的霞鹜文楷、JetBrains Mono 与 KaTeX 数学字形适用上文登记的 SIL OFL 1.1 许可）。路径均相对于仓库根目录。
+
+| 相对路径 | 字节大小 | SHA-256 | 用途 | 许可 | 来源 |
+| --- | ---: | --- | --- | --- | --- |
+| `docs/assets/export-comparison.png` | 331699 | `befe0cf151ae149bf25057f15827345ed76a2623e2f7ba24d87734316abd0f57` | README 导出对照图（Papyrus 编辑器即时预览、离线 HTML 与原生矢量 PDF 三端同源对比） | MIT (Papyrus 自有原创) | Papyrus 实拍窗口与内置导出真实产物渲染拼版 |
+| `docs/assets/expressive-typesetting.png` | 304125 | `c02e4f9c2575d38711c265c38826d023cea16438249c41962b88124ee4c2f6d2` | README 结构化表达实拍图（编号对齐公式、`\ce` 可逆化学式、原生 Mermaid、代码高亮与内联 SVG） | MIT (Papyrus 自有原创) | Papyrus 实拍原生窗口双栏拼版 |
+| `docs/assets/hero-showcase.png` | 449122 | `7d9a338e4e75e98f5f2b1937ac83c1e80799f9ca8605d12aeb37782f13a783cc` | README 首屏主视觉（Vellum 浅色点阵工作区与深色横线夜读双窗口实拍） | MIT (Papyrus 自有原创) | Papyrus 实拍原生窗口层次拼版 |
+| `docs/assets/performance-budget.svg` | 9250 | `8955712fc62d40bf1b23d53c5b577b6e451ab33dcfccbbebf3325cf00ce7443e` | README 性能与内存实测矢量图（120 Hz 软件帧工作预算 P95 与正式版工作集内存对比） | MIT (Papyrus 自有原创) | Papyrus 原创纯矢量图表 |
+| `docs/assets/themes-gallery.png` | 813381 | `6b676ed18c0cb8bb43999fa52d516fca7588ec379e830d5f4e03b54e4a59612e` | README 主题与纸纹对照图（Vellum 浅色点阵、Vellum 深色横线、Papyrus TeX 浅色与 GitHub 浅色同稿对比） | MIT (Papyrus 自有原创) | Papyrus 实拍原生窗口四宫格对照 |

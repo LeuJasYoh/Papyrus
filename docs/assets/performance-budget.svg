@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="440" viewBox="0 0 1200 440" role="img" aria-labelledby="perf-title perf-desc">
+  <title id="perf-title">Papyrus 渲染帧工作预算与工作集内存实测</title>
+  <desc id="perf-desc">左图展示面向 120 Hz 设计的软件帧工作预算实测：滚动、编辑、结构编辑、缩放、标签重排五项 P95 耗时均落在 6.42 至 7.19 毫秒区间，低于 8.33 毫秒预算线；右图展示正式版工作集内存：空白窗口 70.5 MiB、大目录普通文档 72.6 MiB、51 张图片图文长文 83.8 MiB。</desc>
+
+  <!-- Outer quiet warm-paper container (harmonious on both GitHub Light and GitHub Dark) -->
+  <rect x="1" y="1" width="1198" height="438" rx="16" fill="#EAE5DA" stroke="#D4CEC0" stroke-width="1.5"/>
+
+  <!-- ================= LEFT CARD: 120 Hz Frame-Work Budget ================= -->
+  <rect x="24" y="24" width="564" height="364" rx="12" fill="#F8F6F0" stroke="#DDD7C8" stroke-width="1"/>
+
+  <text x="48" y="60" font-family="'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', sans-serif" font-size="18" font-weight="700" fill="#233038">面向 120 Hz 的帧工作预算实测（P95）</text>
+  <text x="48" y="83" font-family="'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', sans-serif" font-size="12.5" fill="#636B6E">真实 GPUI 场景 + Direct3D 渲染回读 · 5 类高频交互各采样 120 次</text>
+
+  <!-- Scale Grid (0 ms to 18 ms; x=168 to x=546 => width=378 px => 21 px per ms) -->
+  <g stroke="#E6E1D5" stroke-width="1">
+    <line x1="168" y1="108" x2="168" y2="296"/>
+    <line x1="252" y1="108" x2="252" y2="296"/>
+    <line x1="336" y1="108" x2="336" y2="296"/>
+    <line x1="420" y1="108" x2="420" y2="296"/>
+    <line x1="518" y1="108" x2="518" y2="296"/>
+  </g>
+
+  <!-- 60 Hz reference line (16.67 ms => 168 + 16.67*21 = 518 px) -->
+  <line x1="518" y1="104" x2="518" y2="298" stroke="#9AA3A6" stroke-width="1.2" stroke-dasharray="3,3"/>
+  <text x="514" y="100" text-anchor="end" font-family="'Segoe UI', 'Microsoft YaHei UI', sans-serif" font-size="11" fill="#7A8285">60 Hz (16.67 ms)</text>
+
+  <!-- 120 Hz target budget threshold (8.33 ms => 168 + 8.33*21 = 342.9 px) -->
+  <rect x="302.8" y="108" width="16.2" height="188" fill="#365D79" fill-opacity="0.08"/>
+  <line x1="343" y1="102" x2="343" y2="298" stroke="#B85D3B" stroke-width="1.75" stroke-dasharray="5,4"/>
+  <text x="337" y="100" text-anchor="end" font-family="'Segoe UI', 'Microsoft YaHei UI', sans-serif" font-size="11.5" font-weight="600" fill="#B85D3B">120 Hz 预算上限 8.33 ms</text>
+
+  <!-- Phase Rows (showing passed budget & measured second-round P95 band 6.42–7.19 ms => x=302.8..319.0) -->
+  <g font-family="'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', sans-serif" font-size="13" fill="#2E383C">
+    <!-- Row 1: 常规滚动 -->
+    <text x="156" y="133" text-anchor="end">常规滚动</text>
+    <rect x="168" y="119" width="175" height="18" rx="4" fill="#ECE8DD"/>
+    <rect x="168" y="119" width="144" height="18" rx="4" fill="#365D79"/>
+    <text x="352" y="133" font-size="11.5" fill="#3B6E5C" font-weight="600">PASS (&lt; 8.33 ms)</text>
+
+    <!-- Row 2: 文本编辑 -->
+    <text x="156" y="170" text-anchor="end">文本编辑</text>
+    <rect x="168" y="156" width="175" height="18" rx="4" fill="#ECE8DD"/>
+    <rect x="168" y="156" width="138" height="18" rx="4" fill="#365D79"/>
+    <text x="352" y="170" font-size="11.5" fill="#3B6E5C" font-weight="600">PASS (&lt; 8.33 ms)</text>
+
+    <!-- Row 3: 结构化编辑 -->
+    <text x="156" y="207" text-anchor="end">结构化编辑</text>
+    <rect x="168" y="193" width="175" height="18" rx="4" fill="#ECE8DD"/>
+    <rect x="168" y="193" width="150" height="18" rx="4" fill="#365D79"/>
+    <text x="352" y="207" font-size="11.5" fill="#3B6E5C" font-weight="600">PASS (&lt; 8.33 ms)</text>
+
+    <!-- Row 4: 视图缩放 -->
+    <text x="156" y="244" text-anchor="end">视图缩放</text>
+    <rect x="168" y="230" width="175" height="18" rx="4" fill="#ECE8DD"/>
+    <rect x="168" y="230" width="146" height="18" rx="4" fill="#365D79"/>
+    <text x="352" y="244" font-size="11.5" fill="#3B6E5C" font-weight="600">PASS (&lt; 8.33 ms)</text>
+
+    <!-- Row 5: 标签排序 -->
+    <text x="156" y="281" text-anchor="end">标签排序</text>
+    <rect x="168" y="267" width="175" height="18" rx="4" fill="#ECE8DD"/>
+    <rect x="168" y="267" width="136" height="18" rx="4" fill="#365D79"/>
+    <text x="352" y="281" font-size="11.5" fill="#3B6E5C" font-weight="600">PASS (&lt; 8.33 ms)</text>
+  </g>
+
+  <!-- X Axis Ticks -->
+  <g font-family="'Segoe UI', sans-serif" font-size="11" fill="#7A8285" text-anchor="middle">
+    <text x="168" y="314">0 ms</text>
+    <text x="252" y="314">4 ms</text>
+    <text x="336" y="314">8 ms</text>
+    <text x="420" y="314">12 ms</text>
+  </g>
+
+  <!-- Summary pill inside Left Card -->
+  <rect x="48" y="330" width="516" height="42" rx="8" fill="#EFECE3" stroke="#E0DACB"/>
+  <text x="64" y="349" font-family="'Segoe UI', 'Microsoft YaHei UI', sans-serif" font-size="12" fill="#2E383C" font-weight="600">两轮实测五项 P95 落在 6.42–7.19 ms · 60 Hz 屏幕连续滚动实测 57.9 FPS</text>
+  <text x="64" y="365" font-family="'Segoe UI', 'Microsoft YaHei UI', sans-serif" font-size="11" fill="#687073">正常运行时跟随显示器刷新节奏，编辑空闲时零持续重绘。</text>
+
+  <!-- ================= RIGHT CARD: Working Set Memory ================= -->
+  <rect x="612" y="24" width="564" height="364" rx="12" fill="#F8F6F0" stroke="#DDD7C8" stroke-width="1"/>
+
+  <text x="636" y="60" font-family="'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', sans-serif" font-size="18" font-weight="700" fill="#233038">工作集内存占用（Windows x64 正式版）</text>
+  <text x="636" y="83" font-family="'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', sans-serif" font-size="12.5" fill="#636B6E">元数据与全文按需解耦 · 视口优先有界图片缓存 · 控制大图集峰值</text>
+
+  <!-- Memory Bars (Scale: 0 to 120 MiB => width 480 px => 4 px per MiB, starting x=636) -->
+  <!-- Bar 1: Blank window 70.5 MiB => 282 px -->
+  <text x="636" y="126" font-family="'Segoe UI', 'Microsoft YaHei UI', sans-serif" font-size="13.5" font-weight="600" fill="#2E383C">空白窗口启动</text>
+  <text x="1152" y="126" text-anchor="end" font-family="'Consolas', 'Segoe UI', monospace" font-size="14" font-weight="700" fill="#233038">70.5 MiB</text>
+  <rect x="636" y="136" width="516" height="22" rx="5" fill="#ECE8DD"/>
+  <rect x="636" y="136" width="282" height="22" rx="5" fill="#4A7A78"/>
+  <text x="928" y="151" font-family="'Segoe UI', 'Microsoft YaHei UI', sans-serif" font-size="11.5" fill="#5A6366">原生 Direct3D + 内置字库按需映射</text>
+
+  <!-- Bar 2: Normal doc in large folder 72.6 MiB => 290.4 px -->
+  <text x="636" y="194" font-family="'Segoe UI', 'Microsoft YaHei UI', sans-serif" font-size="13.5" font-weight="600" fill="#2E383C">大目录中打开普通文档</text>
+  <text x="1152" y="194" text-anchor="end" font-family="'Consolas', 'Segoe UI', monospace" font-size="14" font-weight="700" fill="#233038">72.6 MiB</text>
+  <rect x="636" y="204" width="516" height="22" rx="5" fill="#ECE8DD"/>
+  <rect x="636" y="204" width="290.4" height="22" rx="5" fill="#4A7A78"/>
+  <text x="936" y="219" font-family="'Segoe UI', 'Microsoft YaHei UI', sans-serif" font-size="11.5" fill="#3B6E5C" font-weight="600">仅较空白页 +2.1 MiB（不常驻目录全文）</text>
+
+  <!-- Bar 3: 51 images doc 83.8 MiB => 335.2 px -->
+  <text x="636" y="262" font-family="'Segoe UI', 'Microsoft YaHei UI', sans-serif" font-size="13.5" font-weight="600" fill="#2E383C">含 51 张图片的初始图文长文</text>
+  <text x="1152" y="262" text-anchor="end" font-family="'Consolas', 'Segoe UI', monospace" font-size="14" font-weight="700" fill="#233038">83.8 MiB</text>
+  <rect x="636" y="272" width="516" height="22" rx="5" fill="#ECE8DD"/>
+  <rect x="636" y="272" width="335.2" height="22" rx="5" fill="#365D79"/>
+  <text x="981" y="287" font-family="'Segoe UI', 'Microsoft YaHei UI', sans-serif" font-size="11.5" fill="#5A6366">有界视口缩略图预算回收</text>
+
+  <!-- Summary pill inside Right Card -->
+  <rect x="636" y="330" width="516" height="42" rx="8" fill="#EFECE3" stroke="#E0DACB"/>
+  <text x="652" y="349" font-family="'Segoe UI', 'Microsoft YaHei UI', sans-serif" font-size="12" fill="#2E383C" font-weight="600">零 WebView 进程树开销 · 1054 项自动化测试通过（0 失败）</text>
+  <text x="652" y="365" font-family="'Segoe UI', 'Microsoft YaHei UI', sans-serif" font-size="11" fill="#687073">单文件打开仅浅层扫描同级目录，全文检索按需流式读取，多窗口共享同一工作区索引。</text>
+
+  <!-- Bottom Methodology Disclaimer -->
+  <text x="600" y="416" text-anchor="middle" font-family="'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', sans-serif" font-size="11.5" fill="#5D5950">测量口径说明：帧工作预算通过 scripts/measure_frame_budget.ps1（perf 配置）脱离垂直同步等待测量单帧 CPU+GPU 工作耗时，不等同于 120 Hz 物理显示器实测满帧；内存与滚动帧率取自 v0.7.3 正式安装版（60 Hz 显示器）。</text>
+</svg>
