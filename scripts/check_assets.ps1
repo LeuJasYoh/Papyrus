@@ -69,5 +69,5 @@ if ($script:failures.Count -gt 0) {
     exit 1
 }
 
-Write-Host "资产门禁通过：crates 非代码文件检查、28 项品牌资产 SHA-256 校验均正常。"
+Write-Host "资产门禁通过：crates 非代码文件检查、$($entries.Count) 项品牌资产 SHA-256 校验均正常。"
 exit 0

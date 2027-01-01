@@ -81,6 +81,7 @@ Source: "{#StagingDir}\papyrus.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StagingDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StagingDir}\THIRD_PARTY_NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StagingDir}\PRIVACY.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StagingDir}\assets\brand\papyrus-markdown.ico"; DestDir: "{app}\assets\brand"; Flags: ignoreversion
 
 Source: "{#StagingDir}\assets\fonts\manifest.json"; DestDir: "{app}\assets\fonts"; Flags: ignoreversion
 Source: "{#StagingDir}\assets\fonts\lxgw-wenkai\LXGWWenKai-Regular.ttf"; DestDir: "{app}\assets\fonts\lxgw-wenkai"; Flags: ignoreversion
@@ -110,7 +111,7 @@ Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExeName}\SupportedTypes"
 
 ; Register ProgID for .md / .markdown associations.
 Root: HKCU; Subkey: "Software\Classes\{#AppAssocProgId}"; ValueType: string; ValueName: ""; ValueData: "{cm:MdDocType}"; Flags: uninsdeletekey; Tasks: associate_md
-Root: HKCU; Subkey: "Software\Classes\{#AppAssocProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"",0"; Flags: uninsdeletekey; Tasks: associate_md
+Root: HKCU; Subkey: "Software\Classes\{#AppAssocProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\assets\brand\papyrus-markdown.ico"",0"; Flags: uninsdeletekey; Tasks: associate_md
 Root: HKCU; Subkey: "Software\Classes\{#AppAssocProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%1"""; Flags: uninsdeletekey; Tasks: associate_md
 
 Root: HKCU; Subkey: "Software\Classes\.md"; ValueType: string; ValueName: ""; ValueData: "{#AppAssocProgId}"; Flags: uninsdeletevalue; Tasks: associate_md

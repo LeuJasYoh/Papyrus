@@ -46,6 +46,19 @@ foreach ($id in $themeIds) {
     $json=Get-Content -LiteralPath "$themeRoot/$id/theme.json" -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
     if ($json.id -cne $id -or $json.schemaVersion -ne 1) { throw "Invalid package: $id" }
 }
+$brandRoot = Join-Path (Split-Path $PSScriptRoot) 'assets/brand'
+$documentIcon = 'papyrus-markdown.ico'
+$brandManifest = Get-Content -Raw -LiteralPath "$brandRoot/asset-manifest.json" | ConvertFrom-Json
+$iconEntries = @($brandManifest.distributable_files | Where-Object { $_.path -ceq $documentIcon })
+if ($iconEntries.Count -ne 1) { throw 'Invalid Markdown document icon manifest entry' }
+$iconEntry = $iconEntries[0]
+$iconSource = Join-Path $brandRoot $documentIcon
+if (!(Test-Path -LiteralPath $iconSource -PathType Leaf) -or
+    ((Get-Item -LiteralPath $iconSource).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+    (Get-Item -LiteralPath $iconSource).Length -ne $iconEntry.bytes -or
+    (Get-FileHash -LiteralPath $iconSource).Hash -ne $iconEntry.sha256) {
+    throw 'Invalid Markdown document icon asset'
+}
 if ($CheckOnly) { return }
 if (!$Destination) { throw 'Missing staging destination' }
 foreach ($relative in $paths) {
@@ -66,4 +79,11 @@ foreach ($relative in $themePaths) {
     if ((Get-FileHash $target).Hash -ne (Get-FileHash $source).Hash) {
         throw "Theme staging mismatch: $target"
     }
+}
+
+$iconTarget = Join-Path $Destination "assets/brand/$documentIcon"
+New-Item -ItemType Directory -Force -Path (Split-Path $iconTarget) | Out-Null
+Copy-Item -LiteralPath $iconSource -Destination $iconTarget
+if ((Get-FileHash -LiteralPath $iconTarget).Hash -ne $iconEntry.sha256) {
+    throw "Staging mismatch: $iconTarget"
 }

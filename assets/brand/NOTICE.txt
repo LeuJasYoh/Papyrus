@@ -19,10 +19,11 @@ Papyrus 品牌标识（计划纳入构建与发行） — 权属与使用说明
    - 墨 Ink:    #25282E（深墨灰字标）
 
 4. 构建与发行接入约定（与 docs/m45_plan.md、docs/m5_plan.md 对齐）
-   - M4.5 增量 0：建立非 Cargo 资产台账时，将 asset-manifest.json 中 distributable_files（28 个文件，含大小与 SHA-256）全部正式登记，并按要求记入 LICENSE/声明汇总。
+   - M4.5 增量 0：建立非 Cargo 资产台账时，将 asset-manifest.json 中 distributable_files（31 个文件，含大小与 SHA-256）全部正式登记，并按要求记入 LICENSE/声明汇总。
    - M4.5 界面引用：界面（如关于页）如需字标或图标，应引用已登记台账资产；若复制进 crates/ 内，须先确保台账已覆盖对应文件。
    - M5 前置条件（m5_plan.md 第一节 1.4）：通过 crates/papyrus-app/build.rs 嵌入 papyrus.ico，图标资源 ID=1，且不重复编译 RT_MANIFEST（gpui-pre 的 windows-manifest 已提供）。
    - M6 发行包：凭台账内合规图标身份进入 release-staging 白名单打包。
+   - Markdown 文档关联图标 A2 为原创几何纸张、M↓ 和四色丝带组合；M↓ 采用 Markdown 惯用识别语义（https://github.com/dcurtis/markdown-mark），未复制上游图形文件。仅 papyrus-markdown.ico 随安装包分发，应用图标维持原样。
    - preview/ 子目录内的网页与总览图仅用于本地预览，不登记发行资产台账、不纳入构建与发行包白名单。
 
 5. 商标注册提示

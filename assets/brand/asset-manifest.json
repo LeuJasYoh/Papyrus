@@ -18,7 +18,8 @@
   "ico": {
     "files": [
       "papyrus.ico",
-      "papyrus-glyph.ico"
+      "papyrus-glyph.ico",
+      "papyrus-markdown.ico"
     ],
     "sizes_px": [
       16,
@@ -37,6 +38,12 @@
       "bytes": 36445,
       "sha256": "1f88386bdf1e7f54a54773e78549e2b9cf2e126a863e9ba4555d221fd329eb63",
       "purpose": "Windows 应用图标变体（透明底纯图形，内嵌 16–256px 七档尺寸）"
+    },
+    {
+      "path": "papyrus-markdown.ico",
+      "bytes": 29200,
+      "sha256": "96123dcb2a3607af6a510b5833305d7ba34fdafd0e3bbe050a548a8677f527c5",
+      "purpose": "Windows Markdown 文档关联图标（A2，透明底，内嵌 16–256px 七档尺寸）"
     },
     {
       "path": "papyrus.ico",
@@ -117,6 +124,12 @@
       "purpose": "透明底纯图形位图 512×512 px"
     },
     {
+      "path": "png/icon-markdown-256.png",
+      "bytes": 12877,
+      "sha256": "f07f026f27ac2d0db8097d04d8eb4ddd21d12e3cdaae89894d0e4185879c742e",
+      "purpose": "Markdown 文档图标 A2 高清透明位图 256×256 px"
+    },
+    {
       "path": "png/lockup-badge-color.png",
       "bytes": 63483,
       "sha256": "542514eddaba669e413ded18c1b6c62267f4585af1d3ac159151431e1caebd25",
@@ -165,6 +178,12 @@
       "purpose": "矢量图标 · 透明底纯图形版"
     },
     {
+      "path": "svg/icon-markdown.svg",
+      "bytes": 2122,
+      "sha256": "10cd5a0dbcda581906bd77572afa94e4df201ae4bf50074f476ff8c6099342a3",
+      "purpose": "Markdown 文档图标 A2 原创几何矢量设计"
+    },
+    {
       "path": "svg/lockup-badge-color.svg",
       "bytes": 17758,
       "sha256": "3e21a8076556dba9ed194da7b5dbd49202e76e6063707593c0aca470709426e7",
@@ -206,10 +225,11 @@
   ],
   "integration_notes": {
     "asset_ledger": "Mandatory registration in M4.5 increment-0 non-Cargo asset ledger (Papyrus self-owned original / MIT) so these assets qualify for M5 crates/** gates (if copied in) and M6 whitelist packaging.",
-    "m5_exe_icon": "Embed papyrus-glyph.ico via crates/papyrus-app/build.rs as ICON resource ID=1; do not compile a second RT_MANIFEST."
+    "m5_exe_icon": "Embed papyrus-glyph.ico via crates/papyrus-app/build.rs as ICON resource ID=1; do not compile a second RT_MANIFEST.",
+    "markdown_document_icon": "Independent geometric M/down-arrow document design with Papyrus palette; only papyrus-markdown.ico is staged and used by the Papyrus.Markdown ProgID; no third-party icon file is incorporated."
   },
   "planned_integration": {
-    "asset_ledger": "M4.5 增量 0：全部 distributable_files（28 个）登记进非 Cargo 资产台账（Papyrus 自有原创 / MIT），并按约定记入 LICENSE/声明汇总",
+    "asset_ledger": "M4.5 增量 0：全部 distributable_files（31 个）登记进非 Cargo 资产台账（Papyrus 自有原创 / MIT），并按约定记入 LICENSE/声明汇总",
     "ui_reference": "M4.5 界面（如关于页）可引用已登记台账内的字标或图形，未登记非 .rs 文件不得落入 crates/**",
     "exe_icon": "经 build.rs 以资源 ID=1 嵌入 papyrus-glyph.ico，不重复编译 RT_MANIFEST",
     "release_package": "M6：凭台账内合规图标身份进入白名单 release-staging 打包交付",
