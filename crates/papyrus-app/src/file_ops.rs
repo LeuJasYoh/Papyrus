@@ -239,6 +239,34 @@ impl Papyrus {
         }
     }
 
+    pub(super) fn enqueue_open_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for path in paths {
+            self.pending_opens.push_back((path, None));
+        }
+        self.drain_pending_opens(window, cx);
+    }
+
+    pub(super) fn drain_pending_opens(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        while let Some((path, range)) = self.pending_opens.pop_front() {
+            if let Some(range) = range {
+                self.open_path_at_range(path, range, window, cx);
+            } else {
+                self.open_path(path, window, cx);
+            }
+            if self.busy {
+                break;
+            }
+        }
+    }
+
     pub(super) fn open_path_at_range(
         &mut self,
         path: PathBuf,
@@ -246,7 +274,11 @@ impl Papyrus {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+        if self.busy {
+            self.pending_opens.push_back((path, Some(range)));
+            return;
+        }
+        let canonical = window_registry::normalize_for_dedup(&path);
         if self.select_path(&canonical, window, cx) {
             let clamped_end = range.end.min(self.editor.read(cx).document.len());
             let clamped_start = range.start.min(clamped_end);
@@ -255,12 +287,21 @@ impl Papyrus {
             cx.notify();
             return;
         }
+        if window_registry::WindowRegistry::focus_open_path_in_other_window(
+            cx,
+            &canonical,
+            Some(range.clone()),
+            Some(window.window_handle().window_id()),
+        ) {
+            return;
+        }
         self.pending_reveal = Some((canonical.clone(), range));
         self.open_path(canonical, window, cx);
     }
 
     pub(super) fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
+            self.pending_opens.push_back((path, None));
             return;
         }
         if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -268,12 +309,26 @@ impl Papyrus {
             cx.notify();
             return;
         }
-        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        let path = window_registry::normalize_for_dedup(&path);
+        if path.is_dir() {
+            self.open_folder_workspace(path, window, cx);
+            return;
+        }
         if self.select_path(&path, window, cx) {
             return;
         }
+        if window_registry::WindowRegistry::focus_open_path_in_other_window(
+            cx,
+            &path,
+            None,
+            Some(window.window_handle().window_id()),
+        ) {
+            return;
+        }
         self.busy = true;
+        let active_id = self.editor.entity_id();
         let version = self.editor.read(cx).document.version();
+        let was_reusable_blank = self.can_reuse_active_blank_tab(cx);
         self.status = format!("正在打开 {}…", path.display());
         let started = std::time::Instant::now();
         let task = cx
@@ -284,8 +339,20 @@ impl Papyrus {
             let _ = cx.update(|window, cx| {
                 view.update(cx, |this, cx| {
                     this.busy = false;
-                    if this.editor.read(cx).document.version() != version {
-                        this.status = "当前文件已修改，保留当前内容。请重试打开。".into();
+                    let active_edited_while_loading = was_reusable_blank
+                        && this.editor.entity_id() == active_id
+                        && this.editor.read(cx).document.version() != version;
+                    if active_edited_while_loading {
+                        // User started typing in the previously blank tab while the
+                        // file loaded; never overwrite their edits—open in a new tab.
+                        match result {
+                            Ok(loaded) => {
+                                this.status.clear();
+                                this.new_tab(window, cx);
+                                this.install(loaded, window, cx);
+                            }
+                            Err(error) => this.status = format!("打开失败 · {error}"),
+                        }
                     } else {
                         match result {
                             Ok(loaded) => {
@@ -306,6 +373,7 @@ impl Papyrus {
                             Err(error) => this.status = format!("打开失败 · {error}"),
                         }
                     }
+                    this.drain_pending_opens(window, cx);
                     cx.notify();
                 })
             });

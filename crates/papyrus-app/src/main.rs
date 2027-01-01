@@ -14,6 +14,7 @@ mod menu_ui;
 mod panels_ui;
 mod prefs_view;
 mod theme_menu;
+mod window_registry;
 mod workspace_ui;
 use panels_ui::{PreferencesPanelState, QuickOpenState, SearchDrawerState};
 use std::{
@@ -145,6 +146,7 @@ struct Papyrus {
     sidebar: Sidebar,
     workspace: WorkspaceIndexState,
     knowledge: KnowledgeUiState,
+    pending_opens: std::collections::VecDeque<(PathBuf, Option<std::ops::Range<u64>>)>,
     pending_reveal: Option<(PathBuf, std::ops::Range<u64>)>,
     watching: bool,
     external_reload: Option<(PathBuf, u64, u64)>,
@@ -284,6 +286,7 @@ impl Papyrus {
             sidebar: Sidebar::new(window, cx),
             workspace,
             knowledge,
+            pending_opens: std::collections::VecDeque::new(),
             pending_reveal: None,
             watching: false,
             external_reload: None,
@@ -322,6 +325,12 @@ impl Papyrus {
         cx.observe_window_appearance(window, |app, w, c| {
             app.dark_window = theme_catalog::dark(w);
             app.sync_snapshot(c);
+        })
+        .detach();
+        cx.observe_window_activation(window, |_, w, cx| {
+            if w.is_window_active() {
+                window_registry::WindowRegistry::mark_active(cx, w.window_handle().window_id(), w);
+            }
         })
         .detach();
         let init_dark = this.active_theme.is_dark;
@@ -463,7 +472,7 @@ impl Papyrus {
         let history = self.session_state.clone();
         let recording = self.record_history.clone();
         let bounds = Bounds::centered(None, size(px(1024.), px(720.)), cx);
-        let _ = cx.open_window(
+        if let Ok(handle) = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
@@ -479,7 +488,11 @@ impl Papyrus {
                     app
                 })
             },
-        );
+        ) {
+            let _ = handle.update(cx, |_, window, cx| {
+                window_registry::WindowRegistry::register(cx, handle, window, safe_mode);
+            });
+        }
     }
 
     fn apply_startup_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1464,7 +1477,8 @@ struct CliArgs {
     safe_mode: bool,
     show_version: bool,
     native_smoke: bool,
-    file_path: Option<PathBuf>,
+    new_window: bool,
+    paths: Vec<PathBuf>,
 }
 
 fn parse_cli_args<I, S>(args: I) -> CliArgs
@@ -1486,6 +1500,10 @@ where
                     parsed.safe_mode = true;
                     continue;
                 }
+                "--new-window" | "-n" => {
+                    parsed.new_window = true;
+                    continue;
+                }
                 "--version" | "-V" => {
                     parsed.show_version = true;
                     continue;
@@ -1500,11 +1518,29 @@ where
                 _ => {}
             }
         }
-        if parsed.file_path.is_none() && !os.is_empty() {
-            parsed.file_path = Some(PathBuf::from(os));
+        if !os.is_empty() {
+            parsed.paths.push(PathBuf::from(os));
         }
     }
     parsed
+}
+
+fn absolutize_cli_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let cwd = std::env::current_dir().ok();
+    paths
+        .iter()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| {
+            let candidate = if p.is_absolute() {
+                p.clone()
+            } else if let Some(cwd) = &cwd {
+                cwd.join(p)
+            } else {
+                p.clone()
+            };
+            std::fs::canonicalize(&candidate).unwrap_or(candidate)
+        })
+        .collect()
 }
 
 fn main() {
@@ -1521,10 +1557,59 @@ fn main() {
     logging::init();
     logging::install_panic_hook();
     log::info!(
-        "Papyrus starting (version {}, safe_mode={})",
+        "Papyrus starting (version {}, safe_mode={}, new_window={}, paths={})",
         env!("CARGO_PKG_VERSION"),
-        cli.safe_mode
+        cli.safe_mode,
+        cli.new_window,
+        cli.paths.len()
     );
+    let initial_paths = absolutize_cli_paths(&cli.paths);
+
+    // Coordinate per-user, per-installation/config single-instance launch routing.
+    // Safe mode and native smoke tests intentionally bypass coordination so they
+    // never interfere with or hijack regular user instances.
+    let mut ipc_server: Option<papyrus_platform::single_instance::SingleInstanceServer> = None;
+    let mut ipc_rx: Option<
+        std::sync::mpsc::Receiver<papyrus_platform::single_instance::LaunchRequest>,
+    > = None;
+    if !cli.safe_mode
+        && !cli.native_smoke
+        && let Ok(storage_paths) = StoragePaths::resolve()
+    {
+        let scope_id = storage_paths.instance_scope_id();
+        let request = papyrus_platform::single_instance::LaunchRequest {
+            new_window: cli.new_window,
+            paths: initial_paths.clone(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        match papyrus_platform::single_instance::acquire_or_forward(
+            &scope_id,
+            &request,
+            move |req| {
+                let _ = tx.send(req);
+            },
+        ) {
+            papyrus_platform::single_instance::SingleInstanceOutcome::Primary(server) => {
+                log::info!("Single-instance primary acquired (scope={scope_id})");
+                ipc_server = Some(server);
+                ipc_rx = Some(rx);
+            }
+            papyrus_platform::single_instance::SingleInstanceOutcome::ForwardedToPrimary => {
+                log::info!(
+                    "Forwarded launch request to running primary instance (scope={scope_id})"
+                );
+                return;
+            }
+            papyrus_platform::single_instance::SingleInstanceOutcome::FallbackStandalone(
+                reason,
+            ) => {
+                log::warn!(
+                    "Single-instance coordination fell back to standalone mode (scope={scope_id}): {reason}"
+                );
+            }
+        }
+    }
+
     let catalog = match theme_catalog::discover(cli.safe_mode) {
         Ok(catalog) => catalog,
         Err(error) => {
@@ -1561,9 +1646,17 @@ fn main() {
             return;
         }
     }
-    let path = cli.file_path;
+    struct SingleInstanceGuard(
+        #[allow(dead_code)] Option<papyrus_platform::single_instance::SingleInstanceServer>,
+    );
+    impl gpui::Global for SingleInstanceGuard {}
+
     let safe_mode = cli.safe_mode;
     gpui_platform::application().run(move |cx: &mut App| {
+        // Store the single-instance IPC server as an App global so it stays alive
+        // for the full lifetime of the GPUI event loop (the run closure returns
+        // immediately after opening the initial window).
+        cx.set_global(SingleInstanceGuard(ipc_server));
         let startup_settings = if safe_mode {
             Default::default()
         } else {
@@ -1576,6 +1669,7 @@ fn main() {
         theme_catalog::install(catalog, &startup_settings, cx);
         bind_all_keybindings(&startup_settings.custom_keybindings, cx);
         cx.on_window_closed(|cx, id| {
+            window_registry::WindowRegistry::unregister(cx, id);
             log::info!("Closed {id:?}, {} windows remaining", cx.windows().len());
             if cx.windows().is_empty() {
                 cx.quit();
@@ -1583,22 +1677,59 @@ fn main() {
         })
         .detach();
         let bounds = placement::startup(startup_settings.remember_window, cx);
+        let mut boot_paths = initial_paths;
+        let first_path = if boot_paths.is_empty() {
+            None
+        } else {
+            Some(boot_paths.remove(0))
+        };
         let window_handle = cx
             .open_window(
                 WindowOptions {
                     window_bounds: Some(bounds),
                     ..Default::default()
                 },
-                move |window, cx| cx.new(|cx| Papyrus::new(window, cx, path, safe_mode)),
+                move |window, cx| {
+                    cx.new(|cx| {
+                        let mut app = Papyrus::new(window, cx, first_path, safe_mode);
+                        if !boot_paths.is_empty() {
+                            app.enqueue_open_paths(boot_paths, window, cx);
+                        }
+                        app
+                    })
+                },
             )
             .expect("open Papyrus window");
-        let _ = window_handle.update(cx, |_, window, _| {
+        let _ = window_handle.update(cx, |_, window, cx| {
+            window_registry::WindowRegistry::register(cx, window_handle, window, safe_mode);
             log::info!("Main window created in {:?}", launch_started.elapsed());
             window.on_next_frame(move |_, _| {
                 logging::mark_first_frame_presented();
                 log::info!("First frame presented in {:?}", launch_started.elapsed());
             });
         });
+        if let Some(rx) = ipc_rx {
+            let rx = Arc::new(std::sync::Mutex::new(rx));
+            cx.spawn(async move |cx| {
+                loop {
+                    let rx_bg = Arc::clone(&rx);
+                    let next = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let guard = rx_bg.lock().ok()?;
+                            guard.recv().ok()
+                        })
+                        .await;
+                    let Some(req) = next else {
+                        break;
+                    };
+                    cx.update(|cx| {
+                        window_registry::WindowRegistry::route_launch_request(req, cx);
+                    });
+                }
+            })
+            .detach();
+        }
         cx.activate(true);
     });
 }
@@ -1802,18 +1933,34 @@ mod cli_tests {
     fn parses_safe_mode_and_file_path_in_any_order() {
         let a = parse_cli_args(["papyrus.exe", "--safe-mode", r"D:\笔记\测试 文档.md"]);
         assert!(a.safe_mode);
-        assert_eq!(a.file_path, Some(PathBuf::from(r"D:\笔记\测试 文档.md")));
+        assert!(!a.new_window);
+        assert_eq!(a.paths, vec![PathBuf::from(r"D:\笔记\测试 文档.md")]);
 
         let b = parse_cli_args(["papyrus.exe", "notes.md", "--safe-mode"]);
         assert!(b.safe_mode);
-        assert_eq!(b.file_path, Some(PathBuf::from("notes.md")));
+        assert_eq!(b.paths, vec![PathBuf::from("notes.md")]);
+
+        let c = parse_cli_args([
+            "papyrus.exe",
+            "--new-window",
+            r"D:\笔记\第一篇.md",
+            r"D:\笔记\第二 篇.md",
+        ]);
+        assert!(c.new_window);
+        assert_eq!(
+            c.paths,
+            vec![
+                PathBuf::from(r"D:\笔记\第一篇.md"),
+                PathBuf::from(r"D:\笔记\第二 篇.md"),
+            ]
+        );
     }
 
     #[test]
     fn double_dash_treats_following_argument_as_file_path() {
         let parsed = parse_cli_args(["papyrus.exe", "--", "--safe-mode.md"]);
         assert!(!parsed.safe_mode);
-        assert_eq!(parsed.file_path, Some(PathBuf::from("--safe-mode.md")));
+        assert_eq!(parsed.paths, vec![PathBuf::from("--safe-mode.md")]);
     }
 
     #[gpui::test]
@@ -2096,7 +2243,133 @@ mod cli_tests {
     fn parses_version_flag() {
         let parsed = parse_cli_args(["papyrus.exe", "--version"]);
         assert!(parsed.show_version);
-        assert!(parsed.file_path.is_none());
+        assert!(parsed.paths.is_empty());
+    }
+
+    #[gpui::test]
+    fn default_launch_routing_reuses_window_dedups_across_windows_and_protects_dirty_tabs(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let file_a = dir.path().join("中文 文档 A.md");
+        let file_b = dir.path().join("Doc_B.md");
+        std::fs::write(&file_a, "# 文档 A").unwrap();
+        std::fs::write(&file_b, "# 文档 B").unwrap();
+
+        let win1 = cx.open_window(size(px(1024.), px(720.)), |w, cx| {
+            Papyrus::new(w, cx, None, false)
+        });
+        win1.update(cx, |_, w, cx| {
+            window_registry::WindowRegistry::register(cx, win1, w, false);
+        })
+        .unwrap();
+
+        // 1. Routing file_a into a clean blank window reuses the blank tab (total 1 tab).
+        cx.update(|cx| {
+            window_registry::WindowRegistry::route_launch_request(
+                papyrus_platform::single_instance::LaunchRequest {
+                    new_window: false,
+                    paths: vec![file_a.clone()],
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        win1.update(cx, |app, _, cx| {
+            assert_eq!(app.tabs.len(), 0, "clean blank tab should be reused");
+            assert!(app.file.path().is_some_and(|p| paths_equal(p, &file_a)));
+            assert_eq!(app.editor.read(cx).document.prefix(32).unwrap(), "# 文档 A");
+        })
+        .unwrap();
+
+        // 2. Routing file_b + case-variant of file_a into the same window opens file_b as a
+        //    new tab and never duplicates file_a.
+        #[cfg(windows)]
+        let file_a_variant = PathBuf::from(file_a.to_string_lossy().to_ascii_uppercase());
+        #[cfg(not(windows))]
+        let file_a_variant = file_a.clone();
+        cx.update(|cx| {
+            window_registry::WindowRegistry::route_launch_request(
+                papyrus_platform::single_instance::LaunchRequest {
+                    new_window: false,
+                    paths: vec![file_b.clone(), file_a_variant],
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        win1.update(cx, |app, _, _| {
+            assert_eq!(
+                app.tabs.len(),
+                1,
+                "should have exactly 2 tabs total (A and B)"
+            );
+            assert!(app.has_open_path(&file_a));
+            assert!(app.has_open_path(&file_b));
+        })
+        .unwrap();
+
+        // 3. A dirty unnamed tab is NEVER overwritten when routing a new file.
+        let file_c = dir.path().join("doc_c.md");
+        std::fs::write(&file_c, "# 文档 C").unwrap();
+        win1.update(cx, |app, w, cx| {
+            app.new_tab(w, cx);
+            app.editor.update(cx, |e, _| {
+                e.document.replace(0..0, "未保存草稿").unwrap();
+            });
+            assert!(!app.can_reuse_active_blank_tab(cx));
+        })
+        .unwrap();
+        cx.update(|cx| {
+            window_registry::WindowRegistry::route_launch_request(
+                papyrus_platform::single_instance::LaunchRequest {
+                    new_window: false,
+                    paths: vec![file_c.clone()],
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        win1.update(cx, |app, _, cx| {
+            // Dirty unnamed tab must still exist untouched alongside A, B, and C.
+            assert_eq!(app.tabs.len(), 3);
+            let preserved = std::iter::once(&app.editor)
+                .chain(app.tabs.iter().map(|t| &t.editor))
+                .any(|e| {
+                    e.read(cx).document.is_dirty()
+                        && e.read(cx).document.prefix(32).unwrap() == "未保存草稿"
+                });
+            assert!(preserved, "dirty unnamed tab must never be overwritten");
+        })
+        .unwrap();
+
+        // 4. Opening file_a from a second window deduplicates across windows instead of opening a duplicate session.
+        let win2 = cx.open_window(size(px(1024.), px(720.)), |w, cx| {
+            Papyrus::new(w, cx, None, false)
+        });
+        win2.update(cx, |_, w, cx| {
+            window_registry::WindowRegistry::register(cx, win2, w, false);
+        })
+        .unwrap();
+        win2.update(cx, |app, w, cx| {
+            app.open_path(file_a.clone(), w, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        win2.update(cx, |app, _, _| {
+            assert!(
+                !app.has_open_path(&file_a),
+                "second window must not create duplicate editing session for file already open in win1"
+            );
+        })
+        .unwrap();
+        win1.update(cx, |app, _, _| {
+            assert!(
+                app.file.path().is_some_and(|p| paths_equal(p, &file_a)),
+                "win1 should have switched focus to file_a tab"
+            );
+        })
+        .unwrap();
     }
 
     #[gpui::test]

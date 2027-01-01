@@ -104,6 +104,16 @@ impl Papyrus {
                 cx.notify();
                 return;
             }
+            if window_registry::WindowRegistry::is_open_in_other_window(
+                cx,
+                &target,
+                window.window_handle().window_id(),
+            ) {
+                self.pending_close_after_save = None;
+                self.status = "目标文件已在其他窗口打开".into();
+                cx.notify();
+                return;
+            }
         }
         let raw_copy = self.editor.read(cx).read_only;
         let mut file = std::mem::replace(&mut self.file, FileSession::new());

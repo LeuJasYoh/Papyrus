@@ -156,6 +156,52 @@ impl StoragePaths {
         fs::create_dir_all(&self.documents_dir)?;
         Ok(())
     }
+
+    /// Compute a stable 128-bit (32 lowercase hex char) isolation scope key from
+    /// the normalized roaming and local storage directories so portable installations
+    /// or custom `PAPYRUS_CONFIG_DIR` / `PAPYRUS_DATA_DIR` environments stay isolated.
+    pub fn instance_scope_id(&self) -> String {
+        let roaming = normalize_scope_path(&self.roaming_dir);
+        let local = normalize_scope_path(&self.local_dir);
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"papyrus-instance-scope-v1\0");
+        hasher.update(roaming.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(local.as_bytes());
+        let hex = hasher.finalize().to_hex();
+        hex.as_str()[..32].to_owned()
+    }
+}
+
+fn normalize_scope_path(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        }
+    });
+    let mut normalized = resolved.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        normalized = normalized.replace('/', "\\");
+        if let Some(stripped) = normalized.strip_prefix(r"\\?\") {
+            normalized = stripped.to_owned();
+        }
+        while normalized.ends_with('\\') && normalized.len() > 1 {
+            normalized.pop();
+        }
+        normalized.make_ascii_lowercase();
+    }
+    #[cfg(not(windows))]
+    {
+        while normalized.ends_with('/') && normalized.len() > 1 {
+            normalized.pop();
+        }
+    }
+    normalized
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -423,6 +469,94 @@ mod tests {
         assert_eq!(paths.documents_dir(), dir.path().join("documents"));
         assert_eq!(paths.settings_file(), expected.join("settings.json"));
         assert_eq!(paths.cache_dir(), expected.join("cache"));
+    }
+
+    #[test]
+    fn instance_scope_id_normalizes_case_and_slashes() {
+        let dir = tempdir().unwrap();
+        let roaming = dir.path().join("RoamingDir");
+        let local = dir.path().join("LocalDir");
+        fs::create_dir_all(&roaming).unwrap();
+        fs::create_dir_all(&local).unwrap();
+
+        let base = StoragePaths::from_roots(roaming.clone(), local.clone());
+        let base_id = base.instance_scope_id();
+        assert_eq!(base_id.len(), 32);
+        assert!(
+            base_id
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
+
+        #[cfg(windows)]
+        {
+            // Non-existent path variant tests the fallback normalization path for
+            // casing, slash direction, trailing slashes, and `\\?\` prefix.
+            let raw_a = format!(
+                "{}/SubFolder/Config/",
+                dir.path().to_string_lossy().replace('\\', "/")
+            );
+            let raw_b = format!(
+                r"\\?\{}\subfolder\config\",
+                dir.path()
+                    .to_string_lossy()
+                    .trim_start_matches(r"\\?\")
+                    .replace('/', "\\")
+            );
+            let local_a = format!(
+                "{}/SubFolder/Data///",
+                dir.path().to_string_lossy().replace('\\', "/")
+            );
+            let local_b = format!(
+                r"{}\SUBFOLDER\DATA",
+                dir.path().to_string_lossy().replace('/', "\\")
+            );
+            let paths_a = StoragePaths::from_roots(PathBuf::from(raw_a), PathBuf::from(local_a));
+            let paths_b = StoragePaths::from_roots(PathBuf::from(raw_b), PathBuf::from(local_b));
+            assert_eq!(paths_a.instance_scope_id(), paths_b.instance_scope_id());
+
+            // Existing canonicalized directory vs uppercase/slash variant.
+            let alt_roaming = PathBuf::from(format!(
+                "{}/",
+                roaming.to_string_lossy().replace('\\', "/").to_uppercase()
+            ));
+            let alt_local = PathBuf::from(format!(
+                "{}/",
+                local.to_string_lossy().replace('\\', "/").to_lowercase()
+            ));
+            let alt = StoragePaths::from_roots(alt_roaming, alt_local);
+            assert_eq!(base_id, alt.instance_scope_id());
+
+            // Drive root preserves `c:`.
+            let root_a = StoragePaths::from_roots(PathBuf::from(r"C:\"), PathBuf::from(r"D:\"));
+            let root_b = StoragePaths::from_roots(PathBuf::from("c:/"), PathBuf::from("d:///"));
+            assert_eq!(root_a.instance_scope_id(), root_b.instance_scope_id());
+        }
+    }
+
+    #[test]
+    fn instance_scope_id_isolates_portable_and_custom_storage_dirs() {
+        let dir_a = tempdir().unwrap();
+        let dir_b = tempdir().unwrap();
+
+        let portable_a = StoragePaths::resolve_with_exe_dir(Some(dir_a.path())).unwrap();
+        let portable_b = StoragePaths::resolve_with_exe_dir(Some(dir_b.path())).unwrap();
+        assert_ne!(
+            portable_a.instance_scope_id(),
+            portable_b.instance_scope_id()
+        );
+
+        // Distinct roaming_dir (PAPYRUS_CONFIG_DIR) with shared local_dir.
+        let shared_local = dir_a.path().join("shared_local");
+        let cfg_a = StoragePaths::from_roots(dir_a.path().join("cfg_a"), shared_local.clone());
+        let cfg_b = StoragePaths::from_roots(dir_a.path().join("cfg_b"), shared_local);
+        assert_ne!(cfg_a.instance_scope_id(), cfg_b.instance_scope_id());
+
+        // Shared roaming_dir with distinct local_dir (PAPYRUS_DATA_DIR).
+        let shared_roaming = dir_a.path().join("shared_roaming");
+        let data_a = StoragePaths::from_roots(shared_roaming.clone(), dir_a.path().join("data_a"));
+        let data_b = StoragePaths::from_roots(shared_roaming, dir_a.path().join("data_b"));
+        assert_ne!(data_a.instance_scope_id(), data_b.instance_scope_id());
     }
 }
 

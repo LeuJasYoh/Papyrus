@@ -106,16 +106,31 @@ impl Papyrus {
         self.evict_cold_tabs(w, cx);
         self.activate_tab(w, cx);
     }
+    pub(crate) fn can_reuse_active_blank_tab(&self, cx: &App) -> bool {
+        let editor = self.editor.read(cx);
+        self.file.path().is_none()
+            && editor.document.is_empty()
+            && !editor.document.is_dirty()
+            && !editor.is_composing()
+            && !editor.read_only
+            && !self.saving.contains_key(&self.editor.entity_id())
+    }
+
+    pub(crate) fn has_open_path(&self, path: &Path) -> bool {
+        self.file.path().is_some_and(|p| paths_equal(p, path))
+            || self
+                .tabs
+                .iter()
+                .any(|t| t.file.path().is_some_and(|p| paths_equal(p, path)))
+    }
+
     pub(crate) fn open_loaded(
         &mut self,
         loaded: LoadedDocument,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.file.path().is_some()
-            || !self.editor.read(cx).document.is_empty()
-            || self.editor.read(cx).document.is_dirty()
-        {
+        if !self.can_reuse_active_blank_tab(cx) {
             self.status.clear();
             self.new_tab(w, cx);
         }
