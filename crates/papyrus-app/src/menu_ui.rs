@@ -20,7 +20,77 @@ enum MenuRow {
         label: &'static str,
         implemented: bool,
     },
+    ExportBranch,
     Separator,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FileSubmenu {
+    Recent,
+    Export,
+}
+
+const MENU_ROW_H: f32 = 31.;
+const MENU_SEPARATOR_H: f32 = 9.;
+
+fn export_items() -> &'static [MenuRow] {
+    &[
+        MenuRow::Item {
+            id: CommandId::FileExportHtml,
+            label: "HTML…",
+            implemented: true,
+        },
+        MenuRow::Item {
+            id: CommandId::FileExportHtmlPlain,
+            label: "HTML（无样式）…",
+            implemented: true,
+        },
+        MenuRow::Item {
+            id: CommandId::FileExportPdf,
+            label: "PDF…",
+            implemented: true,
+        },
+        MenuRow::Item {
+            id: CommandId::FileExport,
+            label: "DOCX（Pandoc）…",
+            implemented: true,
+        },
+        MenuRow::Separator,
+        MenuRow::Item {
+            id: CommandId::FileExportWithPrevious,
+            label: "使用上一次设置导出",
+            implemented: true,
+        },
+    ]
+}
+
+fn export_label(
+    id: CommandId,
+    label: &'static str,
+    lang: papyrus_commands::ResolvedLang,
+) -> &'static str {
+    if lang != papyrus_commands::ResolvedLang::En {
+        return label;
+    }
+    match id {
+        CommandId::FileExportHtml => "HTML…",
+        CommandId::FileExportHtmlPlain => "HTML (No Styles)…",
+        CommandId::FileExportPdf => "PDF…",
+        CommandId::FileExport => "DOCX (Pandoc)…",
+        CommandId::FileExportWithPrevious => "Export with Previous Settings",
+        _ => label,
+    }
+}
+
+fn row_submenu(row: MenuRow) -> Option<FileSubmenu> {
+    match row {
+        MenuRow::Item {
+            id: CommandId::FileOpenRecent,
+            ..
+        } => Some(FileSubmenu::Recent),
+        MenuRow::ExportBranch => Some(FileSubmenu::Export),
+        _ => None,
+    }
 }
 
 pub(super) const TOP_MENUS: [(MenuGroup, &str); 7] = [
@@ -109,31 +179,7 @@ fn menu_items(group: MenuGroup) -> &'static [MenuRow] {
                 implemented: true,
             },
             MenuRow::Separator,
-            MenuRow::Item {
-                id: CommandId::FileExportHtml,
-                label: "导出为 HTML…",
-                implemented: true,
-            },
-            MenuRow::Item {
-                id: CommandId::FileExportHtmlPlain,
-                label: "导出为 HTML (无样式)…",
-                implemented: true,
-            },
-            MenuRow::Item {
-                id: CommandId::FileExportPdf,
-                label: "导出为 PDF…",
-                implemented: true,
-            },
-            MenuRow::Item {
-                id: CommandId::FileExport,
-                label: "导出为 DOCX (Pandoc)…",
-                implemented: true,
-            },
-            MenuRow::Item {
-                id: CommandId::FileExportWithPrevious,
-                label: "使用上一次设置导出",
-                implemented: true,
-            },
+            MenuRow::ExportBranch,
             MenuRow::Separator,
             MenuRow::Item {
                 id: CommandId::FilePreferences,
@@ -698,6 +744,7 @@ impl Papyrus {
     ) {
         self.theme_menu = Default::default();
         self.open_menu = None;
+        self.file_submenu = None;
         self.context_menu_pos = Some(pos);
         self.overlays.open(OverlayEntry {
             id: OverlayId::ContextMenu,
@@ -715,6 +762,8 @@ impl Papyrus {
         } else {
             self.context_menu_pos = None;
             self.open_menu = Some(group);
+            self.file_submenu = None;
+            self.menu_scroll.scroll_to_item(0);
             self.overlays.open(OverlayEntry {
                 id: OverlayId::TopMenu,
                 group: OverlayGroup::Menu,
@@ -729,7 +778,7 @@ impl Papyrus {
     pub(super) fn close_menus(&mut self, cx: &mut Context<Self>) {
         self.theme_menu = Default::default();
         self.open_menu = None;
-        self.recent_submenu_open = false;
+        self.file_submenu = None;
         self.context_menu_pos = None;
         self.overlays.close(OverlayId::TopMenu);
         self.overlays.close(OverlayId::ContextMenu);
@@ -747,7 +796,7 @@ impl Papyrus {
             return;
         }
         if id == CommandId::FileOpenRecent {
-            self.recent_submenu_open = !self.recent_submenu_open;
+            self.file_submenu = Some(FileSubmenu::Recent);
             cx.notify();
             return;
         }
@@ -1039,7 +1088,8 @@ impl Papyrus {
                             this.theme_menu = Default::default();
                             this.open_menu = Some(group);
                             this.watch_theme_menu(w, cx);
-                            this.recent_submenu_open = false;
+                            this.file_submenu = None;
+                            this.menu_scroll.scroll_to_item(0);
                             cx.notify();
                         }
                     }))
@@ -1078,6 +1128,11 @@ impl Papyrus {
                         rows.push(row);
                     }
                 }
+                MenuRow::ExportBranch => {
+                    if export_items().iter().any(|r| matches!(r, MenuRow::Item { id, .. } if evaluate_command(*id, &ctx).visible)) {
+                        rows.push(row);
+                    }
+                }
             }
         }
         if matches!(rows.last(), Some(MenuRow::Separator)) {
@@ -1088,25 +1143,153 @@ impl Papyrus {
         let vp = window.viewport_size();
         let vp_w = f32::from(vp.width);
         let vp_h = f32::from(vp.height);
-        let menu_w = 268.0_f32;
+        let menu_w = if group == MenuGroup::File {
+            268.0_f32.min(((vp_w - 8.) * 0.45).max(1.))
+        } else {
+            268.0_f32
+        };
         let left_val = (8. + group_idx as f32 * 48.).min((vp_w - menu_w - 8.).max(4.));
         if group == MenuGroup::Themes {
             return Some(self.theme_popup(left_val, vp_w, vp_h, cx));
         }
         let left_offset = px(left_val);
-        let max_menu_h = (vp_h - 38.).max(120.);
-        let recent_files: Vec<std::path::PathBuf> =
-            if group == MenuGroup::File && self.recent_submenu_open {
-                self.session_state
-                    .borrow()
-                    .recent_files
-                    .iter()
-                    .take(8)
-                    .cloned()
-                    .collect()
-            } else {
-                Vec::new()
+        let max_menu_h = (vp_h - 38.).max(32.);
+        let submenu = if group == MenuGroup::File {
+            self.file_submenu
+        } else {
+            None
+        };
+        // File is the leftmost toolbar item. Keep its submenu adjacent and
+        // shrink the two panels to fit narrow windows instead of overlapping.
+        let sub_left = left_val + menu_w - 1.;
+        let sub_w = 330.0_f32.min((vp_w - sub_left - 4.).max(1.));
+        let sub_height = if submenu == Some(FileSubmenu::Recent) {
+            260.
+        } else {
+            5. * MENU_ROW_H + MENU_SEPARATOR_H + 10.
+        };
+        let anchor_y = 35.
+            + rows
+                .iter()
+                .take_while(|r| row_submenu(**r) != submenu || submenu.is_none())
+                .map(|r| {
+                    if matches!(r, MenuRow::Separator) {
+                        MENU_SEPARATOR_H
+                    } else {
+                        MENU_ROW_H
+                    }
+                })
+                .sum::<f32>()
+            + f32::from(self.menu_scroll.offset().y);
+        let sub_top = anchor_y.clamp(30., (vp_h - sub_height - 8.).max(30.));
+        let recent_files: Vec<std::path::PathBuf> = if submenu == Some(FileSubmenu::Recent) {
+            self.session_state
+                .borrow()
+                .recent_files
+                .iter()
+                .take(8)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let render_row = |i: usize, row: MenuRow, child: bool| -> AnyElement {
+            if matches!(row, MenuRow::Separator) {
+                return div().h(px(1.)).my_1().mx_2().bg(border).into_any_element();
+            }
+            let branch = row_submenu(row);
+            let (id, label, active, checked) = match row {
+                MenuRow::Item {
+                    id,
+                    label,
+                    implemented,
+                } => {
+                    let state = evaluate_command(id, &ctx);
+                    let label = if child {
+                        export_label(id, label, lang)
+                    } else {
+                        menu_item_label(id, label, lang)
+                    };
+                    (Some(id), label, implemented && state.enabled, state.checked)
+                }
+                MenuRow::ExportBranch => {
+                    let label = if lang == papyrus_commands::ResolvedLang::En {
+                        "Export"
+                    } else {
+                        "导出"
+                    };
+                    (None, label, export_items().iter().any(|r| matches!(r, MenuRow::Item { id, .. } if evaluate_command(*id, &ctx).enabled)), false)
+                }
+                MenuRow::Separator => unreachable!(),
             };
+            let shortcut = id
+                .map(|id| self.active_shortcut_display(id))
+                .unwrap_or_default();
+            let is_radio = id
+                .and_then(CommandCatalog::spec)
+                .and_then(|s| s.radio_group)
+                .is_some();
+            let mark = if checked {
+                if is_radio { "●" } else { "✓" }
+            } else {
+                ""
+            };
+            let selected = !child && branch.is_some() && branch == submenu;
+            div()
+                .id((if child { "export-item" } else { "menu-item" }, i))
+                .px_3()
+                .h(px(MENU_ROW_H))
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_sm()
+                .text_color(if active { fg } else { muted })
+                .when(selected && active, |d| d.bg(hover_bg).text_color(hover_fg))
+                .when(active, |d| {
+                    d.cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(branch) = branch {
+                                    this.file_submenu = Some(branch);
+                                    cx.notify();
+                                } else if let Some(id) = id {
+                                    this.execute_menu_command(id, window, cx);
+                                }
+                            }),
+                        )
+                })
+                .when(!child && group == MenuGroup::File, |d| {
+                    d.on_mouse_move(cx.listener(move |this, _, _, cx| {
+                        let next = if active { branch } else { None };
+                        if this.file_submenu != next {
+                            this.file_submenu = next;
+                            cx.notify();
+                        }
+                    }))
+                })
+                .child(div().w(px(12.)).flex_none().text_xs().child(mark))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(SharedString::from(label)),
+                )
+                .when(!shortcut.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(SharedString::from(shortcut)),
+                    )
+                })
+                .when(branch.is_some(), |d| d.child(submenu_arrow()))
+                .into_any_element()
+        };
         let dropdown = div()
             .id("menu-dropdown-list")
             .absolute()
@@ -1115,6 +1298,7 @@ impl Papyrus {
             .w(px(menu_w))
             .max_h(px(max_menu_h))
             .overflow_y_scroll()
+            .track_scroll(&self.menu_scroll)
             .py_1()
             .rounded_md()
             .bg(panel_bg)
@@ -1124,86 +1308,47 @@ impl Papyrus {
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
-            .children(rows.into_iter().enumerate().map(|(i, row)| match row {
-                MenuRow::Separator => div().h(px(1.)).my_1().mx_2().bg(border).into_any_element(),
-                MenuRow::Item {
-                    id,
-                    label,
-                    implemented,
-                } => {
-                    let state = evaluate_command(id, &ctx);
-                    let active = implemented && state.enabled;
-                    let shortcut = self.active_shortcut_display(id);
-                    let display_label = menu_item_label(id, label, lang);
-                    let is_radio = CommandCatalog::spec(id)
-                        .and_then(|s| s.radio_group)
-                        .is_some();
-                    let mark = if state.checked {
-                        if is_radio { "●" } else { "✓" }
-                    } else {
-                        ""
-                    };
-                    div()
-                        .id(("menu-item", i))
-                        .px_3()
-                        .py(px(5.))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .text_sm()
-                        .text_color(if active { fg } else { muted })
-                        .when(active, |d| {
-                            d.cursor_pointer()
-                                .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-                                .on_mouse_down(
-                                    gpui::MouseButton::Left,
-                                    cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.execute_menu_command(id, window, cx);
-                                    }),
-                                )
+            .children(
+                rows.into_iter()
+                    .enumerate()
+                    .map(|(i, row)| render_row(i, row, false)),
+            );
+        let export_panel = (submenu == Some(FileSubmenu::Export)).then(|| {
+            div()
+                .id("export-submenu")
+                .absolute()
+                .top(px(sub_top))
+                .left(px(sub_left))
+                .w(px(sub_w))
+                .max_h(px((vp_h - sub_top - 8.).max(32.)))
+                .overflow_y_scroll()
+                .py_1()
+                .rounded_md()
+                .bg(panel_bg)
+                .border_1()
+                .border_color(border)
+                .shadow_md()
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .children(
+                    export_items()
+                        .iter()
+                        .copied()
+                        .filter(|r| match r {
+                            MenuRow::Item { id, .. } => evaluate_command(*id, &ctx).visible,
+                            _ => true,
                         })
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(div().w(px(12.)).text_xs().child(mark))
-                                .child(SharedString::from(display_label)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child(SharedString::from(shortcut)),
-                                )
-                                .when(id == CommandId::FileOpenRecent, |d| {
-                                    d.child(submenu_arrow())
-                                }),
-                        )
-                        .into_any_element()
-                }
-            }));
+                        .enumerate()
+                        .map(|(i, row)| render_row(i, row, true)),
+                )
+        });
         let recent_panel = (!recent_files.is_empty()).then(|| {
-            let sub_w = 280.0_f32;
-            let sub_left = if left_val + menu_w - 2. + sub_w <= vp_w - 4. {
-                left_val + menu_w - 2.
-            } else {
-                (left_val - sub_w + 2.).max(4.)
-            };
-            let sub_top = 140.0_f32.min((vp_h - 180.).max(32.));
             div()
                 .id("recent-files-submenu")
                 .absolute()
                 .top(px(sub_top))
                 .left(px(sub_left))
                 .w(px(sub_w))
-                .max_h(px((vp_h - sub_top - 8.).max(100.)))
+                .max_h(px((vp_h - sub_top - 8.).max(32.)))
                 .overflow_y_scroll()
                 .py_1()
                 .rounded_md()
@@ -1279,6 +1424,7 @@ impl Papyrus {
                 )
                 .child(dropdown)
                 .when_some(recent_panel, |d, p| d.child(p))
+                .when_some(export_panel, |d, p| d.child(p))
                 .into_any_element(),
         )
     }
@@ -1565,6 +1711,51 @@ pub(super) fn submenu_arrow() -> gpui::Div {
 mod recent_tests {
     use super::*;
     use papyrus_commands::ResolvedLang;
+    #[test]
+    fn export_commands_are_grouped_without_changing_dispatch_ids() {
+        let expected = [
+            CommandId::FileExportHtml,
+            CommandId::FileExportHtmlPlain,
+            CommandId::FileExportPdf,
+            CommandId::FileExport,
+            CommandId::FileExportWithPrevious,
+        ];
+        let root = menu_items(MenuGroup::File);
+        assert_eq!(
+            root.iter()
+                .filter(|r| matches!(r, MenuRow::ExportBranch))
+                .count(),
+            1
+        );
+        let children: Vec<_> = export_items()
+            .iter()
+            .filter_map(|r| match r {
+                MenuRow::Item {
+                    id,
+                    implemented: true,
+                    ..
+                } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(children, expected);
+        assert!(
+            root.iter()
+                .all(|r| !matches!(r, MenuRow::Item { id, .. } if expected.contains(id)))
+        );
+        let mut ctx = CommandContext {
+            has_active_doc: true,
+            ..Default::default()
+        };
+        assert!(!evaluate_command(CommandId::FileExportWithPrevious, &ctx).enabled);
+        ctx.has_last_export = true;
+        assert!(evaluate_command(CommandId::FileExportWithPrevious, &ctx).enabled);
+        assert_eq!(
+            export_label(CommandId::FileExportPdf, "PDF…", ResolvedLang::En),
+            "PDF…"
+        );
+    }
+
     #[test]
     fn recent_files_label_keeps_the_indicator_out_of_both_translations() {
         let id = CommandId::FileOpenRecent;

@@ -6,7 +6,7 @@ mod tabs;
 mod tree;
 mod watcher;
 use super::*;
-use gpui::AnyElement;
+use gpui::{AnyElement, PathBuilder, Rgba, point};
 pub(crate) use index::WorkspaceIndexState;
 pub(crate) use knowledge_ui::KnowledgeUiState;
 use papyrus_workspace::{Entry, Heading};
@@ -145,6 +145,41 @@ fn name(file: &FileSession, extension: &str) -> String {
         .and_then(|p| p.file_name())
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| format!("未命名.{extension}"))
+}
+/// A theme-colored open chevron, independent of font metrics and DPI.
+fn disclosure_slot(expanded: Option<bool>, color: Rgba) -> gpui::Div {
+    div()
+        .w(px(16.))
+        .h(px(16.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .when_some(expanded, |d, expanded| {
+            d.child(
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let center = bounds.center();
+                        let mut path = PathBuilder::stroke(px(1.35));
+                        let points = if expanded {
+                            [(-3.5, -1.75), (0., 1.75), (3.5, -1.75)]
+                        } else {
+                            [(-1.75, -3.5), (1.75, 0.), (-1.75, 3.5)]
+                        };
+                        path.move_to(center + point(px(points[0].0), px(points[0].1)));
+                        for (x, y) in points.into_iter().skip(1) {
+                            path.line_to(center + point(px(x), px(y)));
+                        }
+                        if let Ok(path) = path.build() {
+                            window.paint_path(path, color);
+                        }
+                    },
+                )
+                .w(px(12.))
+                .h(px(12.)),
+            )
+        })
 }
 impl Papyrus {
     pub(super) fn refresh_outline(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -488,12 +523,15 @@ impl Papyrus {
         };
         let entries = files
             .iter()
-            .filter(|(_, e)| !list_mode || !e.directory)
-            .map(|(depth, e)| {
+            .enumerate()
+            .filter(|(_, (_, e))| !list_mode || !e.directory)
+            .map(|(i, (depth, e))| {
+                let expanded = e.directory && files.get(i + 1).is_some_and(|next| next.0 > *depth);
                 (
                     if list_mode { 0 } else { *depth },
                     e.path.clone(),
                     e.directory,
+                    expanded,
                 )
             })
             .collect::<Vec<_>>();
@@ -775,30 +813,39 @@ impl Papyrus {
                         .min_h_0()
                         .overflow_y_scroll()
                         .children(entries.into_iter().enumerate().map(
-                            |(i, (depth, path, dir))| {
-                                let label = format!(
-                                    "{}{}",
-                                    if dir { "▸ " } else { "" },
-                                    path.file_name()
-                                        .map(|p| p.to_string_lossy())
-                                        .unwrap_or_default()
-                                );
+                            |(i, (depth, path, dir, expanded))| {
+                                let label = path
+                                    .file_name()
+                                    .map(|p| p.to_string_lossy().into_owned())
+                                    .unwrap_or_default();
                                 let is_current = active_path.as_deref() == Some(path.as_path());
                                 div()
                                     .id(("file", i))
-                                    .pl(px(10. + depth as f32 * 14.))
+                                    .relative()
+                                    .pl(px(8. + depth as f32 * 14.))
                                     .pr_2()
                                     .py_1()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
                                     .text_sm()
                                     .cursor_pointer()
                                     .when(is_current, |d| {
-                                        d.bg(hover_bg)
-                                            .text_color(hover_fg)
-                                            .border_l(px(4.))
-                                            .border_color(fg)
+                                        d.bg(hover_bg).text_color(hover_fg).child(
+                                            div()
+                                                .absolute()
+                                                .left_0()
+                                                .top_0()
+                                                .bottom_0()
+                                                .w(px(3.))
+                                                .bg(fg),
+                                        )
                                     })
                                     .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-                                    .child(label)
+                                    .when(!list_mode, |d| {
+                                        d.child(disclosure_slot(dir.then_some(expanded), fg))
+                                    })
+                                    .child(div().flex_1().min_w_0().child(label))
                                     .on_click(cx.listener(move |this, _, w, c| {
                                         this.tree_click(path.clone(), dir, w, c)
                                     }))
@@ -835,14 +882,13 @@ impl Papyrus {
                                     .text_sm()
                                     .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
                                     .cursor_pointer()
+                                    .when(collapsible && !has_children, |d| {
+                                        d.child(disclosure_slot(None, muted))
+                                    })
                                     .when(collapsible && has_children, |d| {
                                         d.child(
-                                            div()
+                                            disclosure_slot(Some(!is_collapsed), muted)
                                                 .id(("heading-toggle", i))
-                                                .w(px(14.))
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .child(if is_collapsed { "▸" } else { "▾" })
                                                 .on_mouse_down(
                                                     gpui::MouseButton::Left,
                                                     cx.listener(move |this, _, _, c| {
