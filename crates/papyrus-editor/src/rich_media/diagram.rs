@@ -12,6 +12,10 @@ type DiagramLayoutMap = HashMap<(String, [u8; 32]), Arc<diagram::LaidOutDiagram>
 
 /// Load a bundled diagram font blob on demand (cached per face ID), keeping
 /// non-Vellum themes at zero font-file I/O per M1's contract.
+///
+/// Bounded to at most the 2 bundled diagram faces (`"wenkai.regular"`, `"jb.regular"`)
+/// gated by `render_style`. Kept local to `papyrus-editor` because `font_loader` lives
+/// in `papyrus-app` and `papyrus-editor` must not depend on `papyrus-app`.
 fn bundled_diagram_font_blob(id: &str) -> Option<DiagramFontBlob> {
     static BLOBS: OnceLock<Mutex<HashMap<String, Option<DiagramFontBlob>>>> = OnceLock::new();
     let cache = BLOBS.get_or_init(|| Mutex::new(HashMap::new()));

@@ -332,7 +332,7 @@ impl Papyrus {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_workspace_parent(w, cx);
+        self.ensure_workspace_scope(WorkspaceScanScope::ImplicitKnowledge, w, cx);
         self.sync_active_buffer_to_index(cx);
         let text = {
             let doc = &self.editor.read(cx).document;
@@ -526,7 +526,7 @@ impl Papyrus {
 
     pub(crate) fn open_rename_modal_for_active(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.close_menus(cx);
-        self.open_workspace_parent(w, cx);
+        self.ensure_workspace_scope(WorkspaceScanScope::ImplicitKnowledge, w, cx);
         self.sync_active_buffer_to_index(cx);
         let Some(path) = self.file.path().map(PathBuf::from) else {
             self.status = "请先保存当前文件后再重命名或移动".into();

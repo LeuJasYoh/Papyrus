@@ -768,6 +768,7 @@ impl Editor {
                                 state.pictures.clear();
                                 state.media.clear();
                                 state.floating_media.clear();
+                                self.pictures.visible.clear();
                                 continue;
                             }
                         }
@@ -794,6 +795,7 @@ impl Editor {
                     state.decorations.clear();
                     state.pictures.clear();
                     state.media.clear();
+                    state.floating_media.clear();
                     self.pictures.visible.clear();
                     continue;
                 }
@@ -807,6 +809,7 @@ impl Editor {
                     state.cells.clear();
                     state.pictures.clear();
                     state.media.clear();
+                    state.floating_media.clear();
                     self.pictures.visible.clear();
                 }
                 if last || next <= at {
@@ -918,7 +921,21 @@ impl Editor {
             || !window.is_window_active()
             || self.parse_failed.is_some()
         {
-            self.pictures.refresh(width, window, cx);
+            let vis_start = self.source_offset(state.rows.first().map_or(self.top, |r| r.start));
+            let vis_end = self.source_offset(state.rows.last().map_or(self.top, |r| r.next));
+            let visible_source_range = vis_start..vis_end.max(vis_start);
+            let active_diagram_style = (self.is_preview() && self.pictures.has_diagram_items())
+                .then(|| {
+                    rich_media::diagram_render_style(&self.snapshot, &self.document_fonts)
+                        .cache_key()
+                });
+            self.pictures.refresh(
+                width,
+                visible_source_range,
+                active_diagram_style,
+                window,
+                cx,
+            );
         }
         let doc_len = self.display_len();
         if self.is_preview() && !self.single_line && self.theme().page_frame_border.is_some() {

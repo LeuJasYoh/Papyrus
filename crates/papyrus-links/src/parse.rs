@@ -645,6 +645,7 @@ fn parse_link_at(
     let leading = target_part.len() - target_part.trim_start().len();
     let target_start = content_start + leading;
     Some(Link {
+        raw: text.get(start..end + 2)?.to_owned(),
         raw_target: target.to_owned(),
         heading,
         alias,

@@ -2,17 +2,24 @@ mod pool;
 use super::*;
 use papyrus_media::vector::{Preview, Primitive, Scene};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
-/// In-memory decoded bitmap LRU budget (128 MiB holds ~40–120 screenshots warm).
-const BUDGET: usize = 128 * 1024 * 1024;
+/// In-memory decoded bitmap LRU budget (48 MiB active; 12 MiB inactive).
+const BUDGET: usize = 48 * 1024 * 1024;
 const DECODE_MAX_WIDTH: u32 = 2400;
 const DECODE_MAX_HEIGHT: u32 = 1800;
 const MAX_REMOTE_IMAGE_BYTES: usize = 16 * 1024 * 1024;
-/// Bound concurrent loads per editor, including speculative prefetches.
-const MAX_CONCURRENT_LOADS: usize = 12;
-const MAX_PREFETCH_KEYS: usize = 256;
+/// Bound concurrent background loads for images currently in the viewport/overscan.
+const MAX_CONCURRENT_VISIBLE: usize = 4;
+/// Bound concurrent speculative offscreen prefetches (only when no visible image is pending).
+const MAX_CONCURRENT_PREFETCH: usize = 1;
+const PREFETCH_BEFORE: usize = 2;
+const PREFETCH_AFTER: usize = 4;
+
+pub(crate) fn pool_stats() -> (usize, usize) {
+    pool::stats()
+}
 
 /// Quantizes `zoom * scale_factor` into half-step physical raster density buckets
 /// (`4` = 2.0× up to `12` = 6.0×) so zoomed diagrams and SVGs stay crisp on HiDPI.
@@ -152,8 +159,8 @@ pub(super) struct Pictures {
     items: HashMap<ImageKey, Entry>,
     loading: Vec<Arc<ImageKey>>,
     pub visible: Vec<ImageKey>,
-    /// All image URLs/paths discovered in the current document for eager background prefetch.
-    prefetch: Vec<ImageKey>,
+    /// Ordered `(source_start, ImageKey)` table of document images for viewport-local prefetch.
+    doc_images: Vec<(u64, ImageKey)>,
     clock: u64,
     inactive: bool,
 }
@@ -194,7 +201,7 @@ impl Pictures {
             }
         }
         self.visible.clear();
-        self.prefetch.clear();
+        self.doc_images.clear();
         self.loading.clear();
     }
     /// Release decoded GPU/RAM bitmaps for an inactive tab while keeping
@@ -206,31 +213,35 @@ impl Pictures {
             }
         }
         self.visible.clear();
-        self.prefetch.clear();
+        self.doc_images.clear();
         self.loading.clear();
     }
     pub(super) fn has_resources(&self) -> bool {
         !self.loading.is_empty()
-            || !self.prefetch.is_empty()
+            || !self.doc_images.is_empty()
             || self.items.values().any(|e| e.asset.is_some())
+    }
+    pub(super) fn has_diagram_items(&self) -> bool {
+        self.items
+            .keys()
+            .any(|k| matches!(k, ImageKey::Diagram { .. }))
     }
 
     pub fn set_document_images(&mut self, doc: Option<&Path>, projection: &Projection) {
-        self.prefetch.clear();
-        let mut enqueue = |dest: &str| {
+        self.doc_images.clear();
+        let mut seen = HashSet::new();
+        let mut enqueue = |offset: u64, dest: &str| {
             if let Some(key) = ImageKey::resolve(doc, dest)
-                && !self.prefetch.contains(&key)
+                && seen.insert(key.clone())
             {
-                self.prefetch.push(key);
+                self.doc_images.push((offset, key));
             }
-            self.prefetch.len() >= MAX_PREFETCH_KEYS
         };
         for block in &projection.blocks {
+            let offset = block.source.start;
             if block.has_links() {
                 for dest in block.image_destinations() {
-                    if enqueue(dest) {
-                        return;
-                    }
+                    enqueue(offset, dest);
                 }
             }
             if block.has_html_img()
@@ -238,10 +249,8 @@ impl Pictures {
                     == papyrus_markdown::BlockKind::Container(pulldown_cmark::TagEnd::HtmlBlock)
             {
                 for line in block.display().lines() {
-                    if let Some(spec) = preview::parse_standalone_html_img(line)
-                        && enqueue(&spec.src)
-                    {
-                        return;
+                    if let Some(spec) = preview::parse_standalone_html_img(line) {
+                        enqueue(offset, &spec.src);
                     }
                 }
             }
@@ -435,95 +444,220 @@ impl Pictures {
             let _ = w.drop_image(image);
         });
     }
-    pub fn refresh(&mut self, _width: f32, w: &mut Window, cx: &mut Context<Editor>) {
-        self.inactive = false;
-        let used = self.evict(|image| {
-            let _ = w.drop_image(image);
+    fn needs_load(&self, key: &ImageKey) -> bool {
+        !self.loading.iter().any(|l| l.as_ref() == key)
+            && self
+                .items
+                .get(key)
+                .is_none_or(|e| !e.failed && e.asset.is_none())
+    }
+    /// Select up to `PREFETCH_AFTER` (4) images immediately after `visible_source_range`
+    /// and up to `PREFETCH_BEFORE` (2) images immediately before it (priority: after, then before).
+    fn nearby_prefetch_keys(&self, visible_source_range: &Range<u64>) -> Vec<ImageKey> {
+        let before_end = self
+            .doc_images
+            .partition_point(|(off, _)| *off < visible_source_range.start);
+        let before_start = before_end.saturating_sub(PREFETCH_BEFORE);
+        let after_start = self
+            .doc_images
+            .partition_point(|(off, _)| *off < visible_source_range.end);
+        let after_end = (after_start + PREFETCH_AFTER).min(self.doc_images.len());
+        let mut out = Vec::with_capacity(PREFETCH_AFTER + PREFETCH_BEFORE);
+        for (_, key) in self.doc_images[after_start..after_end]
+            .iter()
+            .chain(self.doc_images[before_start..before_end].iter().rev())
+        {
+            if !self.visible.contains(key) && self.needs_load(key) {
+                out.push(key.clone());
+            }
+        }
+        out
+    }
+    fn evict_stale_diagram_styles(
+        &mut self,
+        active_style_key: [u8; 32],
+        mut release: impl FnMut(Arc<RenderImage>),
+    ) {
+        let visible = &self.visible;
+        self.items.retain(|k, e| {
+            let is_stale = matches!(
+                k,
+                ImageKey::Diagram { style_key, .. } if *style_key != active_style_key
+            );
+            if is_stale && !visible.contains(k) {
+                if let Some(img) = e.release() {
+                    release(img);
+                }
+                false
+            } else {
+                true
+            }
         });
-        // Keep a safety headroom before starting speculative offscreen prefetches,
-        // while always allowing visible/overscan images to load.
-        let allow_prefetch = used < (BUDGET * 3) / 4 && pool::allow_prefetch();
-        while self.loading.len() < MAX_CONCURRENT_LOADS {
-            let needs_load = |k: &&ImageKey| {
-                !self.loading.iter().any(|l| l.as_ref() == *k)
-                    && self
-                        .items
-                        .get(*k)
-                        .is_none_or(|e| !e.failed && e.asset.is_none())
-            };
-            let next_key = self.visible.iter().find(needs_load).or_else(|| {
-                allow_prefetch
-                    .then(|| self.prefetch.iter().find(needs_load))
-                    .flatten()
-            });
-            let Some(key) = next_key else {
-                break;
-            };
-            let key = Arc::new(key.clone());
-            self.loading.push(key.clone());
-            let target = key.clone();
-            let job = cx
-                .background_executor()
-                .spawn(async move { pool::load(&target) });
-            cx.spawn_in(w, async move |view, cx| {
-                let result = job.await;
-                let _ = cx.update(|w, cx| {
-                    view.update(cx, |e, cx| {
-                        let cache = &mut e.pictures;
-                        let Some(pos) = cache
-                            .loading
-                            .iter()
-                            .position(|current| Arc::ptr_eq(current, &key))
-                        else {
-                            return;
-                        };
-                        cache.loading.swap_remove(pos);
-                        // Discard stale diagram completions if the editor switched theme/font
-                        // while the background raster job was in flight.
-                        let is_stale_diagram = match key.as_ref() {
-                            ImageKey::Diagram { style_key, .. } => {
-                                let active_key = crate::rich_media::diagram_render_style(
-                                    &e.snapshot,
-                                    &e.document_fonts,
-                                )
-                                .cache_key();
-                                *style_key != active_key
-                            }
-                            _ => false,
-                        };
-                        if is_stale_diagram {
-                            if let Some(asset) = result
-                                && let Some(img) = asset.data().bitmap.clone()
-                            {
-                                let _ = w.drop_image(img);
-                            }
-                            cx.notify();
-                            return;
+    }
+    fn evict_superseded_densities(
+        &mut self,
+        loaded_key: &ImageKey,
+        mut release: impl FnMut(Arc<RenderImage>),
+    ) {
+        let visible = &self.visible;
+        match loaded_key {
+            ImageKey::Diagram {
+                source: new_source,
+                style_key: new_style_key,
+                density_q: new_density_q,
+                ..
+            } => {
+                self.items.retain(|k, e| {
+                    let is_old_density = matches!(
+                        k,
+                        ImageKey::Diagram {
+                            source,
+                            style_key,
+                            density_q,
+                            ..
+                        } if source == new_source
+                            && style_key == new_style_key
+                            && density_q != new_density_q
+                    );
+                    if is_old_density && !visible.contains(k) {
+                        if let Some(img) = e.release() {
+                            release(img);
                         }
-                        cache.clock = cache.clock.wrapping_add(1);
-                        let tick = cache.clock;
-                        let entry = match result {
-                            Some(asset) => Entry::loaded(asset, tick),
-                            None => Entry {
-                                asset: None,
-                                size: Default::default(),
-                                last_access: tick,
-                                failed: true,
-                            },
-                        };
-                        if let Some(mut old) = cache.items.insert((*key).clone(), entry)
-                            && let Some(img) = old.release()
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            ImageKey::Svg(new_source, new_density_q) => {
+                self.items.retain(|k, e| {
+                    let is_old_density = matches!(
+                        k,
+                        ImageKey::Svg(source, density_q)
+                            if source == new_source && density_q != new_density_q
+                    );
+                    if is_old_density && !visible.contains(k) {
+                        if let Some(img) = e.release() {
+                            release(img);
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            ImageKey::Local(_) | ImageKey::Remote(_) => {}
+        }
+    }
+    fn spawn_load(&mut self, key: ImageKey, w: &mut Window, cx: &mut Context<Editor>) {
+        let key = Arc::new(key);
+        self.loading.push(key.clone());
+        let target = key.clone();
+        let job = cx
+            .background_executor()
+            .spawn(async move { pool::load(&target) });
+        cx.spawn_in(w, async move |view, cx| {
+            let result = job.await;
+            let _ = cx.update(|w, cx| {
+                view.update(cx, |e, cx| {
+                    let cache = &mut e.pictures;
+                    let Some(pos) = cache
+                        .loading
+                        .iter()
+                        .position(|current| Arc::ptr_eq(current, &key))
+                    else {
+                        return;
+                    };
+                    cache.loading.swap_remove(pos);
+                    // Discard stale diagram completions if the editor switched theme/font
+                    // while the background raster job was in flight.
+                    let is_stale_diagram = match key.as_ref() {
+                        ImageKey::Diagram { style_key, .. } => {
+                            let active_key = crate::rich_media::diagram_render_style(
+                                &e.snapshot,
+                                &e.document_fonts,
+                            )
+                            .cache_key();
+                            *style_key != active_key
+                        }
+                        _ => false,
+                    };
+                    if is_stale_diagram {
+                        if let Some(asset) = result
+                            && let Some(img) = asset.data().bitmap.clone()
                         {
                             let _ = w.drop_image(img);
                         }
-                        cache.evict(|image| {
+                        cx.notify();
+                        return;
+                    }
+                    cache.clock = cache.clock.wrapping_add(1);
+                    let tick = cache.clock;
+                    let loaded_ok = result.is_some();
+                    let entry = match result {
+                        Some(asset) => Entry::loaded(asset, tick),
+                        None => Entry {
+                            asset: None,
+                            size: Default::default(),
+                            last_access: tick,
+                            failed: true,
+                        },
+                    };
+                    if let Some(mut old) = cache.items.insert((*key).clone(), entry)
+                        && let Some(img) = old.release()
+                    {
+                        let _ = w.drop_image(img);
+                    }
+                    if loaded_ok {
+                        cache.evict_superseded_densities(&key, |image| {
                             let _ = w.drop_image(image);
                         });
-                        cx.notify();
-                    })
-                });
-            })
-            .detach();
+                    }
+                    cache.evict(|image| {
+                        let _ = w.drop_image(image);
+                    });
+                    cx.notify();
+                })
+            });
+        })
+        .detach();
+    }
+    pub fn refresh(
+        &mut self,
+        _width: f32,
+        visible_source_range: Range<u64>,
+        active_diagram_style: Option<[u8; 32]>,
+        w: &mut Window,
+        cx: &mut Context<Editor>,
+    ) {
+        self.inactive = false;
+        if let Some(active_key) = active_diagram_style {
+            self.evict_stale_diagram_styles(active_key, |image| {
+                let _ = w.drop_image(image);
+            });
+        }
+        let used = self.evict(|image| {
+            let _ = w.drop_image(image);
+        });
+        while self.loading.len() < MAX_CONCURRENT_VISIBLE {
+            let Some(key) = self.visible.iter().find(|k| self.needs_load(k)).cloned() else {
+                break;
+            };
+            self.spawn_load(key, w, cx);
+        }
+        // Keep a safety headroom before starting speculative offscreen prefetches,
+        // and only prefetch nearby images when no visible image is waiting to load.
+        let has_pending_visible = self.visible.iter().any(|k| self.needs_load(k));
+        let allow_prefetch =
+            !has_pending_visible && used < (BUDGET * 3) / 4 && pool::allow_prefetch();
+        if allow_prefetch && self.loading.len() < MAX_CONCURRENT_PREFETCH {
+            let nearby = self.nearby_prefetch_keys(&visible_source_range);
+            for key in nearby {
+                if self.loading.len() >= MAX_CONCURRENT_PREFETCH {
+                    break;
+                }
+                self.spawn_load(key, w, cx);
+            }
         }
     }
 }
@@ -780,7 +914,7 @@ mod tests {
         let mut cache = Pictures::default();
         let dims = size(px(1600.), px(600.));
         // Each 1600x600 RGBA image is 3,840,000 bytes (~3.66 MiB).
-        // 4 images (~14.6 MiB) fit well inside the 128 MiB LRU budget even when offscreen!
+        // 4 images (~14.6 MiB) fit well inside the 48 MiB LRU budget even when offscreen!
         let mut first_batch = Vec::new();
         for i in 0usize..4 {
             let path = ImageKey::Local(std::path::PathBuf::from(format!("warm_{i}.png")));
@@ -797,11 +931,11 @@ mod tests {
         assert!(used > 0 && used <= BUDGET);
         assert!(
             first_batch.iter().all(|w| w.upgrade().is_some()),
-            "offscreen bitmaps within the 128 MiB budget must stay warm on scroll"
+            "offscreen bitmaps within the 48 MiB budget must stay warm on scroll"
         );
 
-        // Now exceed 128 MiB (add 34 more 3.66 MiB images -> 38 * 3.84 MB = 145.9 MB > 134.2 MB).
-        for i in 4usize..38 {
+        // Now exceed 48 MiB (add 13 more 3.66 MiB images -> 17 * 3.84 MB = 65.28 MB > 50.33 MB).
+        for i in 4usize..17 {
             let path = ImageKey::Local(std::path::PathBuf::from(format!("warm_{i}.png")));
             let img = image::RgbaImage::new(1600, 600);
             let data = Arc::new(RenderImage::new(vec![image::Frame::new(img)]));
@@ -814,13 +948,191 @@ mod tests {
         assert!(used_after <= BUDGET);
         // Oldest LRU items (`last_access` 1..=4) are evicted first while intrinsic dimensions remain.
         assert!(first_batch.iter().all(|w| w.upgrade().is_none()));
-        assert_eq!(cache.items.len(), 38);
+        assert_eq!(cache.items.len(), 17);
         assert!(cache.items.values().all(|e| e.size == dims));
         let visible = ImageKey::Local("warm_4.png".into());
         cache.visible.push(visible.clone());
         cache.inactive = true;
         assert!(cache.evict(drop) <= BUDGET / 4);
         assert!(cache.items[&visible].bitmap().is_some());
+    }
+
+    #[test]
+    fn nearby_prefetch_selects_at_most_six_images_around_viewport_in_51_image_doc() {
+        let mut md = String::new();
+        for i in 0..51 {
+            md.push_str(&format!(
+                "![img-{i}](https://example.invalid/img_{i}.png)\n\n"
+            ));
+        }
+        let doc = papyrus_core::Document::new(&md);
+        let parsed =
+            papyrus_markdown::parse(&doc.snapshot(), &std::sync::atomic::AtomicBool::new(false))
+                .unwrap();
+        let projection = papyrus_markdown::project(&parsed, &md).unwrap();
+
+        let mut cache = Pictures::default();
+        cache.set_document_images(None, &projection);
+        assert_eq!(cache.doc_images.len(), 51);
+
+        // Viewport covers images 10, 11, 12.
+        let vis_start = cache.doc_images[10].0;
+        let vis_end = cache.doc_images[13].0;
+        let nearby = cache.nearby_prefetch_keys(&(vis_start..vis_end));
+        assert_eq!(nearby.len(), 6);
+        let expected: Vec<ImageKey> = [13, 14, 15, 16, 9, 8]
+            .into_iter()
+            .map(|i| ImageKey::Remote(format!("https://example.invalid/img_{i}.png")))
+            .collect();
+        assert_eq!(nearby, expected);
+        // Far-off images (30..51) must never be queued for prefetch.
+        for i in 30..51 {
+            let far = ImageKey::Remote(format!("https://example.invalid/img_{i}.png"));
+            assert!(!nearby.contains(&far));
+        }
+
+        // Viewport at top of document (images 0..3): only 4 after, 0 before.
+        let top_nearby = cache.nearby_prefetch_keys(&(0..cache.doc_images[3].0));
+        assert_eq!(top_nearby.len(), 4);
+        assert_eq!(
+            top_nearby,
+            (3..7)
+                .map(|i| ImageKey::Remote(format!("https://example.invalid/img_{i}.png")))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn stale_diagram_styles_are_evicted_on_theme_change() {
+        let mut cache = Pictures::default();
+        let dims = size(px(200.), px(120.));
+        let style = Arc::new(papyrus_media::render_style::RenderStyle::fallback(false));
+        let old_key_val = [0x11u8; 32];
+        let active_key_val = [0x22u8; 32];
+
+        let old_img = Arc::new(RenderImage::new(vec![image::Frame::new(
+            image::RgbaImage::new(200, 120),
+        )]));
+        let old_weak = Arc::downgrade(&old_img);
+        let old_diag = ImageKey::Diagram {
+            source: "flowchart TD\nA-->B".into(),
+            style: style.clone(),
+            style_key: old_key_val,
+            density_q: 4,
+        };
+        cache.items.insert(
+            old_diag.clone(),
+            Entry::loaded(super::pool::fixture(old_img, dims), 1),
+        );
+
+        let active_img = Arc::new(RenderImage::new(vec![image::Frame::new(
+            image::RgbaImage::new(200, 120),
+        )]));
+        let active_weak = Arc::downgrade(&active_img);
+        let active_diag = ImageKey::Diagram {
+            source: "flowchart TD\nA-->B".into(),
+            style,
+            style_key: active_key_val,
+            density_q: 4,
+        };
+        cache.items.insert(
+            active_diag.clone(),
+            Entry::loaded(super::pool::fixture(active_img, dims), 2),
+        );
+
+        let mut dropped = 0usize;
+        cache.evict_stale_diagram_styles(active_key_val, |img| {
+            dropped += 1;
+            drop(img);
+        });
+        assert_eq!(dropped, 1);
+        assert!(old_weak.upgrade().is_none());
+        assert!(!cache.items.contains_key(&old_diag));
+        assert!(active_weak.upgrade().is_some());
+        assert!(cache.items.contains_key(&active_diag));
+    }
+
+    #[test]
+    fn superseded_density_buckets_are_released_when_new_density_loads() {
+        let mut cache = Pictures::default();
+        let dims = size(px(200.), px(120.));
+        let style = Arc::new(papyrus_media::render_style::RenderStyle::fallback(false));
+        let sk = style.cache_key();
+
+        // Diagram: old density_q=4 vs new density_q=8.
+        let diag_old_img = Arc::new(RenderImage::new(vec![image::Frame::new(
+            image::RgbaImage::new(200, 120),
+        )]));
+        let diag_old_weak = Arc::downgrade(&diag_old_img);
+        let diag_old = ImageKey::Diagram {
+            source: "flowchart LR\nA-->B".into(),
+            style: style.clone(),
+            style_key: sk,
+            density_q: 4,
+        };
+        let diag_new_img = Arc::new(RenderImage::new(vec![image::Frame::new(
+            image::RgbaImage::new(400, 240),
+        )]));
+        let diag_new_weak = Arc::downgrade(&diag_new_img);
+        let diag_new = ImageKey::Diagram {
+            source: "flowchart LR\nA-->B".into(),
+            style,
+            style_key: sk,
+            density_q: 8,
+        };
+        cache.items.insert(
+            diag_old.clone(),
+            Entry::loaded(super::pool::fixture(diag_old_img, dims), 1),
+        );
+        cache.items.insert(
+            diag_new.clone(),
+            Entry::loaded(super::pool::fixture(diag_new_img, dims), 2),
+        );
+        cache.visible.push(diag_new.clone());
+
+        let mut dropped = 0usize;
+        cache.evict_superseded_densities(&diag_new, |img| {
+            dropped += 1;
+            drop(img);
+        });
+        assert_eq!(dropped, 1);
+        assert!(diag_old_weak.upgrade().is_none());
+        assert!(!cache.items.contains_key(&diag_old));
+        assert!(diag_new_weak.upgrade().is_some());
+        assert!(cache.items.contains_key(&diag_new));
+
+        // Standalone SVG: old density_q=4 vs new density_q=6.
+        let svg_src = "<svg width=\"40\" height=\"24\"/>".to_string();
+        let svg_old_img = Arc::new(RenderImage::new(vec![image::Frame::new(
+            image::RgbaImage::new(80, 48),
+        )]));
+        let svg_old_weak = Arc::downgrade(&svg_old_img);
+        let svg_old = ImageKey::Svg(svg_src.clone(), 4);
+        let svg_new_img = Arc::new(RenderImage::new(vec![image::Frame::new(
+            image::RgbaImage::new(120, 72),
+        )]));
+        let svg_new_weak = Arc::downgrade(&svg_new_img);
+        let svg_new = ImageKey::Svg(svg_src, 6);
+        cache.items.insert(
+            svg_old.clone(),
+            Entry::loaded(super::pool::fixture(svg_old_img, dims), 3),
+        );
+        cache.items.insert(
+            svg_new.clone(),
+            Entry::loaded(super::pool::fixture(svg_new_img, dims), 4),
+        );
+        cache.visible.push(svg_new.clone());
+
+        let mut svg_dropped = 0usize;
+        cache.evict_superseded_densities(&svg_new, |img| {
+            svg_dropped += 1;
+            drop(img);
+        });
+        assert_eq!(svg_dropped, 1);
+        assert!(svg_old_weak.upgrade().is_none());
+        assert!(!cache.items.contains_key(&svg_old));
+        assert!(svg_new_weak.upgrade().is_some());
+        assert!(cache.items.contains_key(&svg_new));
     }
 
     #[test]

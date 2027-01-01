@@ -182,6 +182,8 @@ impl Papyrus {
             Navigation::CloseWindow => {
                 self.cancel_index();
                 self.cancel_export();
+                self.evict_all_tab_caches(window, cx);
+                self.detach_workspace(cx);
                 self.recovery.clear();
                 if !self.safe_mode && cx.windows().len() == 1 {
                     placement::record(window);
@@ -331,7 +333,7 @@ impl Papyrus {
             editor.read_only = read_only || large;
             editor.preferred_newline = self.file.preferred_newline().into();
         });
-        self.open_workspace_parent(window, cx);
+        self.attach_implicit_parent(window, cx);
         if let Some(path) = self.file.path().map(PathBuf::from) {
             if let Some(parent) = path.parent() {
                 self.check_orphaned_save_temps(parent.to_path_buf(), window, cx);

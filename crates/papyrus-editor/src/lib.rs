@@ -27,6 +27,11 @@ mod preview;
 mod rich_media;
 use unicode_segmentation::UnicodeSegmentation;
 
+/// Process-wide `(current_decoded_bytes, live_asset_count)` held by the image pool.
+pub fn image_pool_stats() -> (usize, usize) {
+    pictures::pool_stats()
+}
+
 const ROW_BYTES: u64 = 1024;
 const MAX_EDITABLE_LINE_BYTES: u64 = 64 * 1024;
 /// Small documents parse synchronously before prepaint.
@@ -443,11 +448,13 @@ impl Editor {
         self.parsed_window = None;
         self.grid = Default::default();
         self.shapes = Default::default();
+        self.code_highlights.clear();
         self.pending_rectangle = None;
         self.preview_anchor = None;
         self.reflow_row = None;
         self.paper_origin = Default::default();
         self.pictures.clear(window);
+        self.image_hits.clear();
         self.path = None;
         self.footnote_returns.clear();
         self.skip = 0.;

@@ -1,5 +1,6 @@
 pub(crate) mod index;
 pub(crate) mod knowledge_ui;
+pub(crate) mod registry;
 mod tabs;
 mod tree;
 mod watcher;
@@ -8,6 +9,7 @@ use gpui::AnyElement;
 pub(crate) use index::WorkspaceIndexState;
 pub(crate) use knowledge_ui::KnowledgeUiState;
 use papyrus_workspace::{Entry, Heading};
+pub(crate) use registry::{WorkspaceMode, WorkspaceRegistry, WorkspaceScanScope};
 use std::{ops::Range, path::Path, time::Duration};
 
 /// Keep at most 2 background inactive tabs warm with full parsed/projected/media
@@ -159,18 +161,52 @@ impl Papyrus {
         })
         .detach();
     }
-    pub(super) fn open_workspace_parent(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    /// Attach the active file's parent directory as a lightweight implicit
+    /// parent (file tree + shallow single-level metadata only, zero recursive
+    /// body reads). Never overrides an explicit user-opened folder workspace.
+    pub(super) fn attach_implicit_parent(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace.mode == WorkspaceMode::Explicit {
+            return;
+        }
         if self.sidebar.folder.is_none()
             && let Some(parent) = self.file.path().and_then(|p| p.parent()).map(PathBuf::from)
         {
             self.sidebar.folder = Some(parent.clone());
-            self.set_workspace_root(parent, w, cx);
+            self.set_workspace_root_with_mode(
+                parent,
+                WorkspaceMode::ImplicitParent,
+                WorkspaceScanScope::ShallowParent,
+                w,
+                cx,
+            );
         } else if self.workspace.root.is_none()
             && let Some(folder) = self.sidebar.folder.clone()
         {
-            self.set_workspace_root(folder, w, cx);
+            self.set_workspace_root_with_mode(
+                folder,
+                WorkspaceMode::ImplicitParent,
+                WorkspaceScanScope::ShallowParent,
+                w,
+                cx,
+            );
         }
     }
+
+    /// Ensure the active workspace (or implicit parent folder) has at least the
+    /// requested scan scope (e.g. `ShallowParent` for Quick Open,
+    /// `ImplicitKnowledge` for WikiLinks/Backlinks/Rename/Search).
+    pub(super) fn ensure_workspace_scope(
+        &mut self,
+        scope: WorkspaceScanScope,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.attach_implicit_parent(w, cx);
+        if self.workspace.root.is_some() {
+            self.upgrade_workspace_scope(scope, cx);
+        }
+    }
+
     pub(super) fn open_folder_workspace(
         &mut self,
         dir: PathBuf,
@@ -185,7 +221,13 @@ impl Papyrus {
         self.sidebar.visible = true;
         self.sidebar.tab = SidebarTab::Files;
         self.check_orphaned_save_temps(dir.clone(), w, cx);
-        self.set_workspace_root(dir, w, cx);
+        self.set_workspace_root_with_mode(
+            dir,
+            WorkspaceMode::Explicit,
+            WorkspaceScanScope::ExplicitFull,
+            w,
+            cx,
+        );
         self.rescan(cx);
         self.start_watcher(w, cx);
         cx.notify();
@@ -212,7 +254,13 @@ impl Papyrus {
                             this.sidebar.entries.clear();
                             this.sidebar.folder = Some(path.clone());
                         }
-                        this.set_workspace_root(path, w, cx);
+                        this.set_workspace_root_with_mode(
+                            path,
+                            WorkspaceMode::Explicit,
+                            WorkspaceScanScope::ExplicitFull,
+                            w,
+                            cx,
+                        );
                         this.rescan(cx);
                         this.start_watcher(w, cx);
                     }
@@ -362,7 +410,7 @@ impl Papyrus {
             self.sidebar.cancel();
         } else {
             self.sidebar.visible = true;
-            self.open_workspace_parent(w, cx);
+            self.attach_implicit_parent(w, cx);
             if self.sidebar.tab == SidebarTab::Files {
                 self.rescan(cx);
             }
@@ -551,7 +599,11 @@ impl Papyrus {
                             .child(if is_en { "Graph" } else { "知识" })
                             .on_click(cx.listener(|this, _, w, c| {
                                 this.sidebar.tab = SidebarTab::Knowledge;
-                                this.open_workspace_parent(w, c);
+                                this.ensure_workspace_scope(
+                                    WorkspaceScanScope::ImplicitKnowledge,
+                                    w,
+                                    c,
+                                );
                                 this.sync_active_buffer_to_index(c);
                                 c.notify();
                             })),

@@ -93,7 +93,8 @@ pub struct FullTextResult {
 struct Note {
     path: Arc<str>,
     title: String,
-    text: String,
+    /// `None` when indexed by path/title metadata only (disk body read on demand).
+    text: Option<Arc<str>>,
     /// `true` when no non-ASCII char in `text` folds to an ASCII char under `char::to_lowercase`.
     ascii_fold_safe: bool,
     title_folded: PreFolded,
@@ -205,14 +206,51 @@ impl SearchIndex {
     }
 
     pub fn text(&self, path: &str) -> Option<&str> {
-        self.notes.get(path).map(|note| note.text.as_str())
+        self.notes.get(path).and_then(|note| note.text.as_deref())
+    }
+
+    pub fn has_body(&self, path: &str) -> bool {
+        self.notes.get(path).is_some_and(|note| note.text.is_some())
+    }
+
+    /// Total UTF-8 bytes of in-memory document bodies currently retained by this index.
+    pub fn body_bytes(&self) -> usize {
+        self.notes
+            .values()
+            .filter_map(|note| note.text.as_deref())
+            .map(str::len)
+            .sum()
+    }
+
+    /// Rough heap byte estimate for path/title/fold-table metadata (excluding body text).
+    pub fn estimated_meta_bytes(&self) -> usize {
+        self.notes
+            .values()
+            .map(|note| {
+                note.path.len()
+                    + note.title.capacity()
+                    + pre_folded_bytes(&note.title_folded)
+                    + pre_folded_bytes(&note.path_folded)
+                    + pre_folded_bytes(&note.file_name_folded)
+                    + std::mem::size_of::<Note>()
+            })
+            .sum()
+    }
+
+    /// Capture lightweight `(path, title, optional_in_memory_body)` entries in deterministic
+    /// path order without cloning body strings.
+    pub fn metadata_entries(&self) -> Vec<(Arc<str>, String, Option<Arc<str>>)> {
+        self.notes
+            .values()
+            .map(|note| (note.path.clone(), note.title.clone(), note.text.clone()))
+            .collect()
     }
 
     pub fn upsert(&mut self, path: impl Into<String>, text: impl Into<String>) {
         let path = path.into();
         let text = text.into();
-        let title = first_heading(&text).unwrap_or_else(|| file_name(&path));
-        self.upsert_with_title(path, text, title);
+        let title = extract_markdown_title(&text, &path);
+        self.upsert_with_title(path, Some(text), title);
     }
 
     /// 伴随纯文本文件固定使用文件名作标题，不运行 `first_heading` 提取 `#` 注释。
@@ -220,21 +258,31 @@ impl SearchIndex {
         let path = path.into();
         let text = text.into();
         let title = file_name(&path);
-        self.upsert_with_title(path, text, title);
+        self.upsert_with_title(path, Some(text), title);
     }
 
-    /// 仅按路径收录（用于超大文件或跳过正文索引的文件），使其仍可通过快速打开定位。
+    /// 仅收录路径与标题元数据，不常驻文档正文（正文在全文搜索时按需流式读取）。
+    pub fn upsert_metadata(&mut self, path: impl Into<String>, title: impl Into<String>) {
+        let path = path.into();
+        let title = title.into();
+        self.upsert_with_title(path, None, title);
+    }
+
+    /// 仅按路径收录（用于超大文件或未读正文的文件），使其仍可通过快速打开定位。
     pub fn upsert_path_only(&mut self, path: impl Into<String>) {
         let path = path.into();
         let title = file_name(&path);
-        self.upsert_with_title(path, String::new(), title);
+        self.upsert_with_title(path, None, title);
     }
 
-    fn upsert_with_title(&mut self, path: String, text: String, title: String) {
-        let ascii_fold_safe = text.is_ascii()
-            || !text
-                .chars()
-                .any(|c| !c.is_ascii() && c.to_lowercase().any(|l| l.is_ascii()));
+    fn upsert_with_title(&mut self, path: String, text: Option<String>, title: String) {
+        let (text, ascii_fold_safe) = match text {
+            Some(body) => {
+                let safe = is_ascii_fold_safe(&body);
+                (Some(Arc::<str>::from(body)), safe)
+            }
+            None => (None, true),
+        };
         let file_name_slice = Path::new(&path)
             .file_name()
             .and_then(|value| value.to_str())
@@ -450,6 +498,109 @@ impl SearchSnapshot {
     }
 }
 
+/// Pre-compiled query for streaming full-text search over on-demand disk reads
+/// and live in-memory overlays without retaining full bodies in the index.
+pub struct CompiledQuery {
+    pattern: CompiledPattern,
+}
+
+impl CompiledQuery {
+    pub fn new(query: &str) -> Option<Self> {
+        Some(Self {
+            pattern: CompiledPattern::new(query)?,
+        })
+    }
+
+    /// Search a single document body.
+    ///
+    /// Returns:
+    /// - `None` if `cancelled` was triggered during the scan,
+    /// - `Some(None)` if the document had no matches,
+    /// - `Some(Some(result))` if matches were found.
+    pub fn search_text(
+        &self,
+        path: &str,
+        title: &str,
+        text: &str,
+        max_matches_per_note: usize,
+        cancelled: Option<&AtomicBool>,
+    ) -> Option<Option<FullTextResult>> {
+        if is_cancelled(cancelled) {
+            return None;
+        }
+        let ascii_fold_safe =
+            matches!(self.pattern, CompiledPattern::Ascii { .. }) && is_ascii_fold_safe(text);
+        let (count, matches) = match &self.pattern {
+            CompiledPattern::Ascii {
+                bytes,
+                first_lower,
+                first_upper,
+                prefix,
+            } if ascii_fold_safe => substring_matches_ascii(
+                text,
+                bytes,
+                *first_lower,
+                *first_upper,
+                prefix,
+                max_matches_per_note,
+                cancelled,
+            )?,
+            CompiledPattern::Ascii { bytes, .. } => {
+                let chars: Vec<char> = bytes.iter().map(|&b| b as char).collect();
+                let prefix = kmp_prefix(&chars);
+                let mut queue = std::collections::VecDeque::with_capacity(chars.len());
+                substring_matches_unicode(
+                    text,
+                    &chars,
+                    &prefix,
+                    &mut queue,
+                    max_matches_per_note,
+                    cancelled,
+                )?
+            }
+            CompiledPattern::Unicode { chars, prefix } => {
+                let mut queue = std::collections::VecDeque::with_capacity(chars.len());
+                substring_matches_unicode(
+                    text,
+                    chars,
+                    prefix,
+                    &mut queue,
+                    max_matches_per_note,
+                    cancelled,
+                )?
+            }
+        };
+        if count > 0 {
+            Some(Some(FullTextResult {
+                path: path.to_owned(),
+                title: title.to_owned(),
+                count,
+                matches,
+            }))
+        } else {
+            Some(None)
+        }
+    }
+}
+
+/// Extract display title for a Markdown note (first H1 outside frontmatter/code fences,
+/// falling back to the file name).
+pub fn extract_markdown_title(text: &str, path: &str) -> String {
+    first_heading(text).unwrap_or_else(|| file_name(path))
+}
+
+fn is_ascii_fold_safe(text: &str) -> bool {
+    text.is_ascii()
+        || !text
+            .chars()
+            .any(|c| !c.is_ascii() && c.to_lowercase().any(|l| l.is_ascii()))
+}
+
+fn pre_folded_bytes(pf: &PreFolded) -> usize {
+    pf.chars.capacity() * std::mem::size_of::<char>()
+        + pf.map.capacity() * std::mem::size_of::<(usize, usize)>()
+}
+
 fn scan_notes<'a>(
     notes: impl IntoIterator<Item = &'a Arc<Note>>,
     query: &str,
@@ -474,6 +625,9 @@ fn scan_notes<'a>(
         if cancelled.is_some_and(|token| token.load(AtomicOrdering::Acquire)) {
             return None;
         }
+        let Some(text) = note.text.as_deref() else {
+            continue;
+        };
         let (count, matches) = match &pattern {
             CompiledPattern::Ascii {
                 bytes,
@@ -481,7 +635,7 @@ fn scan_notes<'a>(
                 first_upper,
                 prefix,
             } if note.ascii_fold_safe => substring_matches_ascii(
-                &note.text,
+                text,
                 bytes,
                 *first_lower,
                 *first_upper,
@@ -501,7 +655,7 @@ fn scan_notes<'a>(
                     }
                 });
                 substring_matches_unicode(
-                    &note.text,
+                    text,
                     &scratch.chars,
                     &scratch.prefix,
                     &mut scratch.queue,
@@ -516,7 +670,7 @@ fn scan_notes<'a>(
                     queue: std::collections::VecDeque::with_capacity(chars.len()),
                 });
                 substring_matches_unicode(
-                    &note.text,
+                    text,
                     chars,
                     prefix,
                     &mut scratch.queue,

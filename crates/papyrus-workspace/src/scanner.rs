@@ -36,6 +36,13 @@ pub struct WorkspaceScanOptions {
     pub max_files: usize,
     /// Skip dot-prefixed directories (e.g. `.git`, `.papyrus`).
     pub skip_hidden_dirs: bool,
+    /// When `true`, only enumerate paths and metadata fingerprints without reading
+    /// any file contents from disk.
+    pub metadata_only: bool,
+    /// When `false` (default), non-Markdown companion text files (e.g. `.json`,
+    /// `.csv`, `.log`, `.html`) are registered by path only during workspace scans
+    /// and read on demand during full-text search.
+    pub read_plain_text_bodies: bool,
 }
 
 impl Default for WorkspaceScanOptions {
@@ -45,6 +52,44 @@ impl Default for WorkspaceScanOptions {
             max_depth: 16,
             max_files: 50_000,
             skip_hidden_dirs: true,
+            metadata_only: false,
+            read_plain_text_bodies: false,
+        }
+    }
+}
+
+impl WorkspaceScanOptions {
+    /// Lightweight single-level metadata scan for an implicitly inferred parent
+    /// folder of a standalone file (no recursion, zero file-body reads).
+    pub fn shallow_parent() -> Self {
+        Self {
+            max_depth: 0,
+            max_files: 2_000,
+            metadata_only: true,
+            read_plain_text_bodies: false,
+            ..Self::default()
+        }
+    }
+
+    /// Bounded Markdown-only knowledge scan for on-demand WikiLinks / Backlinks /
+    /// Tags inside an implicitly inferred parent folder.
+    pub fn implicit_knowledge() -> Self {
+        Self {
+            max_depth: 3,
+            max_files: 4_000,
+            metadata_only: false,
+            read_plain_text_bodies: false,
+            ..Self::default()
+        }
+    }
+
+    /// Full recursive metadata-only scan (path discovery for Quick Open /
+    /// on-demand streaming search without reading file contents).
+    pub fn metadata_recursive() -> Self {
+        Self {
+            metadata_only: true,
+            read_plain_text_bodies: false,
+            ..Self::default()
         }
     }
 }
@@ -68,6 +113,9 @@ pub struct ScannedFile {
 /// Incremental change batch between the filesystem and `known` fingerprints.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ScanDelta {
+    /// Root directory that produced this delta, used by [`crate::knowledge::FolderIndex`]
+    /// to resolve on-demand streaming full-text reads without retaining disk bodies in RAM.
+    pub root: Option<PathBuf>,
     pub upserted: Vec<ScannedFile>,
     pub removed: Vec<String>,
     pub skipped_files: usize,
@@ -98,6 +146,19 @@ pub fn classify_extension(path: &Path) -> Option<bool> {
     } else {
         None
     }
+}
+
+/// Returns `true` for high-volume structured/data companion extensions
+/// (e.g. `.json`, `.csv`, `.log`, `.html`, `.xml`, `.svg`) that should be
+/// deprioritized and budget-capped behind Markdown/plain notes during streaming search.
+pub fn is_structured_data_extension(path: &str) -> bool {
+    let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "json" | "csv" | "tsv" | "log" | "xml" | "html" | "htm" | "svg"
+    )
 }
 
 fn should_skip_dir(name: &str, skip_hidden: bool) -> bool {
@@ -132,50 +193,65 @@ fn fingerprint_from_metadata(meta: &fs::Metadata, is_markdown: bool) -> FileFing
     }
 }
 
+/// Read a single UTF-8/lossy text file into a reusable byte buffer, rejecting
+/// oversized or binary files (`Ok(None)`). Reusing `scratch` prevents heap
+/// churn during streaming full-text search across thousands of files.
+pub fn read_indexable_text_into(
+    path: &Path,
+    max_file_bytes: usize,
+    scratch: &mut Vec<u8>,
+) -> io::Result<Option<String>> {
+    use std::io::Read;
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() || meta.len() > max_file_bytes as u64 {
+        return Ok(None);
+    }
+    scratch.clear();
+    let mut file = fs::File::open(path)?;
+    let limit = (max_file_bytes as u64).saturating_add(1);
+    file.by_ref().take(limit).read_to_end(scratch)?;
+    if scratch.len() > max_file_bytes {
+        return Ok(None);
+    }
+    Ok(decode_text_bytes(scratch))
+}
+
+fn decode_text_bytes(bytes: &[u8]) -> Option<String> {
+    // Detect binary files by NUL byte in the first 8 KiB.
+    let probe = &bytes[..bytes.len().min(8192)];
+    if probe.contains(&0) {
+        return None;
+    }
+    let text = match std::str::from_utf8(bytes) {
+        Ok(s) => s.strip_prefix('\u{feff}').unwrap_or(s).to_owned(),
+        Err(_) => {
+            // Reject high-control-byte binary payloads masquerading as text.
+            let bad_controls = probe
+                .iter()
+                .filter(|&&b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x0C))
+                .count();
+            if !probe.is_empty() && bad_controls * 10 > probe.len() {
+                return None;
+            }
+            let lossy = String::from_utf8_lossy(bytes);
+            lossy.strip_prefix('\u{feff}').unwrap_or(&lossy).to_owned()
+        }
+    };
+    Some(text)
+}
+
 fn read_indexable_text(
     path: &Path,
     len: u64,
     is_markdown: bool,
     max_file_bytes: usize,
+    scratch: &mut Vec<u8>,
 ) -> Result<(ScannedContent, bool), io::Error> {
     if len > max_file_bytes as u64 {
         return Ok((ScannedContent::PathOnly, true));
     }
-    let bytes = fs::read(path)?;
-    if bytes.len() > max_file_bytes {
+    let Some(text) = read_indexable_text_into(path, max_file_bytes, scratch)? else {
         return Ok((ScannedContent::PathOnly, true));
-    }
-    // Detect binary files by NUL byte in the first 8 KiB.
-    let probe = &bytes[..bytes.len().min(8192)];
-    if probe.contains(&0) {
-        return Ok((ScannedContent::PathOnly, true));
-    }
-    let text = match String::from_utf8(bytes) {
-        Ok(s) => {
-            if let Some(stripped) = s.strip_prefix('\u{feff}') {
-                stripped.to_owned()
-            } else {
-                s
-            }
-        }
-        Err(err) => {
-            let raw = err.into_bytes();
-            // Reject high-control-byte binary payloads masquerading as text.
-            let sample = &raw[..raw.len().min(8192)];
-            let bad_controls = sample
-                .iter()
-                .filter(|&&b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x0C))
-                .count();
-            if !sample.is_empty() && bad_controls * 10 > sample.len() {
-                return Ok((ScannedContent::PathOnly, true));
-            }
-            let lossy = String::from_utf8_lossy(&raw).into_owned();
-            if let Some(stripped) = lossy.strip_prefix('\u{feff}') {
-                stripped.to_owned()
-            } else {
-                lossy
-            }
-        }
     };
     let content = if is_markdown {
         ScannedContent::Markdown(text)
@@ -193,6 +269,7 @@ pub fn scan_incremental(
     cancel: &AtomicBool,
 ) -> io::Result<ScanDelta> {
     let mut merged = ScanDelta {
+        root: Some(root.to_path_buf()),
         is_final: true,
         ..Default::default()
     };
@@ -227,6 +304,7 @@ pub fn scan_incremental_batched(
     let mut total_discovered = 0usize;
     let mut total_skipped = 0usize;
     let mut total_errors = 0usize;
+    let mut read_scratch: Vec<u8> = Vec::new();
 
     while let Some((dir, depth)) = stack.pop() {
         check_cancel(cancel)?;
@@ -296,25 +374,40 @@ pub fn scan_incremental_batched(
                 continue;
             }
 
-            match read_indexable_text(&path, fp.len, is_markdown, options.max_file_bytes) {
-                Ok((content, skipped)) => {
-                    if skipped {
-                        total_skipped += 1;
-                        batch.skipped_files += 1;
+            if options.metadata_only || (!is_markdown && !options.read_plain_text_bodies) {
+                batch.upserted.push(ScannedFile {
+                    rel_path: rel_key,
+                    fingerprint: fp,
+                    content: ScannedContent::PathOnly,
+                });
+            } else {
+                match read_indexable_text(
+                    &path,
+                    fp.len,
+                    is_markdown,
+                    options.max_file_bytes,
+                    &mut read_scratch,
+                ) {
+                    Ok((content, skipped)) => {
+                        if skipped {
+                            total_skipped += 1;
+                            batch.skipped_files += 1;
+                        }
+                        batch.upserted.push(ScannedFile {
+                            rel_path: rel_key,
+                            fingerprint: fp,
+                            content,
+                        });
                     }
-                    batch.upserted.push(ScannedFile {
-                        rel_path: rel_key,
-                        fingerprint: fp,
-                        content,
-                    });
-                }
-                Err(_) => {
-                    total_errors += 1;
-                    batch.error_files += 1;
+                    Err(_) => {
+                        total_errors += 1;
+                        batch.error_files += 1;
+                    }
                 }
             }
 
             if batch.upserted.len() >= batch_size {
+                batch.root = Some(root.to_path_buf());
                 batch.total_discovered = total_discovered;
                 on_batch(std::mem::take(&mut batch));
             }
@@ -331,6 +424,7 @@ pub fn scan_incremental_batched(
         .cloned()
         .collect();
     removed.sort();
+    batch.root = Some(root.to_path_buf());
     batch.removed = removed;
     batch.total_discovered = total_discovered;
     batch.skipped_files = total_skipped;

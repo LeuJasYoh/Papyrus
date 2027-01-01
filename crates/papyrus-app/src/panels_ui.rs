@@ -518,7 +518,11 @@ impl Papyrus {
 
     pub(super) fn open_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_menus(cx);
-        self.open_workspace_parent(window, cx);
+        self.ensure_workspace_scope(
+            crate::workspace_ui::WorkspaceScanScope::ShallowParent,
+            window,
+            cx,
+        );
         self.sync_active_buffer_to_index(cx);
         self.quick_open.open = true;
         self.quick_open.selected = 0;

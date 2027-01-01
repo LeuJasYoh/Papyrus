@@ -214,10 +214,16 @@ impl Papyrus {
         self.last_auto_attempt.remove(&closed_id);
         let closed_was_dirty = closed.editor.read(cx).document.is_dirty();
         if closed_was_dirty && let Some(closed_path) = closed.file.path().map(PathBuf::from) {
-            self.release_closed_tab_overlay(closed_path, cx);
+            self.release_closed_tab_overlay(closed_id, closed_path, cx);
         }
         closed.editor.update(cx, |e, _| e.evict_caches(w));
         self.activate_tab(w, cx);
+    }
+    pub(crate) fn evict_all_tab_caches(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |e, _| e.evict_caches(w));
+        for tab in &self.tabs {
+            tab.editor.update(cx, |e, _| e.evict_caches(w));
+        }
     }
     pub(crate) fn tab_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.active_theme.clone();

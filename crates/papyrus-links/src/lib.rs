@@ -36,6 +36,8 @@ pub struct Tag {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Link {
+    /// Exact source text of the whole `[[...]]` or `![[...]]` span, for lossless renames.
+    pub raw: String,
     /// Target as written, without `#heading`, `|alias` or the `!` prefix.
     pub raw_target: String,
     pub heading: Option<String>,
@@ -434,7 +436,6 @@ fn link_lookup_keys(raw_target: &str) -> (Option<String>, Option<String>) {
 }
 
 struct NoteEntry {
-    text: String,
     parsed: ParsedNote,
 }
 
@@ -464,16 +465,43 @@ impl KnowledgeIndex {
         self.notes.get(path).map(|entry| &entry.parsed)
     }
 
-    pub fn text(&self, path: &str) -> Option<&str> {
-        self.notes.get(path).map(|entry| entry.text.as_str())
+    /// Rough heap byte estimate for diagnostics and memory tests (excludes note body text,
+    /// which `KnowledgeIndex` deliberately does not retain).
+    pub fn estimated_bytes(&self) -> usize {
+        let mut total = 0usize;
+        for (path, entry) in &self.notes {
+            total += path.capacity() + std::mem::size_of::<NoteEntry>();
+            for tag in &entry.parsed.tags {
+                total += tag.raw.capacity() + tag.key.capacity() + std::mem::size_of::<Tag>();
+            }
+            for alias in &entry.parsed.aliases {
+                total += alias.capacity() + std::mem::size_of::<String>();
+            }
+            if let Some(src) = &entry.parsed.source {
+                total += src.capacity();
+            }
+            for link in &entry.parsed.links {
+                total += link.raw.capacity()
+                    + link.raw_target.capacity()
+                    + link.heading.as_ref().map_or(0, String::capacity)
+                    + link.alias.as_ref().map_or(0, String::capacity)
+                    + link.context.capacity()
+                    + std::mem::size_of::<Link>();
+            }
+        }
+        total
     }
 
     pub fn upsert(&mut self, path: impl Into<String>, text: impl Into<String>) {
         let path = path.into();
         let path = normalize_note_path(&path).unwrap_or(path);
-        self.remove(&path);
         let text = text.into();
         let parsed = parse_note_kind(&text, is_mmd_path(&path));
+        self.upsert_parsed(path, parsed);
+    }
+
+    fn upsert_parsed(&mut self, path: String, parsed: ParsedNote) {
+        self.remove(&path);
         self.by_lower_path
             .entry(path.to_lowercase())
             .or_default()
@@ -505,7 +533,7 @@ impl KnowledgeIndex {
                 }
             }
         }
-        self.notes.insert(path, NoteEntry { text, parsed });
+        self.notes.insert(path, NoteEntry { parsed });
     }
 
     pub fn remove(&mut self, path: &str) {
@@ -819,7 +847,7 @@ impl KnowledgeIndex {
         };
         let mut next = KnowledgeIndex::new();
         for (path, entry) in &self.notes {
-            next.upsert(mapped(path), entry.text.clone());
+            next.upsert_parsed(mapped(path), entry.parsed.clone());
         }
         let mut rewrites = Vec::new();
         for (source, entry) in &self.notes {
@@ -867,7 +895,7 @@ impl KnowledgeIndex {
                 if replacement == target_text {
                     continue;
                 }
-                let before = &entry.text[link.start..link.end];
+                let before = link.raw.as_str();
                 let mut after = before.to_owned();
                 after.replace_range(
                     link.target_range.start - link.start..link.target_range.end - link.start,
@@ -940,7 +968,7 @@ impl KnowledgeIndex {
                     };
                     let new_rel = relative_path_between(new_dir, target_body);
                     if new_rel != raw {
-                        let before = &entry.text[link.start..link.end];
+                        let before = link.raw.as_str();
                         let mut after = before.to_owned();
                         after.replace_range(
                             link.target_range.start - link.start
@@ -1013,7 +1041,7 @@ impl KnowledgeIndex {
                 if target == link.raw_target {
                     continue;
                 }
-                let before = &entry.text[link.start..link.end];
+                let before = link.raw.as_str();
                 let mut after = before.to_owned();
                 after.replace_range(
                     link.target_range.start - link.start..link.target_range.end - link.start,
@@ -1569,5 +1597,36 @@ mod tests {
                 .all(|link| link.resolution == LinkResolution::Broken)
         );
         assert_eq!(index.broken_links().len(), 2);
+    }
+
+    #[test]
+    fn knowledge_index_drops_note_bodies_while_preserving_exact_rename_rewrites() {
+        let mut idx = KnowledgeIndex::new();
+        let big_body = format!(
+            "# 大文档\n\n{}\n参见 [[target#章节|展示名]] 与 ![[assets/pic.png]]。\n",
+            "重复的长段正文内容，绝不应常驻在 KnowledgeIndex 内存中。".repeat(2000)
+        );
+        let body_len = big_body.len();
+        assert!(body_len > 100_000);
+        idx.upsert("notes/big.md", &big_body);
+        idx.upsert("notes/target.md", "# Target\n\n## 章节\n");
+
+        // KnowledgeIndex memory must be a tiny fraction of raw note body bytes.
+        assert!(
+            idx.estimated_bytes() < body_len / 10,
+            "KnowledgeIndex retained too much memory: {} vs body {}",
+            idx.estimated_bytes(),
+            body_len
+        );
+
+        let rewrites = idx.plan_rename_links("notes/target.md", "notes/renamed.md");
+        assert_eq!(rewrites.len(), 1);
+        assert_eq!(rewrites[0].source, "notes/big.md");
+        assert_eq!(rewrites[0].before, "[[target#章节|展示名]]");
+        assert_eq!(rewrites[0].after, "[[renamed#章节|展示名]]");
+        assert_eq!(
+            &big_body[rewrites[0].start..rewrites[0].end],
+            rewrites[0].before
+        );
     }
 }

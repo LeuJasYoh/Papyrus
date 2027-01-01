@@ -7,14 +7,16 @@
 use super::*;
 use papyrus_platform::directory_watch::DirectoryWatch;
 use papyrus_workspace::index::{FullTextResult, TextMatch};
-use papyrus_workspace::knowledge::{FolderIndex, WorkspaceIndexStats};
+use papyrus_workspace::knowledge::{
+    FolderIndex, StreamingSearchOptions, WorkspaceIndexStats, streaming_full_text_search,
+};
 use papyrus_workspace::scanner::{
     WorkspaceScanOptions, classify_extension, scan_incremental_batched,
 };
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 const SCAN_BATCH_SIZE: usize = 250;
 const FULL_TEXT_MAX_MATCHES_PER_NOTE: usize = 8;
@@ -23,14 +25,13 @@ const FULL_TEXT_MAX_NOTES: usize = 120;
 pub(crate) struct WorkspaceIndexState {
     pub index: Arc<RwLock<FolderIndex>>,
     pub root: Option<PathBuf>,
+    pub registry_key: Option<String>,
+    pub mode: WorkspaceMode,
+    pub window_id: gpui::WindowId,
     pub generation: u64,
     pub scanning: bool,
-    pub scan_cancel: Option<Arc<AtomicBool>>,
-    pub scan_queued: bool,
     pub discovered: usize,
     pub stats: WorkspaceIndexStats,
-    pub watch: Option<DirectoryWatch>,
-    pub last_scan: Option<Instant>,
     pub live_revision: u64,
     pub synced_active_sig: Option<(Option<PathBuf>, u64, u64)>,
 
@@ -69,14 +70,13 @@ impl WorkspaceIndexState {
         Self {
             index: Arc::new(RwLock::new(FolderIndex::new())),
             root: None,
+            registry_key: None,
+            mode: WorkspaceMode::None,
+            window_id: w.window_handle().window_id(),
             generation: 0,
             scanning: false,
-            scan_cancel: None,
-            scan_queued: false,
             discovered: 0,
             stats: WorkspaceIndexStats::default(),
-            watch: None,
-            last_scan: None,
             live_revision: 0,
             synced_active_sig: None,
             search_input,
@@ -89,46 +89,16 @@ impl WorkspaceIndexState {
         }
     }
 
-    pub fn cancel_scan(&mut self) {
-        self.scan_queued = false;
-        self.scanning = false;
-        if let Some(token) = self.scan_cancel.take() {
-            token.store(true, Ordering::Release);
-        }
-    }
-
     pub fn cancel_search(&mut self) {
         self.search_running = false;
         if let Some(token) = self.search_cancel.take() {
             token.store(true, Ordering::Release);
         }
     }
-
-    fn watch_due(&mut self) -> bool {
-        if self.scanning || self.root.is_none() {
-            return false;
-        }
-        let Some(watch) = self.watch.as_mut() else {
-            return self
-                .last_scan
-                .is_none_or(|at| at.elapsed() >= Duration::from_secs(5));
-        };
-        match watch.changed() {
-            Ok(true) => true,
-            Ok(false) => self
-                .last_scan
-                .is_none_or(|at| at.elapsed() >= Duration::from_secs(30)),
-            Err(_) => {
-                self.watch = None;
-                true
-            }
-        }
-    }
 }
 
 impl Drop for WorkspaceIndexState {
     fn drop(&mut self) {
-        self.cancel_scan();
         self.cancel_search();
     }
 }
@@ -155,47 +125,148 @@ impl Papyrus {
         Some(full)
     }
 
-    /// Set or switch the active workspace root, resetting `FolderIndex` cleanly
-    /// and launching a batched background incremental scan.
+    /// Detach this window from its currently attached shared workspace (e.g.
+    /// before switching roots or closing the window), releasing dirty-overlay
+    /// ownership and freeing the shared index if no other windows remain.
+    pub(crate) fn detach_workspace(&mut self, cx: &mut Context<Self>) {
+        self.workspace.cancel_search();
+        let Some(old_key) = self.workspace.registry_key.take() else {
+            return;
+        };
+        let open_tabs: Vec<(gpui::EntityId, Option<PathBuf>)> =
+            std::iter::once((self.editor.entity_id(), self.file.path().map(PathBuf::from)))
+                .chain(
+                    self.tabs
+                        .iter()
+                        .map(|t| (t.editor.entity_id(), t.file.path().map(PathBuf::from))),
+                )
+                .collect();
+        for (editor_id, path) in open_tabs {
+            if let Some(path) = path
+                && let Some(rel) = self.workspace_rel_path(&path)
+            {
+                let (no_other_owner, _) =
+                    WorkspaceRegistry::release_editor_dirty_owner(cx, &old_key, editor_id, &rel);
+                if no_other_owner
+                    && let Ok(mut guard) = self.workspace.index.write()
+                    && guard.is_dirty_overlay(&rel)
+                {
+                    let is_md = classify_extension(&path).unwrap_or(true);
+                    guard.release_live_buffer_metadata_only(&rel, Some(("", is_md)));
+                }
+            }
+        }
+        WorkspaceRegistry::detach(cx, &old_key, self.workspace.window_id);
+        self.workspace.root = None;
+        self.workspace.mode = WorkspaceMode::None;
+        self.workspace.scanning = false;
+        self.workspace.discovered = 0;
+        self.workspace.stats = WorkspaceIndexStats::default();
+        self.workspace.synced_active_sig = None;
+        self.workspace.index = Arc::new(RwLock::new(FolderIndex::new()));
+    }
+
+    /// Set or switch the active workspace root as an explicit full workspace.
+    #[cfg_attr(not(feature = "native-smoke"), allow(dead_code))]
     pub(crate) fn set_workspace_root(
         &mut self,
         folder: PathBuf,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let canonical = std::fs::canonicalize(&folder).unwrap_or(folder);
-        if self.workspace.root.as_ref() == Some(&canonical) {
-            if self.workspace.last_scan.is_none() && !self.workspace.scanning {
+        self.set_workspace_root_with_mode(
+            folder,
+            WorkspaceMode::Explicit,
+            WorkspaceScanScope::ExplicitFull,
+            w,
+            cx,
+        );
+    }
+
+    /// Attach or switch to a shared workspace entry in [`WorkspaceRegistry`]
+    /// with the specified [`WorkspaceMode`] and [`WorkspaceScanScope`].
+    pub(crate) fn set_workspace_root_with_mode(
+        &mut self,
+        folder: PathBuf,
+        mode: WorkspaceMode,
+        scope: WorkspaceScanScope,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (target_key, _) = WorkspaceRegistry::canonical_key(&folder);
+        if self.workspace.registry_key.as_deref() == Some(target_key.as_str()) {
+            if mode == WorkspaceMode::Explicit {
+                self.workspace.mode = WorkspaceMode::Explicit;
+            }
+            if WorkspaceRegistry::upgrade_scope(cx, &target_key, scope) {
                 self.trigger_workspace_scan(cx);
+            } else {
+                self.refresh_workspace_mirror(cx);
             }
             return;
         }
-        self.workspace.cancel_scan();
-        self.workspace.cancel_search();
+        self.detach_workspace(cx);
         self.workspace.generation = self.workspace.generation.wrapping_add(1);
+        let (key, canonical, shared_index, stats) =
+            WorkspaceRegistry::attach(cx, self.workspace.window_id, &folder, scope);
+        self.workspace.registry_key = Some(key.clone());
         self.workspace.root = Some(canonical.clone());
-        self.session_state
-            .borrow_mut()
-            .record_folder(canonical.clone(), self.record_history.get());
-        self.persist_history();
-        self.workspace.watch = None;
-        self.workspace.last_scan = None;
-        self.workspace.discovered = 0;
+        self.workspace.mode = mode;
+        self.workspace.index = shared_index;
+        self.workspace.stats = stats;
         self.workspace.synced_active_sig = None;
         self.workspace.search_results.clear();
         self.workspace.search_message.clear();
-        if let Ok(mut guard) = self.workspace.index.write() {
-            guard.clear();
-            self.workspace.stats = guard.stats();
+        if mode == WorkspaceMode::Explicit {
+            self.session_state
+                .borrow_mut()
+                .record_folder(canonical, self.record_history.get());
+            self.persist_history();
         }
         self.sync_all_open_tabs_to_index(cx);
-        self.trigger_workspace_scan(cx);
+        let needs_scan = cx
+            .try_global::<WorkspaceRegistry>()
+            .and_then(|reg| reg.get(&key))
+            .is_some_and(|entry| entry.completed_scope < entry.target_scope && !entry.scanning);
+        self.refresh_workspace_mirror(cx);
+        if needs_scan {
+            self.trigger_workspace_scan(cx);
+        }
         self.start_watcher(w, cx);
     }
 
+    pub(crate) fn upgrade_workspace_scope(
+        &mut self,
+        scope: WorkspaceScanScope,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = self.workspace.registry_key.clone() else {
+            return;
+        };
+        if WorkspaceRegistry::upgrade_scope(cx, &key, scope) {
+            self.trigger_workspace_scan(cx);
+        } else {
+            self.refresh_workspace_mirror(cx);
+        }
+    }
+
+    fn refresh_workspace_mirror(&mut self, cx: &App) {
+        let Some(key) = self.workspace.registry_key.as_deref() else {
+            return;
+        };
+        if let Some(entry) = cx
+            .try_global::<WorkspaceRegistry>()
+            .and_then(|r| r.get(key))
+        {
+            self.workspace.scanning = entry.scanning;
+            self.workspace.discovered = entry.discovered;
+            self.workspace.stats = entry.stats;
+        }
+    }
+
     /// Ensure all currently open tabs (including unsaved dirty edits) are
-    /// reflected in `FolderIndex` immediately.
-    pub(crate) fn sync_all_open_tabs_to_index(&mut self, cx: &App) {
+    /// reflected in the shared `FolderIndex` immediately.
+    pub(crate) fn sync_all_open_tabs_to_index(&mut self, cx: &mut Context<Self>) {
         let active_path = self.file.path().map(PathBuf::from);
         let active_editor = self.editor.clone();
         self.sync_editor_to_index(active_path.as_deref(), &active_editor, cx);
@@ -213,12 +284,15 @@ impl Papyrus {
         &mut self,
         path: Option<&Path>,
         editor: &Entity<Editor>,
-        cx: &App,
+        cx: &mut Context<Self>,
     ) {
         let Some(path) = path else {
             return;
         };
         let Some(rel_path) = self.workspace_rel_path(path) else {
+            return;
+        };
+        let Some(key) = self.workspace.registry_key.clone() else {
             return;
         };
         let is_markdown = classify_extension(path).unwrap_or(true);
@@ -231,17 +305,28 @@ impl Papyrus {
             return;
         };
         let is_dirty = doc.is_dirty();
+        let editor_id = editor.entity_id();
         self.workspace.live_revision = self.workspace.live_revision.wrapping_add(1);
         let rev = self.workspace.live_revision;
-        if let Ok(mut guard) = self.workspace.index.write() {
-            guard.upsert_live_buffer(&rel_path, &text, is_markdown, is_dirty, rev);
-            self.workspace.stats = guard.stats();
+        if let Some(stats) = WorkspaceRegistry::upsert_editor_buffer(
+            cx,
+            &key,
+            registry::EditorBufferUpdate {
+                editor_id,
+                rel_path: &rel_path,
+                text: &text,
+                is_markdown,
+                is_dirty,
+                revision: rev,
+            },
+        ) {
+            self.workspace.stats = stats;
         }
     }
 
     /// Cheap signature-checked sync of the active editor into `FolderIndex`.
     /// Called on watcher ticks and before running searches or knowledge queries.
-    pub(crate) fn sync_active_buffer_to_index(&mut self, cx: &App) -> bool {
+    pub(crate) fn sync_active_buffer_to_index(&mut self, cx: &mut Context<Self>) -> bool {
         let path = self.file.path().map(PathBuf::from);
         let (ver, cid) = {
             let doc = &self.editor.read(cx).document;
@@ -258,23 +343,48 @@ impl Papyrus {
     }
 
     /// Release an unsaved overlay when a dirty tab is closed without saving,
-    /// restoring the on-disk copy (or removing it if deleted on disk).
-    pub(crate) fn release_closed_tab_overlay(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    /// restoring on-disk lightweight metadata (or removing if deleted) ONLY
+    /// when no other window/tab owns a dirty overlay for the same path.
+    pub(crate) fn release_closed_tab_overlay(
+        &mut self,
+        editor_id: gpui::EntityId,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
         let Some(rel_path) = self.workspace_rel_path(&path) else {
             return;
         };
+        let Some(key) = self.workspace.registry_key.clone() else {
+            return;
+        };
+        let (should_restore_disk, stats_opt) =
+            WorkspaceRegistry::release_editor_dirty_owner(cx, &key, editor_id, &rel_path);
+        if let Some(stats) = stats_opt {
+            self.workspace.stats = stats;
+        }
+        if !should_restore_disk {
+            cx.notify();
+            return;
+        }
         let index = Arc::clone(&self.workspace.index);
         let generation = self.workspace.generation;
         let is_md = classify_extension(&path).unwrap_or(true);
         let task = cx.background_executor().spawn(async move {
             let max_bytes = WorkspaceScanOptions::default().max_file_bytes;
-            let disk = std::fs::metadata(&path)
-                .ok()
-                .filter(|m| m.is_file() && m.len() <= max_bytes as u64)
-                .and_then(|_| std::fs::read_to_string(&path).ok());
+            let disk = if is_md {
+                std::fs::metadata(&path)
+                    .ok()
+                    .filter(|m| m.is_file() && m.len() <= max_bytes as u64)
+                    .and_then(|_| std::fs::read_to_string(&path).ok())
+            } else {
+                std::fs::metadata(&path)
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .map(|_| String::new())
+            };
             if let Ok(mut guard) = index.write() {
                 let fallback = disk.as_deref().map(|t| (t, is_md));
-                guard.release_live_buffer(&rel_path, fallback);
+                guard.release_live_buffer_metadata_only(&rel_path, fallback);
                 Some(guard.stats())
             } else {
                 None
@@ -286,6 +396,9 @@ impl Papyrus {
                 if this.workspace.generation == generation
                     && let Some(stats) = stats
                 {
+                    if let Some(entry) = cx.default_global::<WorkspaceRegistry>().get_mut(&key) {
+                        entry.stats = stats;
+                    }
                     this.workspace.stats = stats;
                     cx.notify();
                 }
@@ -294,31 +407,63 @@ impl Papyrus {
         .detach();
     }
 
-    /// Start or queue an incremental background filesystem scan of the workspace.
+    /// Start or queue an incremental background filesystem scan of the shared workspace.
     pub(crate) fn trigger_workspace_scan(&mut self, cx: &mut Context<Self>) {
-        let Some(root) = self.workspace.root.clone() else {
+        let Some(key) = self.workspace.registry_key.clone() else {
             return;
         };
-        if self.workspace.scanning {
-            self.workspace.scan_queued = true;
-            return;
-        }
+        let (root, index, target_scope, completed_scope, cancel) = {
+            let reg = cx.default_global::<WorkspaceRegistry>();
+            let Some(entry) = reg.get_mut(&key) else {
+                return;
+            };
+            if entry.scanning {
+                entry.scan_queued = true;
+                self.workspace.scanning = true;
+                return;
+            }
+            if entry.target_scope == WorkspaceScanScope::None {
+                return;
+            }
+            entry.scanning = true;
+            let cancel = Arc::new(AtomicBool::new(false));
+            entry.scan_cancel = Some(cancel.clone());
+            (
+                entry.root.clone(),
+                Arc::clone(&entry.index),
+                entry.target_scope,
+                entry.completed_scope,
+                cancel,
+            )
+        };
         self.workspace.scanning = true;
         let generation = self.workspace.generation;
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.workspace.scan_cancel = Some(cancel.clone());
-        let index = Arc::clone(&self.workspace.index);
         let worker_cancel = cancel.clone();
+        let opts = match target_scope {
+            WorkspaceScanScope::None | WorkspaceScanScope::ShallowParent => {
+                WorkspaceScanOptions::shallow_parent()
+            }
+            WorkspaceScanScope::ImplicitKnowledge => WorkspaceScanOptions::implicit_knowledge(),
+            WorkspaceScanScope::ExplicitFull => WorkspaceScanOptions::default(),
+        };
+        let upgrading_to_markdown_parse =
+            completed_scope <= WorkspaceScanScope::ShallowParent && !opts.metadata_only;
 
         let worker = cx.background_executor().spawn(async move {
-            let known = index
+            let mut known = index
                 .read()
                 .map(|g| g.fingerprints_snapshot())
                 .unwrap_or_default();
-            // Arm the directory watch BEFORE walking the filesystem so any
-            // changes occurring mid-scan trigger a follow-up incremental pass.
-            let watch = DirectoryWatch::open(&root).ok();
-            let opts = WorkspaceScanOptions::default();
+            if upgrading_to_markdown_parse && let Ok(guard) = index.read() {
+                // Force previously metadata-only Markdown entries to be parsed for
+                // H1 titles and WikiLink/Tag graph when upgrading scan scope.
+                known.retain(|rel, fp| !fp.is_markdown || guard.graph().note(rel).is_some());
+            }
+            let watch = if target_scope >= WorkspaceScanScope::ExplicitFull {
+                DirectoryWatch::open(&root).ok()
+            } else {
+                None
+            };
             let mut total_discovered = 0usize;
             let res = scan_incremental_batched(
                 &root,
@@ -340,18 +485,31 @@ impl Papyrus {
         cx.spawn(async move |view, cx| {
             let (ok, watch, discovered, stats) = worker.await;
             let _ = view.update(cx, |this, cx| {
-                if this.workspace.generation != generation {
+                let mut requeue = false;
+                if let Some(entry) = cx.default_global::<WorkspaceRegistry>().get_mut(&key) {
+                    entry.scanning = false;
+                    entry.scan_cancel = None;
+                    if ok {
+                        if entry.watch.is_none() {
+                            entry.watch = watch;
+                        }
+                        entry.last_scan = Some(Instant::now());
+                        entry.discovered = discovered;
+                        entry.stats = stats;
+                        if target_scope > entry.completed_scope {
+                            entry.completed_scope = target_scope;
+                        }
+                    }
+                    requeue = std::mem::take(&mut entry.scan_queued)
+                        || (ok && entry.completed_scope < entry.target_scope);
+                }
+                if this.workspace.generation != generation
+                    || this.workspace.registry_key.as_deref() != Some(key.as_str())
+                {
                     return;
                 }
-                this.workspace.scanning = false;
-                this.workspace.scan_cancel = None;
-                if ok {
-                    this.workspace.watch = watch;
-                    this.workspace.last_scan = Some(Instant::now());
-                    this.workspace.discovered = discovered;
-                    this.workspace.stats = stats;
-                }
-                if std::mem::take(&mut this.workspace.scan_queued) {
+                this.refresh_workspace_mirror(cx);
+                if requeue {
                     this.trigger_workspace_scan(cx);
                     return;
                 }
@@ -373,7 +531,16 @@ impl Papyrus {
     /// Called periodically by the workspace watcher heartbeat.
     pub(crate) fn poll_workspace_index(&mut self, cx: &mut Context<Self>) {
         self.sync_active_buffer_to_index(cx);
-        if self.workspace.watch_due() {
+        let due = {
+            let Some(key) = self.workspace.registry_key.as_deref() else {
+                return;
+            };
+            cx.default_global::<WorkspaceRegistry>()
+                .get_mut(key)
+                .is_some_and(|entry| entry.watch_due())
+        };
+        self.refresh_workspace_mirror(cx);
+        if due {
             self.trigger_workspace_scan(cx);
         }
     }
@@ -384,7 +551,7 @@ impl Papyrus {
         self.sidebar.visible = true;
         self.sidebar.tab = SidebarTab::Search;
         self.sidebar.searching = false;
-        self.open_workspace_parent(w, cx);
+        self.ensure_workspace_scope(WorkspaceScanScope::ImplicitKnowledge, w, cx);
         let theme_id = self.active_theme.clone();
         self.workspace.search_input.update(cx, |e, cx| {
             e.install_snapshot(theme_id.clone(), self.font_request.faces.clone(), cx);
@@ -419,7 +586,7 @@ impl Papyrus {
             self.workspace.search_results.clear();
             self.workspace.search_message = if self.workspace.root.is_some() {
                 format!(
-                    "已索引 {} 篇文档 · 输入关键词全文搜索",
+                    "已收录 {} 篇文件 · 输入关键词按需全文搜索",
                     self.workspace.stats.indexed_files
                 )
             } else {
@@ -428,12 +595,18 @@ impl Papyrus {
             cx.notify();
             return;
         }
+        let Some(root) = self.workspace.root.clone() else {
+            self.workspace.search_results.clear();
+            self.workspace.search_message = "请先打开文件夹以进行工作区全文搜索".into();
+            cx.notify();
+            return;
+        };
         self.workspace.search_gen = self.workspace.search_gen.wrapping_add(1);
         let search_gen = self.workspace.search_gen;
         let cancel = Arc::new(AtomicBool::new(false));
         self.workspace.search_cancel = Some(cancel.clone());
         self.workspace.search_running = true;
-        self.workspace.search_message = "正在搜索工作区…".into();
+        self.workspace.search_message = "正在按需检索工作区…".into();
         let index = Arc::clone(&self.workspace.index);
         let worker_cancel = cancel.clone();
 
@@ -441,12 +614,16 @@ impl Papyrus {
             if worker_cancel.load(Ordering::Acquire) {
                 return None;
             }
-            // End the read guard before scanning so live edits can update the index.
-            let snapshot = index.read().ok()?.search_snapshot();
-            snapshot.search(
+            // Capture lightweight metadata + live dirty overlays, then stream
+            // clean disk files through a single bounded reusable buffer.
+            let snapshot = index.read().ok()?.streaming_search_snapshot();
+            streaming_full_text_search(
+                &root,
+                &snapshot,
                 &trimmed,
                 FULL_TEXT_MAX_MATCHES_PER_NOTE,
                 FULL_TEXT_MAX_NOTES,
+                &StreamingSearchOptions::default(),
                 &worker_cancel,
             )
         });
@@ -460,19 +637,28 @@ impl Papyrus {
                 this.workspace.search_running = false;
                 this.workspace.search_cancel = None;
                 match found {
-                    Some(results) => {
+                    Some(outcome) => {
+                        let results = outcome.results;
                         let total_hits: u32 = results.iter().map(|r| r.count).sum();
                         let file_count = results.len();
+                        let budget_note = if outcome.skipped_budget_files > 0 {
+                            format!(
+                                "（已按预算跳过 {} 个非笔记大体积数据文件）",
+                                outcome.skipped_budget_files
+                            )
+                        } else {
+                            String::new()
+                        };
                         this.workspace.search_message = if file_count == 0 {
                             if this.workspace.scanning {
-                                "暂未匹配（工作区后台索引中…）".into()
+                                "暂未匹配（工作区后台扫描中…）".into()
                             } else {
-                                "未找到匹配项".into()
+                                format!("未找到匹配项{budget_note}")
                             }
                         } else if file_count >= FULL_TEXT_MAX_NOTES {
-                            format!("前 {file_count} 篇文档共 {total_hits}+ 处匹配")
+                            format!("前 {file_count} 篇文档共 {total_hits}+ 处匹配{budget_note}")
                         } else {
-                            format!("在 {file_count} 篇文档中找到 {total_hits} 处匹配")
+                            format!("在 {file_count} 篇文档中找到 {total_hits} 处匹配{budget_note}")
                         };
                         this.workspace.search_results = results;
                     }

@@ -12,11 +12,20 @@ use std::{
     },
 };
 
-/// One fully warm editor and two reduced inactive caches. Visible images
-/// take precedence. Count each decoded bitmap once, excluding GPU copies.
+/// One fully warm editor (48 MiB) and two reduced inactive caches (2 × 12 MiB = 72 MiB).
+/// Visible images take precedence. Count each decoded bitmap once, excluding GPU copies.
 const PROCESS_BUDGET: usize = super::BUDGET + super::BUDGET / 2;
 static BYTES: AtomicUsize = AtomicUsize::new(0);
+static LIVE_ASSETS: AtomicUsize = AtomicUsize::new(0);
 static REGISTRY: LazyLock<Mutex<HashMap<ImageKey, Weak<Asset>>>> = LazyLock::new(Default::default);
+
+/// Process-wide `(current_decoded_bytes, live_asset_count)` across all editors.
+pub fn stats() -> (usize, usize) {
+    (
+        BYTES.load(Ordering::Relaxed),
+        LIVE_ASSETS.load(Ordering::Relaxed),
+    )
+}
 
 pub(super) fn under_pressure() -> bool {
     BYTES.load(Ordering::Relaxed) > PROCESS_BUDGET
@@ -49,6 +58,7 @@ impl Drop for Asset {
     fn drop(&mut self) {
         if let Some(Some(data)) = self.decoded.get() {
             BYTES.fetch_sub(data.bytes, Ordering::Relaxed);
+            LIVE_ASSETS.fetch_sub(1, Ordering::Relaxed);
         }
         if let Some(key) = &self.key {
             let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
@@ -95,6 +105,7 @@ fn acquire(key: &ImageKey) -> Arc<Asset> {
 fn bitmap(image: Arc<RenderImage>, size: Size<Pixels>) -> Decoded {
     let bytes = image.as_bytes(0).map_or(0, |b| b.len());
     BYTES.fetch_add(bytes, Ordering::Relaxed);
+    LIVE_ASSETS.fetch_add(1, Ordering::Relaxed);
     Decoded {
         size,
         bytes,
@@ -127,6 +138,7 @@ pub(super) fn load(key: &ImageKey) -> Option<Arc<Asset>> {
                     let scale = (DECODE_MAX_WIDTH as f32 / scene.width)
                         .min(DECODE_MAX_HEIGHT as f32 / scene.height)
                         .min(1.);
+                    LIVE_ASSETS.fetch_add(1, Ordering::Relaxed);
                     Decoded {
                         size: size(px(scene.width * scale), px(scene.height * scale)),
                         scene: Some(Arc::new(scene)),

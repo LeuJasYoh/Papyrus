@@ -2098,4 +2098,91 @@ mod cli_tests {
         assert!(parsed.show_version);
         assert!(parsed.file_path.is_none());
     }
+
+    #[gpui::test]
+    fn implicit_parent_is_shallow_and_multi_window_shares_workspace_safely(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let top_note = dir.path().join("poem.md");
+        let sibling_note = dir.path().join("sibling.md");
+        let nested_dir = dir.path().join("nested");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        std::fs::write(&top_note, "# 诗经\n\n关关雎鸠，参见 [[sibling]]\n").unwrap();
+        std::fs::write(&sibling_note, "# 同级笔记\n\n同级内容\n").unwrap();
+        std::fs::write(
+            nested_dir.join("huge.json"),
+            format!("{{\"blob\":\"{}\"}}", "x".repeat(65_536)),
+        )
+        .unwrap();
+
+        let win1 = cx.open_window(size(px(1024.), px(720.)), |w, cx| {
+            Papyrus::new(w, cx, None, true)
+        });
+        win1.update(cx, |app, w, cx| {
+            let loaded = papyrus_vfs::load(&top_note).unwrap();
+            app.install(loaded, w, cx);
+            assert_eq!(
+                app.workspace.mode,
+                workspace_ui::WorkspaceMode::ImplicitParent
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // Implicit parent scan is shallow (no nested huge.json) and retains zero disk bodies.
+        win1.update(cx, |app, _, _| {
+            let guard = app.workspace.index.read().unwrap();
+            let stats = guard.stats();
+            assert_eq!(stats.in_memory_body_bytes, 0);
+            assert!(
+                guard.quick_open("huge.json", 10).is_empty(),
+                "implicit parent must not recursively index nested JSON"
+            );
+            assert!(!guard.quick_open("sibling", 10).is_empty());
+        })
+        .unwrap();
+
+        // Second window opening the same explicit folder shares the exact same FolderIndex Arc.
+        let win2 = cx.open_window(size(px(1024.), px(720.)), |w, cx| {
+            Papyrus::new(w, cx, None, true)
+        });
+        win2.update(cx, |app, w, cx| {
+            app.open_folder_workspace(dir.path().to_path_buf(), w, cx);
+            assert_eq!(app.workspace.mode, workspace_ui::WorkspaceMode::Explicit);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let idx1 = win1
+            .update(cx, |app, _, _| app.workspace.index.clone())
+            .unwrap();
+        let idx2 = win2
+            .update(cx, |app, _, _| app.workspace.index.clone())
+            .unwrap();
+        cx.update(|cx| {
+            assert_eq!(workspace_ui::WorkspaceRegistry::workspace_count(cx), 1);
+        });
+        {
+            let guard = idx2.read().unwrap();
+            assert_eq!(guard.stats().in_memory_body_bytes, 0);
+            assert!(
+                !guard.backlinks("sibling.md").is_empty(),
+                "explicit folder index must preserve backlinks without retaining bodies"
+            );
+        }
+        assert!(Arc::ptr_eq(&idx1, &idx2));
+
+        // Detaching window 1 preserves window 2; detaching window 2 releases the registry entry.
+        win1.update(cx, |app, _, cx| app.detach_workspace(cx))
+            .unwrap();
+        cx.update(|cx| {
+            assert_eq!(workspace_ui::WorkspaceRegistry::workspace_count(cx), 1);
+        });
+        win2.update(cx, |app, _, cx| app.detach_workspace(cx))
+            .unwrap();
+        cx.update(|cx| {
+            assert_eq!(workspace_ui::WorkspaceRegistry::workspace_count(cx), 0);
+        });
+    }
 }
