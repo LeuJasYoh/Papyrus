@@ -991,6 +991,15 @@ impl Papyrus {
     }
 
     pub(super) fn sync_editor_settings(&self, editor: &Entity<Editor>, cx: &mut Context<Self>) {
+        self.sync_editor_settings_with_zoom(editor, false, cx);
+    }
+
+    pub(super) fn sync_editor_settings_with_zoom(
+        &self,
+        editor: &Entity<Editor>,
+        preserve_zoom: bool,
+        cx: &mut Context<Self>,
+    ) {
         let theme_id = self.active_theme.clone();
         let zoom = self.zoom;
         let custom_font = self
@@ -1010,7 +1019,9 @@ impl Papyrus {
         let heading_style = self.settings.heading_style;
         editor.update(cx, |e, cx| {
             e.install_snapshot(theme_id.clone(), self.font_request.faces.clone(), cx);
-            e.set_zoom(zoom, cx);
+            if !preserve_zoom {
+                e.set_zoom(zoom, cx);
+            }
             e.custom_font_size = custom_font;
             e.zoom_by_ctrl_wheel = zoom_wheel;
             e.copy_markdown_by_default = copy_md;

@@ -187,7 +187,7 @@ impl Papyrus {
 // Keep the session path visible while a worker owns the baseline. Tab movement
 // is allowed, so match the completion by editor identity, never by tab position.
 impl Papyrus {
-    pub(super) fn auto_save(&mut self, switching: bool, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn auto_save(&mut self, switching: bool, _w: &mut Window, cx: &mut Context<Self>) {
         let editor = self.editor.clone();
         let id = editor.entity_id();
         let e = editor.read(cx);
@@ -235,7 +235,10 @@ impl Papyrus {
         );
         self.saving.insert(id, None);
         let mut file = self.file.take_for_save();
-        cx.spawn_in(w, async move |view, cx| {
+        // Run the completion loop on an app-scoped task (instead of `spawn_in(w)`) so
+        // closing the source window after a tab migrates still delivers the updated
+        // `FileSession` and error/retry state to whichever window currently owns `editor`.
+        cx.spawn(async move |view, cx| {
             let mut snap = snapshot;
             loop {
                 let saved = snap.content_id();
@@ -247,16 +250,23 @@ impl Papyrus {
                     })
                     .await;
                 file = session;
-                let Ok(Ok(Some(next))) = cx.update(|_, cx| {
-                    let saved_ok = result.is_ok();
+                let saved_ok = result.is_ok();
+                let transient_err = result.as_ref().err().is_some_and(is_transient_save_error);
+                let formatted_err = result.as_ref().err().map(|err| {
+                    format!(
+                        "自动保存失败 · {} · {err}",
+                        file.path()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default()
+                    )
+                });
+                let next_snap = cx.update(|cx| {
                     let delivered = view.update(cx, |this, cx| {
                         let queued = this.saving.remove(&id);
                         let owns_here = this.owns_editor(id);
                         let active = this.editor == editor;
-                        let mut failed_msg = None;
-                        if let Err(ref err) = result {
-                            let transient = is_transient_save_error(err);
-                            if transient {
+                        if let Some(ref msg) = formatted_err {
+                            if transient_err {
                                 this.last_auto_attempt.insert(
                                     id,
                                     AutoSaveAttempt {
@@ -268,16 +278,9 @@ impl Papyrus {
                                     },
                                 );
                             }
-                            let msg = format!(
-                                "自动保存失败 · {} · {err}",
-                                file.path()
-                                    .map(|p| p.display().to_string())
-                                    .unwrap_or_default()
-                            );
                             if owns_here {
                                 this.status = msg.clone();
                             }
-                            failed_msg = Some(msg);
                         } else {
                             editor.update(cx, |e, cx| {
                                 e.document.mark_saved(saved);
@@ -290,65 +293,80 @@ impl Papyrus {
                                 this.status = "已自动保存".into();
                                 this.workspace.synced_active_sig = None;
                                 this.sync_active_buffer_to_index(cx);
+                            } else if owns_here
+                                && let Some(saved_path) = file.path().map(PathBuf::from)
+                            {
+                                this.sync_editor_to_index(Some(&saved_path), &editor, cx);
                             }
                             if let Some(Some(next)) = queued
                                 && owns_here
                                 && next.content_id() != saved
                             {
                                 this.saving.insert(id, None);
-                                return (true, Some(next), None);
+                                return (true, Some(next));
                             }
                         }
                         if active {
                             this.file = std::mem::take(&mut file);
                             cx.notify();
-                            (true, None, None)
+                            (true, None)
                         } else if let Some(tab) = this.tabs.iter_mut().find(|t| t.editor == editor)
                         {
                             tab.file = std::mem::take(&mut file);
+                            if saved_ok {
+                                tab.status = "已自动保存".into();
+                            } else if let Some(ref msg) = formatted_err {
+                                tab.status = msg.clone();
+                            }
                             cx.notify();
-                            (true, None, None)
+                            (true, None)
                         } else {
-                            let note = if saved_ok {
-                                Some("已自动保存".to_owned())
-                            } else {
-                                failed_msg
-                            };
-                            (false, None, note)
+                            (false, None)
                         }
                     });
                     match delivered {
-                        Ok((true, next, _)) => Ok(next),
-                        Ok((false, _, note)) => {
+                        Ok((true, next)) => next,
+                        Ok((false, _)) => {
+                            let note = if saved_ok {
+                                Some("已自动保存".to_owned())
+                            } else {
+                                formatted_err.clone()
+                            };
                             window_registry::WindowRegistry::deliver_autosave_file(
                                 cx,
                                 id,
                                 std::mem::take(&mut file),
                                 saved_ok,
                                 note,
+                                transient_err.then_some(saved),
                             );
-                            Ok(None)
+                            None
                         }
-                        Err(err) => {
-                            // Source window closed while auto-save ran; still deliver updated
-                            // FileSession to whichever window currently owns this editor.
+                        Err(_) => {
                             if saved_ok {
                                 editor.update(cx, |e, cx| {
                                     e.document.mark_saved(saved);
                                     cx.notify();
                                 });
                             }
+                            let note = if saved_ok {
+                                Some("已自动保存".to_owned())
+                            } else {
+                                formatted_err.clone()
+                            };
                             window_registry::WindowRegistry::deliver_autosave_file(
                                 cx,
                                 id,
                                 std::mem::take(&mut file),
                                 saved_ok,
-                                saved_ok.then(|| "已自动保存".to_owned()),
+                                note,
+                                transient_err.then_some(saved),
                             );
-                            Err(err)
+                            None
                         }
                     }
-                }) else {
+                });
+                let Some(next) = next_snap else {
                     break;
                 };
                 snap = next;

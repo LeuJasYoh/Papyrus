@@ -114,6 +114,7 @@ impl WindowRegistry {
         mut file: papyrus_vfs::FileSession,
         saved_ok: bool,
         status_note: Option<String>,
+        transient_retry_content_id: Option<u64>,
     ) {
         for (_, handle, _, _) in Self::mru_handles(cx) {
             let owned = handle
@@ -124,6 +125,17 @@ impl WindowRegistry {
             }
             let _ = handle.update(cx, |app, _, cx| {
                 app.saving.remove(&editor_id);
+                if let Some(content_id) = transient_retry_content_id {
+                    app.last_auto_attempt.insert(
+                        editor_id,
+                        crate::AutoSaveAttempt {
+                            content_id,
+                            retry_after: Some(
+                                std::time::Instant::now() + std::time::Duration::from_secs(4),
+                            ),
+                        },
+                    );
+                }
                 if saved_ok {
                     let is_dirty = app
                         .editor_by_id(editor_id)
@@ -146,12 +158,51 @@ impl WindowRegistry {
                     .iter_mut()
                     .find(|t| t.editor.entity_id() == editor_id)
                 {
+                    let tab_ed = tab.editor.clone();
+                    let saved_path = file.path().map(PathBuf::from);
                     tab.file = std::mem::take(&mut file);
                     if let Some(msg) = status_note.clone() {
                         tab.status = msg;
                     }
+                    if saved_ok && let Some(path) = saved_path {
+                        app.sync_editor_to_index(Some(&path), &tab_ed, cx);
+                    }
                 }
                 cx.notify();
+            });
+            return;
+        }
+    }
+
+    /// Reconcile an asynchronous crash-recovery draft write completion across windows
+    /// so migrating a dirty tab mid-backup never wedges or drops its draft metadata.
+    pub fn deliver_draft_write_result(
+        cx: &mut App,
+        editor_id: gpui::EntityId,
+        lease: &std::sync::Arc<crate::recovery::Lease>,
+        version: u64,
+        cooldown: std::time::Duration,
+        error: Option<String>,
+    ) {
+        for (_, handle, _, _) in Self::mru_handles(cx) {
+            let owned = handle
+                .read_with(cx, |app, _| app.owns_editor(editor_id))
+                .unwrap_or(false);
+            if !owned {
+                continue;
+            }
+            let _ = handle.update(cx, |app, _, cx| {
+                if app.recovery.apply_draft_write_result(
+                    editor_id,
+                    lease,
+                    version,
+                    cooldown,
+                    error.clone(),
+                    &mut app.status,
+                ) && error.is_some()
+                {
+                    cx.notify();
+                }
             });
             return;
         }
@@ -354,32 +405,42 @@ pub(crate) fn open_detached_tab_window(
     recording: std::rc::Rc<std::cell::Cell<bool>>,
     focus: bool,
     cx: &mut App,
-) -> Option<(WindowId, WindowHandle<Papyrus>, Option<isize>)> {
-    let mut payload = Some(payload);
-    let handle = cx
-        .open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(logical_bounds)),
-                focus,
-                show: true,
-                ..Default::default()
-            },
-            move |window, cx| {
-                let payload = payload.take().expect("detached tab payload consumed once");
-                cx.new(|cx| {
-                    Papyrus::new_detached_host(
-                        window, cx, payload, safe_mode, settings, history, recording,
-                    )
-                })
-            },
-        )
-        .ok()?;
+) -> Result<(WindowId, WindowHandle<Papyrus>, Option<isize>), Box<crate::workspace_ui::DetachedTab>>
+{
+    let slot = std::rc::Rc::new(std::cell::RefCell::new(Some(payload)));
+    let slot_for_open = slot.clone();
+    let opened = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(logical_bounds)),
+            focus,
+            show: true,
+            ..Default::default()
+        },
+        move |window, cx| {
+            let payload = slot_for_open
+                .borrow_mut()
+                .take()
+                .expect("detached tab payload consumed once");
+            cx.new(|cx| {
+                Papyrus::new_detached_host(
+                    window, cx, payload, safe_mode, settings, history, recording,
+                )
+            })
+        },
+    );
+    let Ok(handle) = opened else {
+        let returned = slot
+            .borrow_mut()
+            .take()
+            .expect("unconsumed payload returned for rollback");
+        return Err(Box::new(returned));
+    };
     let mut out_hwnd = None;
     let _ = handle.update(cx, |_, window, cx| {
         out_hwnd = native_hwnd(window);
         WindowRegistry::register(cx, handle, window, safe_mode);
     });
-    Some((handle.window_id(), handle, out_hwnd))
+    Ok((handle.window_id(), handle, out_hwnd))
 }
 
 pub(crate) fn open_standalone_window(

@@ -371,7 +371,7 @@ impl Papyrus {
         let is_md = classify_extension(&path).unwrap_or(true);
         let task = cx.background_executor().spawn(async move {
             let max_bytes = WorkspaceScanOptions::default().max_file_bytes;
-            let disk = if is_md {
+            if is_md {
                 std::fs::metadata(&path)
                     .ok()
                     .filter(|m| m.is_file() && m.len() <= max_bytes as u64)
@@ -381,26 +381,34 @@ impl Papyrus {
                     .ok()
                     .filter(|m| m.is_file())
                     .map(|_| String::new())
-            };
-            if let Ok(mut guard) = index.write() {
-                let fallback = disk.as_deref().map(|t| (t, is_md));
-                guard.release_live_buffer_metadata_only(&rel_path, fallback);
-                Some(guard.stats())
-            } else {
-                None
             }
         });
         cx.spawn(async move |view, cx| {
-            let stats = task.await;
-            let _ = view.update(cx, |this, cx| {
-                if this.workspace.generation == generation
-                    && let Some(stats) = stats
-                {
+            let disk = task.await;
+            cx.update(|cx| {
+                // Re-check on the UI thread before writing to the shared FolderIndex so
+                // a tab migrated into another window sharing this workspace is never
+                // overwritten by stale on-disk text.
+                if WorkspaceRegistry::has_dirty_owners(cx, &key, &rel_path) {
+                    return;
+                }
+                let stats = if let Ok(mut guard) = index.write() {
+                    let fallback = disk.as_deref().map(|t| (t, is_md));
+                    guard.release_live_buffer_metadata_only(&rel_path, fallback);
+                    Some(guard.stats())
+                } else {
+                    None
+                };
+                if let Some(stats) = stats {
                     if let Some(entry) = cx.default_global::<WorkspaceRegistry>().get_mut(&key) {
                         entry.stats = stats;
                     }
-                    this.workspace.stats = stats;
-                    cx.notify();
+                    let _ = view.update(cx, |this, cx| {
+                        if this.workspace.generation == generation {
+                            this.workspace.stats = stats;
+                            cx.notify();
+                        }
+                    });
                 }
             });
         })

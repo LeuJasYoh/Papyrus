@@ -154,8 +154,13 @@ impl Papyrus {
         self.workspace.synced_active_sig = None;
         self.sync_active_buffer_to_index(cx);
         self.refresh_outline(w, cx);
-        if self.file.path().is_some() || self.sidebar.visible || self.workspace.root.is_some() {
+        if !self.safe_mode
+            && (self.file.path().is_some() || self.sidebar.visible || self.workspace.root.is_some())
+        {
             self.start_watcher(w, cx);
+        }
+        if !TabDragController::is_dragging(cx) {
+            self.tab_scroll_handle.scroll_to_item(self.active_slot);
         }
         cx.notify();
     }
@@ -337,6 +342,24 @@ impl Papyrus {
         true
     }
 
+    pub(crate) fn editor_id_of_tab_id(&self, id: TabId) -> Option<gpui::EntityId> {
+        if self.vacated_for_drag {
+            return None;
+        }
+        if self.active_tab_id == id {
+            return Some(self.editor.entity_id());
+        }
+        self.tabs
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| t.editor.entity_id())
+    }
+
+    pub(crate) fn is_tab_saving(&self, id: TabId) -> bool {
+        self.editor_id_of_tab_id(id)
+            .is_some_and(|ed_id| self.saving.contains_key(&ed_id))
+    }
+
     /// Extract a tab (with its complete editing session, draft lease, and zoom)
     /// for atomic migration into another window.
     pub(crate) fn extract_tab_for_migration(
@@ -345,7 +368,7 @@ impl Papyrus {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<DetachedTab> {
-        if self.busy || self.vacated_for_drag {
+        if self.busy || self.vacated_for_drag || self.is_tab_saving(id) {
             return None;
         }
         let target_idx = self.index_of_tab_id(id)?;
@@ -405,7 +428,6 @@ impl Papyrus {
         let (tab_id, editor, file, status, last_active) = extracted;
         let editor_id = editor.entity_id();
         let zoom = editor.read(cx).zoom;
-        let was_dirty = editor.read(cx).document.is_dirty();
 
         // Detach old window GPU textures and window-scoped focus/activation subscriptions.
         editor.update(cx, |e, c| e.detach_from_window(w, c));
@@ -413,9 +435,8 @@ impl Papyrus {
         // Transfer draft lease & auto-save attempt state WITHOUT deleting the draft on disk.
         let live_draft = self.recovery.take_live_draft(editor_id);
         let last_auto_attempt = self.last_auto_attempt.remove(&editor_id);
-        self.saving.remove(&editor_id);
 
-        if was_dirty && let Some(path) = file.path().map(PathBuf::from) {
+        if let Some(path) = file.path().map(PathBuf::from) {
             self.release_closed_tab_overlay(editor_id, path, cx);
         }
 
@@ -453,7 +474,7 @@ impl Papyrus {
         } = payload;
         let editor_id = editor.entity_id();
         let subscriptions = Self::attach_editor_subscriptions(&editor, w, cx);
-        self.sync_editor_settings(&editor, cx);
+        self.sync_editor_settings_with_zoom(&editor, true, cx);
         editor.update(cx, |e, c| {
             e.zoom = zoom;
             e.install_snapshot(
@@ -583,10 +604,10 @@ impl Papyrus {
 
         // Determine if we can render the dragged tab as a top-layer floating overlay
         // inside `tab-bar-root` (above all sibling tabs so dragging right NEVER hides
-        // the dragged tab behind later flex children).
+        // the dragged tab behind later flex children). Uses the live cursor-locked
+        // `float_left_client` coordinate so slot swaps & edge auto-scroll never jump.
         let floating_drag: Option<(String, bool, f32, f32)> = drag_visual.and_then(|v| {
             let (_, _, label, dirty) = items.iter().find(|(_, id, _, _)| *id == v.dragged_tab)?;
-            let slot_rect = prev_layout.rect_of(v.dragged_tab)?;
             let bar_left = prev_layout.bar_bounds.map_or(0.0, |b| f32::from(b.left()));
             let strip_right = prev_layout
                 .scroll_bounds
@@ -594,10 +615,12 @@ impl Papyrus {
                 .map_or(f32::from(window.viewport_size().width) - 34.0, |b| {
                     f32::from(b.right())
                 });
-            let slot_w = f32::from(slot_rect.size.width).clamp(88.0, 220.0);
+            let slot_w = prev_layout
+                .rect_of(v.dragged_tab)
+                .map_or(v.tab_width, |r| f32::from(r.size.width))
+                .clamp(88.0, 220.0);
             let max_left = (strip_right - bar_left - slot_w).max(0.0);
-            let float_left =
-                (f32::from(slot_rect.left()) + v.visual_dx - bar_left).clamp(0.0, max_left);
+            let float_left = (v.float_left_client - bar_left).clamp(0.0, max_left);
             Some((label.clone(), *dirty, float_left, slot_w))
         });
 
@@ -732,7 +755,10 @@ impl Papyrus {
                 .on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(move |this, event: &gpui::MouseDownEvent, w, c| {
-                        let busy = this.busy || this.saving.contains_key(&this.editor.entity_id());
+                        let tab_saving = this.is_tab_saving(tab_id);
+                        let active_saving = this.saving.contains_key(&this.editor.entity_id());
+                        let busy =
+                            this.busy || tab_saving || (i != this.active_slot && active_saving);
                         let tab_count = this.tab_count();
                         let tab_rect = this.tab_bar_layout.borrow().rect_of(tab_id);
                         TabDragController::begin_press(
@@ -779,16 +805,13 @@ impl Papyrus {
                 .inset_0(),
             )
             .child(
+                // Non-scrolling viewport wrapper captures exact visible strip bounds
+                // (`scroll_bounds`) immune to `tab_scroll_handle`'s negative scroll offset.
                 div()
-                    .id("tabs")
                     .relative()
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .flex()
-                    .items_center()
-                    .overflow_x_scroll()
-                    .track_scroll(&self.tab_scroll_handle)
                     .child(
                         gpui::canvas(
                             move |bounds, _, _| {
@@ -799,7 +822,17 @@ impl Papyrus {
                         .absolute()
                         .inset_0(),
                     )
-                    .children(strip_children),
+                    .child(
+                        div()
+                            .id("tabs")
+                            .relative()
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .overflow_x_scroll()
+                            .track_scroll(&self.tab_scroll_handle)
+                            .children(strip_children),
+                    ),
             )
             .when_some(floating_drag, |d, (label, dirty, float_left, slot_w)| {
                 // Top-layer floating dragged tab rendered after the tab strip so it

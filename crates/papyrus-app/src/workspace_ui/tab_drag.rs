@@ -76,8 +76,12 @@ impl TabBarLayout {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TabBarDragVisual {
     pub dragged_tab: TabId,
-    /// Horizontal pixel delta from the dragged tab's current slot to pointer position.
-    pub visual_dx: f32,
+    /// Exact window-client logical X coordinate for the floating dragged tab's
+    /// left edge (`cursor_client_x - grab_in_tab_x`), locking the floating tab
+    /// 1:1 to the mouse cursor across slot swaps and edge auto-scrolling.
+    pub float_left_client: f32,
+    /// Measured logical width of the dragged tab (fallback on frame 0 of snap).
+    pub tab_width: f32,
     /// Logical insertion slot index (`0..=tab_count`) for drop indicator highlight.
     pub insert_slot: usize,
     /// True when the bar is actively hosting a cross-window snapped tab.
@@ -91,6 +95,7 @@ struct DragSession {
     origin_window: WindowId,
     origin_index: usize,
     origin_was_single_tab: bool,
+    origin_was_maximized: bool,
     origin_window_rect: Option<ScreenRect>,
     /// Pointer screen coordinate when left button pressed.
     press_screen: ScreenPoint,
@@ -107,6 +112,9 @@ struct DragSession {
     /// Whether `hidden_vacated_window` was created synthetically during this drag
     /// (vs being the user's original single-tab window).
     created_detached_window: Option<WindowId>,
+    /// True once Win32 `GetCapture()` has been observed on our drag host so we
+    /// reliably detect external capture loss (Alt+Tab, Win key, UAC) and cancel.
+    capture_observed: bool,
     /// Current phase of the drag.
     phase: DragPhase,
     /// If true, driven by unit tests without polling OS `GetAsyncKeyState`.
@@ -119,7 +127,7 @@ struct DragSession {
 enum DragPhase {
     PendingPress,
     InBar {
-        visual_dx: f32,
+        float_left_client: f32,
         insert_slot: usize,
         recently_snapped: bool,
     },
@@ -129,6 +137,7 @@ enum DragPhase {
 #[derive(Clone, Copy, Debug)]
 enum NativeOp {
     RestoreIfMaximized(isize),
+    Maximize(isize),
     MoveWindow {
         hwnd: isize,
         x: i32,
@@ -148,6 +157,7 @@ fn execute_native_ops(ops: &[NativeOp]) {
     for &op in ops {
         match op {
             NativeOp::RestoreIfMaximized(hwnd) => window_drag::restore_if_maximized(hwnd),
+            NativeOp::Maximize(hwnd) => window_drag::maximize_window(hwnd),
             NativeOp::MoveWindow {
                 hwnd,
                 x,
@@ -219,12 +229,13 @@ impl TabDragController {
         }
         match s.phase {
             DragPhase::InBar {
-                visual_dx,
+                float_left_client,
                 insert_slot,
                 ..
             } => Some(TabBarDragVisual {
                 dragged_tab: s.tab_id,
-                visual_dx,
+                float_left_client,
+                tab_width: s.tab_width,
                 insert_slot,
                 is_cross_window_target: s.current_window != s.origin_window,
             }),
@@ -240,6 +251,48 @@ impl TabDragController {
 
     pub fn has_pending_or_active(cx: &App) -> bool {
         cx.try_global::<Self>().is_some_and(|c| c.session.is_some())
+    }
+
+    fn has_pending_capture_op(cx: &App) -> bool {
+        cx.try_global::<Self>().is_some_and(|c| {
+            c.pending_native_ops
+                .iter()
+                .any(|op| matches!(op, NativeOp::SetCapture(_)))
+        })
+    }
+
+    fn check_capture_health(cx: &mut App) -> bool {
+        if Self::has_pending_capture_op(cx) {
+            return true;
+        }
+        let Some((is_active_drag, synthetic, already_observed)) = cx
+            .try_global::<Self>()
+            .and_then(|c| c.session.as_ref())
+            .map(|s| {
+                (
+                    !matches!(s.phase, DragPhase::PendingPress),
+                    s.synthetic_test,
+                    s.capture_observed,
+                )
+            })
+        else {
+            return false;
+        };
+        if !is_active_drag || synthetic {
+            return true;
+        }
+        if window_drag::get_mouse_capture().is_some() {
+            if !already_observed && let Some(s) = cx.default_global::<Self>().session.as_mut() {
+                s.capture_observed = true;
+            }
+            true
+        } else if already_observed {
+            log::debug!("tab_drag: OS mouse capture lost externally -> lossless cancel");
+            Self::cancel_active(cx);
+            false
+        } else {
+            true
+        }
     }
 
     /// Begin tracking a left-button press on a tab. Does not disturb normal clicks
@@ -260,8 +313,10 @@ impl TabDragController {
         cx: &mut App,
     ) {
         if Self::has_pending_or_active(cx) {
-            let ctrl = cx.default_global::<Self>();
-            ctrl.session = None;
+            // Finalize any lingering drag cleanly (releasing capture & vacated windows)
+            // via defer so we never re-borrow the active dispatch window.
+            cx.defer(Self::finish_active);
+            return;
         }
         if busy || tab_count == 0 {
             log::debug!("tab_drag: begin_press ignored busy={busy} tab_count={tab_count}");
@@ -310,6 +365,7 @@ impl TabDragController {
             origin_window: window_id,
             origin_index: tab_index,
             origin_was_single_tab: tab_count == 1,
+            origin_was_maximized: geom.is_some_and(|g| g.maximized),
             origin_window_rect: geom.map(|g| g.window_rect),
             press_screen,
             grab_in_tab_x: grab_x,
@@ -318,6 +374,7 @@ impl TabDragController {
             current_window: window_id,
             hidden_vacated_window: None,
             created_detached_window: None,
+            capture_observed: false,
             phase: DragPhase::PendingPress,
             synthetic_test: false,
             generation,
@@ -349,6 +406,9 @@ impl TabDragController {
                     if !window_drag::is_left_button_down() {
                         log::debug!("tab_drag: watchdog saw LBUTTON up -> finish_active");
                         Self::finish_active(cx);
+                        return (false, Self::take_native_ops(cx));
+                    }
+                    if !Self::check_capture_health(cx) {
                         return (false, Self::take_native_ops(cx));
                     }
                     if let Some(pt) = window_drag::cursor_screen_pos() {
@@ -425,6 +485,9 @@ impl TabDragController {
                 Self::finish_active(cx);
                 return;
             }
+            if !Self::check_capture_health(cx) {
+                return;
+            }
         }
         if let Some(pt) = window_drag::cursor_screen_pos() {
             Self::step_pointer_screen(pt, cx);
@@ -459,9 +522,17 @@ impl TabDragController {
         };
         match action {
             Some(0) => {
+                let hidden_to_close = {
+                    let ctrl = cx.default_global::<Self>();
+                    ctrl.session
+                        .take()
+                        .and_then(|s| s.hidden_vacated_window)
+                        .filter(|w| *w != closed_id)
+                };
                 Self::queue_native_op(cx, NativeOp::ReleaseCapture);
-                let ctrl = cx.default_global::<Self>();
-                ctrl.session = None;
+                if let Some(vacated) = hidden_to_close {
+                    cx.defer(move |cx| close_vacated_window_safely(vacated, cx));
+                }
             }
             Some(1) => {
                 let ctrl = cx.default_global::<Self>();
@@ -507,6 +578,12 @@ impl TabDragController {
                 };
                 let (tab_count, current_idx) = handle
                     .update(cx, |app, w, cx| {
+                        // Dismiss any active OS IME composition cleanly before dragging
+                        // so floating candidate windows never linger at stale coordinates.
+                        app.editor.update(cx, |e, c| e.cancel_ime(w, c));
+                        if app.busy || app.is_tab_saving(snapshot.tab_id) {
+                            return (0, None);
+                        }
                         let idx = app.index_of_tab_id(snapshot.tab_id);
                         if let Some(i) = idx {
                             app.select_tab_by_index(i, w, cx);
@@ -535,10 +612,15 @@ impl TabDragController {
                     if let Some(h) = hwnd {
                         Self::queue_native_op(cx, NativeOp::SetCapture(h));
                     }
+                    let init_float_left = hwnd
+                        .and_then(window_drag::window_geometry)
+                        .map_or(0.0, |g| {
+                            g.screen_to_client_logical(cursor).0 - snapshot.grab_in_tab_x
+                        });
                     let ctrl = cx.default_global::<Self>();
                     if let Some(s) = ctrl.session.as_mut() {
                         s.phase = DragPhase::InBar {
-                            visual_dx: 0.0,
+                            float_left_client: init_float_left,
                             insert_slot: idx,
                             recently_snapped: false,
                         };
@@ -630,26 +712,25 @@ impl TabDragController {
             }
         }
 
-        // Edge auto-scroll when the horizontal tab strip overflows.
+        // Edge auto-scroll when the horizontal tab strip overflows, strictly clamped
+        // to `[-max_offset.x, 0.0]` so the strip never scrolls past the last tab.
         if let Some((scroll_left, scroll_right)) = scroll_rect {
             let delta = compute_edge_autoscroll_delta(scroll_left, scroll_right, cx_log);
             if delta.abs() > 0.1 {
                 let _ = handle.update(cx, |app, _, cx| {
                     let cur = app.tab_scroll_handle.offset();
-                    let next_x = (f32::from(cur.x) + delta).min(0.0);
-                    app.tab_scroll_handle.set_offset(point(px(next_x), cur.y));
-                    cx.notify();
+                    let max_scroll = f32::from(app.tab_scroll_handle.max_offset().x).max(0.0);
+                    let next_x = (f32::from(cur.x) + delta).clamp(-max_scroll, 0.0);
+                    if (next_x - f32::from(cur.x)).abs() > 0.05 {
+                        app.tab_scroll_handle.set_offset(point(px(next_x), cur.y));
+                        cx.notify();
+                    }
                 });
             }
         }
 
-        // Compute visual drag offset & hysteresis-protected reorder slot.
-        let current_tab_left = tab_spans
-            .iter()
-            .find(|(id, _, _)| *id == s.tab_id)
-            .map_or(cx_log - s.grab_in_tab_x, |(_, left, _)| *left);
+        // Compute cursor-locked floating position & hysteresis-protected reorder slot.
         let dragged_left_x = cx_log - s.grab_in_tab_x;
-        let visual_dx = dragged_left_x - current_tab_left;
         let dragged_center_x = dragged_left_x + s.tab_width * 0.5;
 
         let target_idx = compute_reorder_target_index(
@@ -659,7 +740,7 @@ impl TabDragController {
             REORDER_HYSTERESIS_RATIO,
         );
 
-        let (final_idx, adjusted_visual_dx) = if target_idx != current_idx {
+        let final_idx = if target_idx != current_idx {
             let moved = handle
                 .update(cx, |app, _, cx| {
                     app.reorder_tab(current_idx, target_idx, cx)
@@ -668,22 +749,15 @@ impl TabDragController {
             log::debug!(
                 "tab_drag: reorder {current_idx} -> {target_idx} moved={moved} cx_log={cx_log:.1}"
             );
-            if moved {
-                let target_slot_left = tab_spans
-                    .get(target_idx)
-                    .map_or(current_tab_left, |(_, left, _)| *left);
-                (target_idx, dragged_left_x - target_slot_left)
-            } else {
-                (current_idx, visual_dx)
-            }
+            if moved { target_idx } else { current_idx }
         } else {
-            (current_idx, visual_dx)
+            current_idx
         };
 
         let ctrl = cx.default_global::<Self>();
         if let Some(sess) = ctrl.session.as_mut() {
             sess.phase = DragPhase::InBar {
-                visual_dx: adjusted_visual_dx,
+                float_left_client: dragged_left_x,
                 insert_slot: final_idx,
                 recently_snapped: effective_recently_snapped,
             };
@@ -738,6 +812,7 @@ impl TabDragController {
             if let Some(sess) = ctrl.session.as_mut() {
                 sess.current_window = reuse_win;
                 sess.hidden_vacated_window = None;
+                sess.capture_observed = false;
                 sess.phase = DragPhase::DraggingWindow;
             }
             let _ = src_handle.update(cx, |_, _, cx| cx.notify());
@@ -747,15 +822,17 @@ impl TabDragController {
         // First-time tear-off from a multi-tab window: extract DetachedTab and spawn a new window.
         let src_meta = src_handle
             .update(cx, |app, window, cx| {
-                if app.busy || app.tab_count() <= 1 {
+                if app.busy || app.tab_count() <= 1 || app.is_tab_saving(s.tab_id) {
                     return None;
                 }
+                let orig_idx = app.index_of_tab_id(s.tab_id)?;
                 let vp = window.viewport_size();
                 let w = f32::from(vp.width).clamp(760.0, 1280.0);
                 let h = f32::from(vp.height).clamp(520.0, 860.0);
                 let payload = app.extract_tab_for_migration(s.tab_id, window, cx)?;
                 Some((
                     payload,
+                    orig_idx,
                     size(px(w), px(h)),
                     app.safe_mode,
                     app.settings.clone(),
@@ -766,7 +843,8 @@ impl TabDragController {
             .ok()
             .flatten();
 
-        let Some((payload, win_size, safe_mode, settings, history, recording)) = src_meta else {
+        let Some((payload, orig_idx, win_size, safe_mode, settings, history, recording)) = src_meta
+        else {
             return false;
         };
 
@@ -777,8 +855,8 @@ impl TabDragController {
         let init_y = (cursor.y as f32 / src_scale) - DETACHED_FIRST_TAB_ORIGIN_Y - s.grab_in_tab_y;
         let logical_bounds = Bounds::new(point(px(init_x), px(init_y)), win_size);
 
-        let Some((new_win_id, new_handle, new_hwnd)) =
-            crate::window_registry::open_detached_tab_window(
+        let (new_win_id, new_handle, new_hwnd) =
+            match crate::window_registry::open_detached_tab_window(
                 payload,
                 logical_bounds,
                 safe_mode,
@@ -787,10 +865,16 @@ impl TabDragController {
                 recording,
                 false,
                 cx,
-            )
-        else {
-            return false;
-        };
+            ) {
+                Ok(opened) => opened,
+                Err(returned_payload) => {
+                    // Lossless rollback: restore the extracted tab right back into `src_win`.
+                    let _ = src_handle.update(cx, |app, window, cx| {
+                        app.insert_migrated_tab(*returned_payload, orig_idx, window, cx);
+                    });
+                    return false;
+                }
+            };
 
         if let Some(h) = new_hwnd {
             if let Some((fx, fy)) =
@@ -813,6 +897,7 @@ impl TabDragController {
         if let Some(sess) = ctrl.session.as_mut() {
             sess.current_window = new_win_id;
             sess.created_detached_window = Some(new_win_id);
+            sess.capture_observed = false;
             sess.phase = DragPhase::DraggingWindow;
         }
         let _ = src_handle.update(cx, |_, _, cx| cx.notify());
@@ -840,8 +925,9 @@ impl TabDragController {
         ) && transfer_tab_between_windows(drag_win, target_win, s.tab_id, insert_slot, cx)
             .is_ok()
         {
-            // Hide the now-vacated single-tab window instead of immediately destroying it
-            // so repeated detach or Esc rollback remains instant and lossless.
+            // Transfer capture to `target_hwnd` BEFORE hiding `drag_hwnd` so Win32
+            // never experiences a transient `GetCapture() == NULL` window gap.
+            Self::queue_native_op(cx, NativeOp::SetCapture(target_hwnd));
             Self::queue_native_op(
                 cx,
                 NativeOp::SetVisible {
@@ -849,14 +935,17 @@ impl TabDragController {
                     visible: false,
                 },
             );
-            Self::queue_native_op(cx, NativeOp::SetCapture(target_hwnd));
 
+            let init_float_left = window_drag::window_geometry(target_hwnd).map_or(0.0, |g| {
+                g.screen_to_client_logical(cursor).0 - s.grab_in_tab_x
+            });
             let ctrl = cx.default_global::<Self>();
             if let Some(sess) = ctrl.session.as_mut() {
                 sess.current_window = target_win;
                 sess.hidden_vacated_window = Some(drag_win);
+                sess.capture_observed = false;
                 sess.phase = DragPhase::InBar {
-                    visual_dx: 0.0,
+                    float_left_client: init_float_left,
                     insert_slot,
                     recently_snapped: true,
                 };
@@ -966,18 +1055,21 @@ impl TabDragController {
                 });
             }
             if s.origin_was_single_tab
-                && let Some(orig_rect) = s.origin_window_rect
                 && let Some(hwnd) = WindowRegistry::hwnd_for(cx, s.origin_window)
             {
-                Self::queue_native_op(
-                    cx,
-                    NativeOp::MoveWindow {
-                        hwnd,
-                        x: orig_rect.left,
-                        y: orig_rect.top,
-                        raise_top: true,
-                    },
-                );
+                if s.origin_was_maximized {
+                    Self::queue_native_op(cx, NativeOp::Maximize(hwnd));
+                } else if let Some(orig_rect) = s.origin_window_rect {
+                    Self::queue_native_op(
+                        cx,
+                        NativeOp::MoveWindow {
+                            hwnd,
+                            x: orig_rect.left,
+                            y: orig_rect.top,
+                            raise_top: true,
+                        },
+                    );
+                }
             }
             if let Some(extra) = s.created_detached_window
                 && extra != s.origin_window
@@ -999,19 +1091,6 @@ impl TabDragController {
             .is_ok()
         {
             if let Some(origin_hwnd) = WindowRegistry::hwnd_for(cx, s.origin_window) {
-                if s.origin_was_single_tab
-                    && let Some(orig_rect) = s.origin_window_rect
-                {
-                    Self::queue_native_op(
-                        cx,
-                        NativeOp::MoveWindow {
-                            hwnd: origin_hwnd,
-                            x: orig_rect.left,
-                            y: orig_rect.top,
-                            raise_top: true,
-                        },
-                    );
-                }
                 Self::queue_native_op(
                     cx,
                     NativeOp::SetVisible {
@@ -1019,6 +1098,21 @@ impl TabDragController {
                         visible: true,
                     },
                 );
+                if s.origin_was_single_tab {
+                    if s.origin_was_maximized {
+                        Self::queue_native_op(cx, NativeOp::Maximize(origin_hwnd));
+                    } else if let Some(orig_rect) = s.origin_window_rect {
+                        Self::queue_native_op(
+                            cx,
+                            NativeOp::MoveWindow {
+                                hwnd: origin_hwnd,
+                                x: orig_rect.left,
+                                y: orig_rect.top,
+                                raise_top: true,
+                            },
+                        );
+                    }
+                }
                 if !s.synthetic_test {
                     Self::queue_native_op(cx, NativeOp::ActivateHwnd(origin_hwnd));
                 }
@@ -1044,7 +1138,27 @@ impl TabDragController {
             return;
         }
 
-        // Origin window no longer exists: keep the tab safely alive in its current window.
+        // Origin window no longer exists: keep the tab safely alive in its current window
+        // and clean up any hidden vacated window so no zombie hidden window leaks.
+        let cur_owns_tab = WindowRegistry::handle_for(cx, s.current_window)
+            .and_then(|h| {
+                h.read_with(cx, |app, _| app.index_of_tab_id(s.tab_id).is_some())
+                    .ok()
+            })
+            .unwrap_or(false);
+        if cur_owns_tab {
+            if let Some(vacated) = s.hidden_vacated_window
+                && vacated != s.current_window
+            {
+                close_vacated_window_safely(vacated, cx);
+            }
+            if let Some(extra) = s.created_detached_window
+                && extra != s.current_window
+                && Some(extra) != s.hidden_vacated_window
+            {
+                close_vacated_window_safely(extra, cx);
+            }
+        }
         if let Some(cur_handle) = WindowRegistry::handle_for(cx, s.current_window) {
             let hwnd = WindowRegistry::hwnd_for(cx, s.current_window);
             let _ = cur_handle.update(cx, |_, _, cx| {
@@ -1096,8 +1210,8 @@ pub(crate) fn transfer_tab_between_windows(
     // Stage 1: Prepare & verify source/destination eligibility before mutating either window.
     let src_path = src_handle
         .read_with(cx, |app, _| {
-            if app.busy {
-                return Err("source window busy");
+            if app.busy || app.is_tab_saving(tab_id) {
+                return Err("source window or tab busy");
             }
             if app.index_of_tab_id(tab_id).is_none() {
                 return Err("tab not found in source window");

@@ -475,7 +475,7 @@ impl Papyrus {
             pending_close_after_save: None,
         };
         let ed = this.editor.clone();
-        this.sync_editor_settings(&ed, cx);
+        this.sync_editor_settings_with_zoom(&ed, true, cx);
         this.editor.update(cx, |e, c| {
             e.zoom = zoom;
             e.install_snapshot(
@@ -2632,6 +2632,384 @@ mod cli_tests {
             .unwrap();
         cx.update(|cx| {
             assert_eq!(workspace_ui::WorkspaceRegistry::workspace_count(cx), 0);
+        });
+    }
+
+    #[gpui::test]
+    fn tab_reorder_and_cross_window_migration_preserves_full_editing_session(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::EntityInputHandler;
+        let dir = tempfile::tempdir().unwrap();
+        let file_a = dir.path().join("alpha.md");
+        let file_b = dir.path().join("beta.md");
+        let disk_body_a =
+            "# Alpha 标题\r\n\r\n第一段磁盘原文。\r\n\r\n第二段用于验证滚动与选区。\r\n";
+        std::fs::write(&file_a, disk_body_a).unwrap();
+        std::fs::write(&file_b, "# Beta\n\nSecond document.\n").unwrap();
+
+        let win1 = cx.open_window(size(px(1024.), px(720.)), |w, cx| {
+            Papyrus::new(w, cx, None, true)
+        });
+        let win2 = cx.open_window(size(px(1024.), px(720.)), |w, cx| {
+            Papyrus::new(w, cx, None, true)
+        });
+        win1.update(cx, |app, w, cx| {
+            window_registry::WindowRegistry::register(cx, win1, w, true);
+            app.open_folder_workspace(dir.path().to_path_buf(), w, cx);
+            let loaded_a = papyrus_vfs::load(&file_a).unwrap();
+            app.install(loaded_a, w, cx);
+            app.new_tab(w, cx);
+            let loaded_b = papyrus_vfs::load(&file_b).unwrap();
+            app.install(loaded_b, w, cx);
+            app.select_tab_by_index(0, w, cx);
+        })
+        .unwrap();
+        win2.update(cx, |app, w, cx| {
+            window_registry::WindowRegistry::register(cx, win2, w, true);
+            app.open_folder_workspace(dir.path().to_path_buf(), w, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // Mutate Alpha in win1: unsaved edits (with undo history), custom zoom (different from win2),
+        // non-empty selection, scroll offset, and live dirty overlay in shared FolderIndex.
+        let tab_a_id = win1
+            .update(cx, |app, w, cx| {
+                let id = app.active_tab_id;
+                app.apply_zoom(ViewZoom::reset().zoom_in().zoom_in(), w, cx);
+                app.editor.update(cx, |e, c| {
+                    let end = e.document.len();
+                    e.reveal(end..end, w, c);
+                    e.replace_text_in_range(None, "\r\n未保存段落A", w, c);
+                    // Force a separate undo group via another edit at a new position.
+                    e.reveal(0..0, w, c);
+                    e.replace_text_in_range(None, "PREFIX ", w, c);
+                    // Establish a non-empty selection and non-zero scroll anchor.
+                    e.reveal(10..26, w, c);
+                    e.align_viewport(48.0, c);
+                });
+                app.workspace.synced_active_sig = None;
+                app.sync_active_buffer_to_index(cx);
+
+                // Reorder Alpha from slot 0 -> slot 1 -> slot 0 cleanly inside win1.
+                assert!(app.reorder_tab(0, 1, cx));
+                assert_eq!(app.index_of_tab_id(id), Some(1));
+                assert!(app.reorder_tab(1, 0, cx));
+                assert_eq!(app.index_of_tab_id(id), Some(0));
+                id
+            })
+            .unwrap();
+        // Flush a frame in win1 so `align_viewport` resolves into a concrete non-zero scroll anchor.
+        cx.run_until_parked();
+
+        let (
+            expected_ver,
+            expected_cid,
+            expected_sel,
+            expected_scroll,
+            expected_zoom,
+            expected_text,
+        ) = win1
+            .update(cx, |app, _, cx| {
+                let e = app.editor.read(cx);
+                let text = e.document.read(0..e.document.len()).unwrap();
+                assert!(e.document.is_dirty());
+                assert!(e.document.can_undo());
+                assert_eq!(e.preferred_newline, "\r\n");
+                assert_ne!(
+                    e.scroll_anchor(),
+                    (0, 0.0),
+                    "pre-migration scroll anchor must be non-zero"
+                );
+                (
+                    e.document.version(),
+                    e.document.content_id(),
+                    e.selection_offsets(),
+                    e.scroll_anchor(),
+                    e.zoom,
+                    text,
+                )
+            })
+            .unwrap();
+
+        // Confirm win2 has a different baseline zoom (100%) before migration.
+        win2.update(cx, |app, _, _| {
+            assert_eq!(app.zoom, ViewZoom::reset());
+            assert_ne!(app.zoom, expected_zoom);
+        })
+        .unwrap();
+
+        // Migrate Alpha from win1 -> win2 at slot 0.
+        cx.update(|cx| {
+            workspace_ui::tab_drag::transfer_tab_between_windows(
+                win1.window_id(),
+                win2.window_id(),
+                tab_a_id,
+                0,
+                cx,
+            )
+            .expect("cross-window tab transfer must succeed");
+        });
+        // Drain async tasks (including win1's `release_closed_tab_overlay` background check)
+        // to prove stale on-disk text NEVER overwrites win2's live dirty overlay.
+        cx.run_until_parked();
+
+        // Verify win1 no longer owns Alpha and keeps Beta intact.
+        win1.update(cx, |app, _, _| {
+            assert_eq!(app.tab_count(), 1);
+            assert!(app.index_of_tab_id(tab_a_id).is_none());
+            assert!(!app.has_open_path(&file_a));
+            assert!(app.has_open_path(&file_b));
+        })
+        .unwrap();
+
+        // Verify win2 received the exact live editing session without state loss.
+        win2.update(cx, |app, w, cx| {
+            assert_eq!(app.index_of_tab_id(tab_a_id), Some(0));
+            assert!(app.has_open_path(&file_a));
+            assert_eq!(app.zoom, expected_zoom);
+            let e = app.editor.read(cx);
+            assert_eq!(e.document.read(0..e.document.len()).unwrap(), expected_text);
+            assert!(e.document.is_dirty());
+            assert_eq!(e.document.version(), expected_ver);
+            assert_eq!(e.document.content_id(), expected_cid);
+            assert_eq!(e.selection_offsets(), expected_sel);
+            assert_eq!(e.scroll_anchor(), expected_scroll);
+            assert_eq!(e.zoom, expected_zoom);
+            assert_eq!(e.preferred_newline, "\r\n");
+            assert!(e.document.can_undo());
+
+            // Shared workspace FolderIndex must still serve the unsaved dirty overlay text.
+            {
+                let cancel = AtomicBool::new(false);
+                let guard = app.workspace.index.read().unwrap();
+                let hits = guard
+                    .full_text_search("未保存段落A", 10, 5, &cancel)
+                    .unwrap_or_default();
+                assert!(
+                    !hits.is_empty(),
+                    "dirty overlay must remain intact in shared FolderIndex after cross-window migration"
+                );
+            }
+
+            // Dispatch Undo in the destination window; GPUI delivers actions after update flush.
+            w.dispatch_action(Box::new(papyrus_editor::Undo), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        win2.update(cx, |app, w, cx| {
+            let after_undo = app
+                .editor
+                .read(cx)
+                .document
+                .read(0..app.editor.read(cx).document.len())
+                .unwrap();
+            assert_ne!(after_undo, expected_text);
+            assert!(!after_undo.starts_with("PREFIX "));
+            w.dispatch_action(Box::new(papyrus_editor::Redo), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        win2.update(cx, |app, _, cx| {
+            let after_redo = app
+                .editor
+                .read(cx)
+                .document
+                .read(0..app.editor.read(cx).document.len())
+                .unwrap();
+            assert_eq!(after_redo, expected_text);
+        })
+        .unwrap();
+
+        // Duplicate transfer / duplicate file open prevention.
+        win1.update(cx, |app, w, cx| {
+            app.open_path(file_a.clone(), w, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        win1.update(cx, |app, _, _| {
+            assert!(
+                !app.has_open_path(&file_a),
+                "opening migrated file in win1 must route to win2 instead of duplicating"
+            );
+        })
+        .unwrap();
+
+        win1.update(cx, |app, _, cx| app.detach_workspace(cx))
+            .unwrap();
+        win2.update(cx, |app, _, cx| app.detach_workspace(cx))
+            .unwrap();
+        cx.update(|cx| {
+            window_registry::WindowRegistry::unregister(cx, win1.window_id());
+            window_registry::WindowRegistry::unregister(cx, win2.window_id());
+        });
+    }
+
+    #[gpui::test]
+    fn tab_migration_guards_busy_saving_and_preserves_vacated_rollback(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::EntityInputHandler;
+        let win_a = cx.open_window(size(px(900.), px(640.)), |w, cx| {
+            Papyrus::new(w, cx, None, true)
+        });
+        let win_b = cx.open_window(size(px(900.), px(640.)), |w, cx| {
+            Papyrus::new(w, cx, None, true)
+        });
+        let tab_a_id = win_a
+            .update(cx, |app, w, cx| {
+                window_registry::WindowRegistry::register(cx, win_a, w, true);
+                app.editor.update(cx, |e, c| {
+                    e.replace_text_in_range(None, "单标签未保存重要内容", w, c);
+                });
+                app.active_tab_id
+            })
+            .unwrap();
+        win_b
+            .update(cx, |app, w, cx| {
+                window_registry::WindowRegistry::register(cx, win_b, w, true);
+                app.editor.update(cx, |e, c| {
+                    e.replace_text_in_range(None, "目标窗口原有内容", w, c);
+                });
+            })
+            .unwrap();
+
+        // 1. Busy destination window must reject transfer with zero source mutation.
+        win_b.update(cx, |app, _, _| app.busy = true).unwrap();
+        cx.update(|cx| {
+            assert!(
+                workspace_ui::tab_drag::transfer_tab_between_windows(
+                    win_a.window_id(),
+                    win_b.window_id(),
+                    tab_a_id,
+                    0,
+                    cx,
+                )
+                .is_err()
+            );
+        });
+        win_a
+            .update(cx, |app, _, cx| {
+                assert!(!app.vacated_for_drag);
+                assert_eq!(app.index_of_tab_id(tab_a_id), Some(0));
+                assert_eq!(
+                    app.editor
+                        .read(cx)
+                        .document
+                        .read(0..app.editor.read(cx).document.len())
+                        .unwrap(),
+                    "单标签未保存重要内容"
+                );
+            })
+            .unwrap();
+        win_b.update(cx, |app, _, _| app.busy = false).unwrap();
+
+        // 2. Active in-flight auto-save on source tab must block migration safely.
+        let ed_a_id = win_a
+            .update(cx, |app, _, _| {
+                let id = app.editor.entity_id();
+                app.saving.insert(id, None);
+                id
+            })
+            .unwrap();
+        cx.update(|cx| {
+            assert!(
+                workspace_ui::tab_drag::transfer_tab_between_windows(
+                    win_a.window_id(),
+                    win_b.window_id(),
+                    tab_a_id,
+                    0,
+                    cx,
+                )
+                .is_err()
+            );
+        });
+        win_a
+            .update(cx, |app, _, _| {
+                app.saving.remove(&ed_a_id);
+                assert!(!app.vacated_for_drag);
+            })
+            .unwrap();
+
+        // 3. Single-tab migration marks source `vacated_for_drag` without losing data,
+        // and migrating back (Esc rollback) restores source intact.
+        cx.update(|cx| {
+            workspace_ui::tab_drag::transfer_tab_between_windows(
+                win_a.window_id(),
+                win_b.window_id(),
+                tab_a_id,
+                1,
+                cx,
+            )
+            .expect("single-tab transfer into win_b");
+        });
+        win_a
+            .update(cx, |app, _, _| {
+                assert!(app.vacated_for_drag);
+                assert_eq!(app.tab_count(), 0);
+            })
+            .unwrap();
+        win_b
+            .update(cx, |app, _, cx| {
+                assert_eq!(app.tab_count(), 2);
+                assert_eq!(app.index_of_tab_id(tab_a_id), Some(1));
+                assert_eq!(
+                    app.editor
+                        .read(cx)
+                        .document
+                        .read(0..app.editor.read(cx).document.len())
+                        .unwrap(),
+                    "单标签未保存重要内容"
+                );
+            })
+            .unwrap();
+
+        // Rollback back into vacated single-tab win_a.
+        cx.update(|cx| {
+            workspace_ui::tab_drag::transfer_tab_between_windows(
+                win_b.window_id(),
+                win_a.window_id(),
+                tab_a_id,
+                0,
+                cx,
+            )
+            .expect("rollback into vacated win_a");
+        });
+        win_a
+            .update(cx, |app, _, cx| {
+                assert!(!app.vacated_for_drag);
+                assert_eq!(app.tab_count(), 1);
+                assert_eq!(app.index_of_tab_id(tab_a_id), Some(0));
+                assert_eq!(
+                    app.editor
+                        .read(cx)
+                        .document
+                        .read(0..app.editor.read(cx).document.len())
+                        .unwrap(),
+                    "单标签未保存重要内容"
+                );
+            })
+            .unwrap();
+        win_b
+            .update(cx, |app, _, cx| {
+                assert_eq!(app.tab_count(), 1);
+                assert_eq!(
+                    app.editor
+                        .read(cx)
+                        .document
+                        .read(0..app.editor.read(cx).document.len())
+                        .unwrap(),
+                    "目标窗口原有内容"
+                );
+            })
+            .unwrap();
+
+        cx.update(|cx| {
+            window_registry::WindowRegistry::unregister(cx, win_a.window_id());
+            window_registry::WindowRegistry::unregister(cx, win_b.window_id());
         });
     }
 }

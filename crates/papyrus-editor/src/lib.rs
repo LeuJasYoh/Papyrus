@@ -509,6 +509,15 @@ impl Editor {
             cx.notify();
         }
     }
+    /// Cancel any active IME composition without modifying document text,
+    /// selection, or undo history, and dismiss the OS IME candidate window.
+    pub fn cancel_ime(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composition.is_some() {
+            self.cancel();
+            papyrus_platform::cancel_active_ime_composition();
+            self.changed(window, cx);
+        }
+    }
     /// Detach window-scoped GPUI subscriptions and GPU textures before moving
     /// this `Editor` entity into a different `Window`, while preserving the
     /// complete editing session (unsaved document, undo/redo history, caret,

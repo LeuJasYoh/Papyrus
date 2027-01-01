@@ -119,8 +119,8 @@ mod imp {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GWL_EXSTYLE, GetClientRect, GetCursorPos, GetWindowLongW, GetWindowRect,
         GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindowVisible, IsZoomed, SW_HIDE,
-        SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
-        ShowWindow, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+        SW_MAXIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+        SetWindowPos, ShowWindow, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     };
 
     const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
@@ -307,6 +307,20 @@ mod imp {
         }
     }
 
+    pub fn maximize_window(hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        let raw = hwnd as HWND;
+        if !is_own_process_window(raw) {
+            return;
+        }
+        // SAFETY: `raw` is a non-null HWND verified to belong to the current process.
+        unsafe {
+            let _ = ShowWindow(raw, SW_MAXIMIZE);
+        }
+    }
+
     pub fn set_window_visible(hwnd: isize, visible: bool) {
         if hwnd == 0 {
             return;
@@ -474,6 +488,8 @@ mod imp {
 
     pub fn restore_if_maximized(_hwnd: isize) {}
 
+    pub fn maximize_window(_hwnd: isize) {}
+
     pub fn set_window_visible(_hwnd: isize, _visible: bool) {}
 
     pub fn topmost_candidate_at_point(
@@ -523,6 +539,10 @@ pub fn move_window_screen(hwnd: isize, x: i32, y: i32, raise_top: bool) {
 
 pub fn restore_if_maximized(hwnd: isize) {
     imp::restore_if_maximized(hwnd);
+}
+
+pub fn maximize_window(hwnd: isize) {
+    imp::maximize_window(hwnd);
 }
 
 pub fn set_window_visible(hwnd: isize, visible: bool) {

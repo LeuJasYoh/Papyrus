@@ -317,6 +317,13 @@ impl WorkspaceRegistry {
         }
     }
 
+    pub fn has_dirty_owners(cx: &App, key: &str, rel_path: &str) -> bool {
+        cx.try_global::<Self>()
+            .and_then(|r| r.workspaces.get(key))
+            .and_then(|w| w.dirty_owners.get(rel_path))
+            .is_some_and(|owners| !owners.is_empty())
+    }
+
     #[cfg(test)]
     pub fn workspace_count(cx: &App) -> usize {
         cx.try_global::<Self>().map_or(0, |r| r.workspaces.len())

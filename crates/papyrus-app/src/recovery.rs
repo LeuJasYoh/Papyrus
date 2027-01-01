@@ -15,11 +15,12 @@ const LARGE_MIN_BACKUP_INTERVAL: Duration = Duration::from_secs(15);
 const LARGE_MAX_BACKUP_INTERVAL: Duration = Duration::from_secs(60);
 const ORPHAN_TEMP_MIN_AGE: Duration = Duration::from_secs(2);
 
-struct Lease {
+pub(crate) struct Lease {
     store: Arc<DraftStore>,
     id: String,
     lock: Mutex<Option<std::fs::File>>,
     remove: AtomicBool,
+    in_flight: AtomicBool,
 }
 
 impl Lease {
@@ -64,8 +65,32 @@ impl Drop for Lease {
 pub(super) struct LiveDraft {
     lease: Arc<Lease>,
     last_content_id: Option<u64>,
-    in_flight: bool,
     next_allowed_at: Option<Instant>,
+}
+
+impl Recovery {
+    pub(super) fn apply_draft_write_result(
+        &mut self,
+        id: gpui::EntityId,
+        lease: &Arc<Lease>,
+        version: u64,
+        cooldown: Duration,
+        error: Option<String>,
+        status: &mut String,
+    ) -> bool {
+        let Some(entry) = self.live.get_mut(&id) else {
+            return false;
+        };
+        if !Arc::ptr_eq(&entry.lease, lease) {
+            return false;
+        }
+        entry.next_allowed_at = Some(Instant::now() + cooldown);
+        match error {
+            None => entry.last_content_id = Some(version),
+            Some(err) => *status = format!("草稿备份失败 · {err}"),
+        }
+        true
+    }
 }
 
 #[derive(Default)]
@@ -152,7 +177,9 @@ impl Papyrus {
                             startup = false;
                             this.review(w, cx, true);
                         }
-                        this.auto_save(false, w, cx);
+                        if !workspace_ui::tab_drag::TabDragController::is_dragging(cx) {
+                            this.auto_save(false, w, cx);
+                        }
                         let now = Instant::now();
                         let mut jobs = vec![];
                         for editor in
@@ -178,19 +205,20 @@ impl Papyrus {
                                     id: new_id(),
                                     lock: Mutex::new(None),
                                     remove: AtomicBool::new(false),
+                                    in_flight: AtomicBool::new(false),
                                 }),
                                 last_content_id: None,
-                                in_flight: false,
                                 next_allowed_at: None,
                             });
-                            if entry.in_flight {
+                            if entry.lease.in_flight.load(Ordering::Acquire) {
                                 continue;
                             }
                             if entry.next_allowed_at.is_some_and(|allowed| now < allowed) {
                                 continue;
                             }
-                            if entry.last_content_id != Some(e.document.content_id()) {
-                                entry.in_flight = true;
+                            if entry.last_content_id != Some(e.document.content_id())
+                                && !entry.lease.in_flight.swap(true, Ordering::AcqRel)
+                            {
                                 jobs.push((
                                     id,
                                     entry.lease.clone(),
@@ -205,53 +233,49 @@ impl Papyrus {
                     break;
                 };
                 // Spawn each tab's streaming backup independently so a large disk-backed
-                // tab never delays 2-second backups of smaller tabs.
+                // tab never delays 2-second backups of smaller tabs. Deliver completion on
+                // an app-scoped task so closing or migrating out of the source window never
+                // wedges `in_flight` or drops `last_content_id`.
                 for (id, lease, snap, path) in jobs {
                     let version = snap.content_id();
                     let doc_bytes = snap.len();
                     let worker = lease.clone();
-                    let view = view.clone();
                     let bg = cx.background_executor().clone();
-                    cx.spawn(async move |cx| {
-                        let started = Instant::now();
-                        let result = bg
-                            .spawn(async move {
-                                if !worker.claim()? {
-                                    return Err(io::Error::other("草稿正在使用"));
-                                }
-                                let len = path
-                                    .as_ref()
-                                    .and_then(|p| p.metadata().ok())
-                                    .map_or(0, |m| m.len());
-                                worker
-                                    .store
-                                    .save_draft_stream(&worker.id, path, len, |mut w| {
-                                        snap.write_to(&mut w)
-                                    })
-                                    .map(|_| ())
-                            })
-                            .await;
-                        let elapsed = started.elapsed();
-                        let cooldown = backup_cooldown(doc_bytes, elapsed);
-                        let _ = cx.update(|_, cx| {
-                            view.update(cx, |this, cx| {
-                                if let Some(entry) = this.recovery.live.get_mut(&id)
-                                    && Arc::ptr_eq(&entry.lease, &lease)
-                                {
-                                    entry.in_flight = false;
-                                    entry.next_allowed_at = Some(Instant::now() + cooldown);
-                                    match result {
-                                        Ok(()) => entry.last_content_id = Some(version),
-                                        Err(e) => {
-                                            this.status = format!("草稿备份失败 · {e}");
-                                            cx.notify();
+                    let _ = cx.update(|_, cx| {
+                        cx.spawn(async move |cx| {
+                            let started = Instant::now();
+                            let result = bg
+                                .spawn(async move {
+                                    let outcome = (|| -> io::Result<()> {
+                                        if !worker.claim()? {
+                                            return Err(io::Error::other("草稿正在使用"));
                                         }
-                                    }
-                                }
-                            })
-                        });
-                    })
-                    .detach();
+                                        let len = path
+                                            .as_ref()
+                                            .and_then(|p| p.metadata().ok())
+                                            .map_or(0, |m| m.len());
+                                        worker
+                                            .store
+                                            .save_draft_stream(&worker.id, path, len, |mut w| {
+                                                snap.write_to(&mut w)
+                                            })
+                                            .map(|_| ())
+                                    })();
+                                    worker.in_flight.store(false, Ordering::Release);
+                                    outcome
+                                })
+                                .await;
+                            let elapsed = started.elapsed();
+                            let cooldown = backup_cooldown(doc_bytes, elapsed);
+                            let err_msg = result.err().map(|e| e.to_string());
+                            cx.update(|cx| {
+                                window_registry::WindowRegistry::deliver_draft_write_result(
+                                    cx, id, &lease, version, cooldown, err_msg,
+                                );
+                            });
+                        })
+                        .detach();
+                    });
                 }
             }
         })
@@ -293,6 +317,7 @@ impl Papyrus {
                     id,
                     lock: Mutex::new(None),
                     remove: AtomicBool::new(false),
+                    in_flight: AtomicBool::new(false),
                 });
                 let reader = lease.clone();
                 let summary = match cx
@@ -393,7 +418,6 @@ impl Papyrus {
                                         LiveDraft {
                                             lease,
                                             last_content_id: Some(content),
-                                            in_flight: false,
                                             next_allowed_at: None,
                                         },
                                     );
